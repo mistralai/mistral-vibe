@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import hashlib
 import inspect
@@ -49,6 +49,8 @@ from mistralai_vibe_local_harness.vibe._mcp_models import (
     MCPSamplingCompletion,
     MCPSourceState,
     MCPToolDescriptor,
+    MCPToolListing,
+    MCPTransportDisconnected,
     MCPTransportFactory,
     ResolvedMCPCatalog,
     ResolvedMCPServerConfig,
@@ -78,13 +80,22 @@ type _ServerResolution = tuple[
 type _Discovery = Callable[
     [], Coroutine[object, object, tuple[MCPRemoteToolDescriptor, ...]]
 ]
+type _ListingDiscovery = Callable[[], Coroutine[object, object, MCPToolListing]]
 type _DiscoveryScope = tuple[MCPDescriptorCacheKey, MCPClientInfo | None]
 type _FlightKey = tuple[_DiscoveryScope, str]
+# A changed list needs a new flight, but not a new failure budget.
+type _LiveFlightKey = tuple[_FlightKey, datetime | None]
+
+
+@dataclass(eq=False, slots=True)
+class _PendingDiscovery:
+    tools_changed_at: datetime | None
+    done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass(eq=False)
 class _Flight:
-    task: asyncio.Task[tuple[MCPRemoteToolDescriptor, ...]]
+    task: asyncio.Task[MCPToolListing]
     # Whether the runtime whose connections the discovery uses has closed;
     # always false for one that uses none of its own.
     closed: Callable[[], bool]
@@ -144,7 +155,7 @@ class MCPDiscoveryFlights:
             retry_after_s >= 0 and math.isfinite(max_retry_after_s)
         ):
             raise ValueError("MCP discovery backoff needs a finite maximum retry delay")
-        self._flights: dict[_FlightKey, _Flight] = {}
+        self._flights: dict[_LiveFlightKey, _Flight] = {}
         self._retry_after_s = retry_after_s
         self._max_retry_after_s = max_retry_after_s
         self._clock = clock
@@ -189,9 +200,33 @@ class MCPDiscoveryFlights:
         closed: Callable[[], bool],
         explicit: bool = False,
         client_info: MCPClientInfo | None = None,
+        tools_changed_at: datetime | None = None,
     ) -> tuple[MCPRemoteToolDescriptor, ...]:
+        async def list_tools() -> MCPToolListing:
+            return MCPToolListing(await discover(), started=None)
+
+        listing = await self.join_listing(
+            key,
+            list_tools,
+            closed=closed,
+            explicit=explicit,
+            client_info=client_info,
+            tools_changed_at=tools_changed_at,
+        )
+        return listing.descriptors
+
+    async def join_listing(
+        self,
+        key: tuple[MCPDescriptorCacheKey, str],
+        discover: _ListingDiscovery,
+        *,
+        closed: Callable[[], bool],
+        explicit: bool = False,
+        client_info: MCPClientInfo | None = None,
+        tools_changed_at: datetime | None = None,
+    ) -> MCPToolListing:
         cache_key, credential = key
-        flight_key = ((cache_key, client_info), credential)
+        flight_key = (((cache_key, client_info), credential), tools_changed_at)
         while True:
             flight = self._flights.get(flight_key)
             # A flight of another event loop, one a test closed say, is never
@@ -203,7 +238,7 @@ class MCPDiscoveryFlights:
             )
             if flight is None or not joined:
                 if not explicit:
-                    self._raise_backing_off(flight_key)
+                    self._raise_backing_off(flight_key[0])
                 flight = self._start(flight_key, discover, closed)
             flight.waiters += 1
             try:
@@ -218,29 +253,39 @@ class MCPDiscoveryFlights:
                     self._forget(flight_key, flight.task)
 
     def _start(
-        self, key: _FlightKey, discover: _Discovery, closed: Callable[[], bool]
+        self,
+        key: _LiveFlightKey,
+        discover: _ListingDiscovery,
+        closed: Callable[[], bool],
     ) -> _Flight:
-        task = asyncio.create_task(self._run(key, discover, closed))
+        task = asyncio.create_task(self._run(key[0], discover, closed))
         flight = _Flight(task=task, closed=closed)
         self._flights[key] = flight
         task.add_done_callback(lambda done: self._forget(key, done))
         return flight
 
     async def _run(
-        self, key: _FlightKey, discover: _Discovery, closed: Callable[[], bool]
-    ) -> tuple[MCPRemoteToolDescriptor, ...]:
+        self, key: _FlightKey, discover: _ListingDiscovery, closed: Callable[[], bool]
+    ) -> MCPToolListing:
         try:
-            descriptors = await discover()
+            listing = await discover()
         except MCPAuthorizationRejected:
             raise
         except Exception as error:
+            # A refusal during stdio backoff is not a failed discovery. A
+            # second, longer cooldown would keep a recovered process hidden.
+            if (
+                isinstance(error, MCPTransportDisconnected)
+                and error.retry_after_s is not None
+            ):
+                raise
             if not closed():
                 self._failed_last[key[0]] = key[1]
                 self._back_off(key, error)
             raise
         self._failures.pop(key, None)
         self._failed_last.pop(key[0], None)
-        return descriptors
+        return listing
 
     def _raise_backing_off(self, key: _FlightKey) -> None:
         self._drop_ended_backoffs()
@@ -302,7 +347,7 @@ class MCPDiscoveryFlights:
         return flight.closed != closed and flight.closed()
 
     def _forget(
-        self, key: _FlightKey, task: asyncio.Future[tuple[MCPRemoteToolDescriptor, ...]]
+        self, key: _LiveFlightKey, task: asyncio.Future[MCPToolListing]
     ) -> None:
         flight = self._flights.get(key)
         if flight is not None and flight.task is task:
@@ -369,7 +414,7 @@ class MCPRuntime:
         self._refresh_due: set[str] = set()
         # Servers a ``discover_pending`` is contacting, by name, each set once
         # its result is accepted or dropped. A call to one waits for it.
-        self._discovering: dict[str, asyncio.Event] = {}
+        self._discovering: dict[str, _PendingDiscovery] = {}
 
     @property
     def snapshot(self) -> MCPRouteSnapshot:
@@ -484,14 +529,17 @@ class MCPRuntime:
             # A server another call is already discovering is waited for, not
             # contacted again: two accepts would race to replace its routes.
             in_flight = [
-                self._discovering[server.name]
+                self._discovering[server.name].done
                 for server in due
                 if server.name in self._discovering
             ]
             due = tuple(
                 server for server in due if server.name not in self._discovering
             )
-            started = {server.name: asyncio.Event() for server in due}
+            started = {
+                server.name: _PendingDiscovery(self._tools_changed_at(server))
+                for server in due
+            }
             self._discovering.update(started)
         semaphore = asyncio.Semaphore(self._discovery_concurrency)
         # Each server's result is accepted as it arrives, so a call to it waits
@@ -541,7 +589,7 @@ class MCPRuntime:
         semaphore: asyncio.Semaphore,
         *,
         refresh: bool,
-        started: asyncio.Event,
+        started: _PendingDiscovery,
         push_to_core: bool,
     ) -> None:
         try:
@@ -558,7 +606,11 @@ class MCPRuntime:
                 due = server.name in self._refresh_due or _is_discovery_pending(
                     self._source_state(server.name)
                 )
-                if not due or server not in self._configuration.servers:
+                if (
+                    not due
+                    or self._discovering.get(server.name) is not started
+                    or server not in self._configuration.servers
+                ):
                     return
                 # A refresh that fails keeps the cached tools: losing them for
                 # the session would cost more than a call failing on its own.
@@ -581,11 +633,11 @@ class MCPRuntime:
         finally:
             self._release_discoveries({server.name: started})
 
-    def _release_discoveries(self, started: Mapping[str, asyncio.Event]) -> None:
-        for name, event in started.items():
-            if self._discovering.get(name) is event:
+    def _release_discoveries(self, started: Mapping[str, _PendingDiscovery]) -> None:
+        for name, discovery in started.items():
+            if self._discovering.get(name) is discovery:
                 del self._discovering[name]
-            event.set()
+            discovery.done.set()
 
     async def _wait_for_discovery(self, name: str) -> None:
         """Hold a call to a server ``discover_pending`` is contacting.
@@ -593,12 +645,12 @@ class MCPRuntime:
         Bounded by the server's startup timeout, the bound its discovery
         already has. Calls to other servers do not wait.
         """
-        event = self._discovering.get(name)
-        if event is None:
+        discovery = self._discovering.get(name)
+        if discovery is None:
             return
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(
-                event.wait(), timeout=self._server(name).startup_timeout_s
+                discovery.done.wait(), timeout=self._server(name).startup_timeout_s
             )
 
     def _discovery_due_for(self, name: str, *, refresh: bool = True) -> bool:
@@ -931,12 +983,23 @@ class MCPRuntime:
                 for server in configuration.servers
             )
         )
-        return await self._accept_resolutions(
+        snapshot = await self._accept_resolutions(
             configuration,
             results,
             previous_configuration=previous_configuration,
             push_to_core=push_to_core,
         )
+        # A new listing must not join or accept a background refresh that
+        # started before the server changed its tools. Its own waiters still
+        # get signalled when it finishes.
+        for server in configuration.servers:
+            previous = self._discovering.get(server.name)
+            if (
+                previous is not None
+                and previous.tools_changed_at != self._tools_changed_at(server)
+            ):
+                del self._discovering[server.name]
+        return snapshot
 
     async def _resolve_isolated(
         self,
@@ -1204,9 +1267,7 @@ class MCPRuntime:
             )
         key = _cache_key(server)
         cached = (
-            None
-            if force_remote_discovery
-            else await self._read_descriptor(key, server.name)
+            None if force_remote_discovery else await self._read_descriptor(key, server)
         )
         if cached is not None:
             return (
@@ -1221,7 +1282,7 @@ class MCPRuntime:
                 None,
             )
         try:
-            descriptors = await self._discover_once(
+            listing = await self._discover_once(
                 server, authorization, key, explicit=explicit
             )
             discovery_authorization = authorization
@@ -1231,7 +1292,7 @@ class MCPRuntime:
             )
             if isinstance(retried, MCPAuthorizationRequired):
                 return self._authorization_required_resolution(server, retried)
-            descriptors, discovery_authorization = retried
+            listing, discovery_authorization = retried
         except MCPRuntimeFailure as exc:
             return (
                 server,
@@ -1244,7 +1305,8 @@ class MCPRuntime:
                 ),
                 None,
             )
-        await self._hold_discovered(key, server.name, descriptors)
+        descriptors = listing.descriptors
+        await self._hold_discovered(key, server.name, listing)
         return (
             server,
             descriptors,
@@ -1266,7 +1328,7 @@ class MCPRuntime:
         call. A call through these routes resolves it, as every call does.
         """
         revision = server.authorization.descriptor_revision
-        cached = await self._read_descriptor(_cache_key(server), server.name)
+        cached = await self._read_descriptor(_cache_key(server), server)
         if cached is None:
             return (
                 server,
@@ -1294,25 +1356,26 @@ class MCPRuntime:
         )
 
     async def _hold_discovered(
-        self,
-        key: MCPDescriptorCacheKey,
-        source_name: str,
-        descriptors: tuple[MCPRemoteToolDescriptor, ...],
+        self, key: MCPDescriptorCacheKey, source_name: str, listing: MCPToolListing
     ) -> None:
         """Hold the copy the discovery wrote, as written, so marking it used
         later finds the one on disk.
         """
         now = _utc_now()
         record = await self._cache.read(key, source_name=source_name, now=now)
-        if record is None or record.descriptors != descriptors:
+        if (
+            record is None
+            or record.descriptors != listing.descriptors
+            or (listing.started is not None and record.discovered_at < listing.started)
+        ):
             # Not written (the cache is off or full, say): held for this
             # session only.
             record = MCPDescriptorCacheRecordV1(
                 key=key,
                 source_name=source_name,
-                discovered_at=now,
+                discovered_at=listing.started or now,
                 last_used_at=now,
-                descriptors=descriptors,
+                descriptors=listing.descriptors,
             )
         self._memory_cache[key] = record
 
@@ -1324,8 +1387,9 @@ class MCPRuntime:
         )
 
     async def _read_descriptor(
-        self, key: MCPDescriptorCacheKey, source_name: str
+        self, key: MCPDescriptorCacheKey, server: ResolvedMCPServerConfig
     ) -> MCPDescriptorCacheRecordV1 | None:
+        source_name = server.name
         now = _utc_now()
         if record := self._memory_cache.get(key):
             age = (now - record.discovered_at).total_seconds()
@@ -1333,6 +1397,7 @@ class MCPRuntime:
                 self._cache_policy.ttl_s > 0
                 and record.discovered_at <= now
                 and age < self._cache_policy.ttl_s
+                and self._current_tools(server, record)
             ):
                 touched = replace(record, last_used_at=now)
                 self._memory_cache[key] = touched
@@ -1342,11 +1407,12 @@ class MCPRuntime:
                     discovered_at=record.discovered_at,
                     now=now,
                 )
-                return touched
+                return touched if self._current_tools(server, touched) else None
             self._memory_cache.pop(key, None)
         record = await self._cache.read(key, source_name=source_name, now=now)
-        if record is not None:
-            self._memory_cache[key] = record
+        if record is None or not self._current_tools(server, record):
+            return None
+        self._memory_cache[key] = record
         return record
 
     def _discovery_client_info(
@@ -1363,14 +1429,14 @@ class MCPRuntime:
         key: MCPDescriptorCacheKey,
         *,
         explicit: bool,
-    ) -> tuple[MCPRemoteToolDescriptor, ...]:
+    ) -> MCPToolListing:
         flights = self._discovery_flights
         take_fresh = not explicit
         if flights is None:
             return await self._discover_and_keep(
                 server, authorization, key, take_fresh=take_fresh
             )
-        return await flights.join(
+        return await flights.join_listing(
             (key, _credential_fingerprint(server, authorization.headers)),
             lambda: self._discover_and_keep(
                 server, authorization, key, take_fresh=take_fresh
@@ -1378,6 +1444,7 @@ class MCPRuntime:
             closed=self._is_closed if server.transport == "stdio" else _never_closed,
             explicit=explicit,
             client_info=self._discovery_client_info(server),
+            tools_changed_at=self._tools_changed_at(server),
         )
 
     async def _discover_and_keep(
@@ -1387,7 +1454,7 @@ class MCPRuntime:
         key: MCPDescriptorCacheKey,
         *,
         take_fresh: bool,
-    ) -> tuple[MCPRemoteToolDescriptor, ...]:
+    ) -> MCPToolListing:
         """Discover a server and write its descriptors to the shared cache.
 
         Both happen inside the shared discovery, so a session that starts one
@@ -1399,31 +1466,40 @@ class MCPRuntime:
             record = await self._cache.read(
                 key, source_name=server.name, now=_utc_now()
             )
-            if record is not None and not self._refresh_due_for(record):
-                return record.descriptors
-        descriptors = await self._discover(server, authorization)
+            if (
+                record is not None
+                and self._current_tools(server, record)
+                and not self._refresh_due_for(record)
+            ):
+                return MCPToolListing(record.descriptors, record.discovered_at)
+        listing = await self._discover(server, authorization)
+        descriptors = listing.descriptors
         _validate_descriptors(descriptors, self._cache_policy)
         await self._cache.write(
-            key, source_name=server.name, descriptors=descriptors, now=_utc_now()
+            key,
+            source_name=server.name,
+            descriptors=descriptors,
+            started=listing.started,
         )
-        return descriptors
+        return listing
 
     def _is_closed(self) -> bool:
         return self._closed
 
     async def _discover(
         self, server: ResolvedMCPServerConfig, authorization: MCPAuthorizationSnapshot
-    ) -> tuple[MCPRemoteToolDescriptor, ...]:
+    ) -> MCPToolListing:
         if server.transport == "stdio":
-            return await self._stdio_lease().list_tools(server)
+            return await self._stdio_lease().list_tools_with_start(server)
         from mistralai_vibe_local_harness.vibe._mcp_transport import discover_http
 
-        return await discover_http(
+        descriptors = await discover_http(
             server,
             authorization,
             http_transport_policy=self._http_transport_policy,
             sampling_callback=self._sampling_callback(server),
         )
+        return MCPToolListing(descriptors, started=None)
 
     async def _call_http(
         self,
@@ -1447,6 +1523,19 @@ class MCPRuntime:
             sampling_callback=sampling_callback,
             meta=session_request_meta(self._session_id, server.url),
         )
+
+    def _tools_changed_at(self, server: ResolvedMCPServerConfig) -> datetime | None:
+        if server.transport != "stdio" or (
+            self._lease is None and self._shared_pool is None
+        ):
+            return None
+        return self._stdio_lease().tools_changed_at(server)
+
+    def _current_tools(
+        self, server: ResolvedMCPServerConfig, record: MCPDescriptorCacheRecordV1
+    ) -> bool:
+        changed = self._tools_changed_at(server)
+        return changed is None or record.discovered_at >= changed
 
     def _stdio_lease(self) -> MCPStdioPoolLease:
         if self._lease is None:
@@ -1513,10 +1602,7 @@ class MCPRuntime:
         server: ResolvedMCPServerConfig,
         authorization: MCPAuthorizationSnapshot,
         rejected: MCPAuthorizationRejected,
-    ) -> (
-        tuple[tuple[MCPRemoteToolDescriptor, ...], MCPAuthorizationSnapshot]
-        | MCPAuthorizationRequired
-    ):
+    ) -> tuple[MCPToolListing, MCPAuthorizationSnapshot] | MCPAuthorizationRequired:
         replacement = await self._authorization_provider.reject(
             server.authorization,
             observed_connection_revision=authorization.connection_revision,

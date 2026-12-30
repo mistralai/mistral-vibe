@@ -222,7 +222,7 @@ log_level = "WARNING"  # Optional. DEBUG | INFO | WARNING | ERROR | CRITICAL —
 
 ```toml
 # Behavior
-bypass_tool_permissions = false    # Skip tool approval prompts
+bypass_tool_permissions = false    # Skip tool approval prompts (ignored in a project's .vibe/config.toml and agent profiles)
 outside_workdir = "ask"            # Outside-workdir file/shell access: "ask" prompts, "deny" refuses with a tool error
 worktree_copy_on_write = true      # macOS/Linux: clone new worktrees of a trusted repo from a template checkout (APFS, Btrfs, XFS reflink); sets extensions.worktreeConfig in the repo
 enable_model_catalog = true        # List the models of Mistral's model catalog (needs a Mistral API key or sign-in); false keeps the built-in models. A server off Mistral's public API (self-hosted, private cloud, or the server a Desktop sign-in moved the session to) without a catalog (404, e.g. MAIS 2026.11) gets the list from its /v1/models instead, listing every chat model it lists and defaulting to the first model with function calling, largest context first, that answers a one-token probe completion (verdicts cached like the fast-model probe; none answering: the largest context); with no such model, the built-in models stay
@@ -238,7 +238,7 @@ enable_update_checks = true       # Daily update check (uv or PyPI); prompts on 
 enable_notifications = true
 keep_awake = false                # Prevent idle sleep while a turn runs or waits for an approval/question (caffeinate, systemd-inhibit idle lock, SetThreadExecutionState); display sleep and lid close still apply; applies at once, mid-turn too; Vibe Desktop sessions follow Desktop's own setting
 enable_system_trust_store = true   # Trust OS and bundled certificates for outbound HTTPS and update-time uv; false uses bundled only
-experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml (or a ~/.vibe/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); when neither does, Mistral may turn it on through a rollout; the CLI picks up a change one launch late. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
+experimental_shared_app_server = false  # Experimental, not active yet, CLI only: the interactive vibe terminals of one install share one app server instead of starting one each. Only ~/.vibe/config.toml (or a ~/.vibe/config.d fragment) or the organization's config sets it (a project config or agent profile is ignored, with a warning); when neither does, Mistral may turn it on through a rollout; the CLI picks up a change one launch late, and keeps the value per account (API key or sign-in), so a launch under another account starts from its own value. VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over config.toml for one launch, never over the organization's config
 # client_cert = "~/certs/vibe.pem"     # mTLS: PEM client certificate presented to servers that require one (model providers, MCP servers, Mistral services); may also hold the key; env VIBE_CLIENT_CERT
 # client_key = "~/certs/vibe.key"      # PEM private key of client_cert, when client_cert does not hold it; env VIBE_CLIENT_KEY
 # client_key_passphrase = "..."        # Passphrase of an encrypted client_key; prefer env VIBE_CLIENT_KEY_PASSPHRASE; redacted from /config views
@@ -252,6 +252,7 @@ agent_max_output_tokens = 0       # Output cap sent as max_tokens on every agent
 compaction_max_output_tokens = 0  # Output cap sent as max_tokens on every compaction request, on any provider, held the same way; 0 sends one only where the provider requires one
 # max_goal_token_budget = 2000000 # Optional, > 0: highest token budget a /goal may set, and the budget of a goal set without one; unset allows any budget and a goal without one
 # approval_timeout_seconds = 300  # Optional, >= 0: seconds an unanswered tool approval prompt waits before auto-denying (env VIBE_APPROVAL_TIMEOUT_SECONDS); unset uses the mode default (300s in smart-approve, disabled in ask/accept-edits); 0 disables in every mode; any positive value applies in every mode; after 3 consecutive timeouts, subsequent prompts auto-deny immediately until you respond or send a message
+smart_approve_classifier_timeout_seconds = 10  # > 0: seconds smart approve waits for its classifier model to judge one tool call (env VIBE_SMART_APPROVE_CLASSIFIER_TIMEOUT_SECONDS); when it runs out, you are asked instead. Raise it for a slow or local `utility_models.smart_approve` model
 
 # Git commit behavior
 include_commit_signature = true   # Add "Co-Authored-By" to commits
@@ -438,6 +439,11 @@ supports_images = true            # required
 # on, or on the first suggestion, then cached) and the session's model
 # otherwise, which costs more per call. The next-prompt suggestion runs after
 # every turn, so it is skipped instead of falling back to the session's model.
+# Smart approve asks its model for no reasoning. A model the known-model table
+# lacks (a local one, say) gets that only when its [[models]] entry lists its
+# levels: `thinking_levels` with at least one level besides "off" (e.g. ["off",
+# "low", "high"]) sends off when it lists "off", else its lowest level. With
+# ["off"], [] or the default five, no reasoning field is sent.
 [utility_models]
 title = "local"
 smart_approve = "active"
@@ -761,6 +767,11 @@ HTTP MCP servers can use either static auth or OAuth:
 
 - Static auth: legacy `api_key_env` / `headers` keys still work and are
   promoted to `auth.type = "static"` internally.
+  Export the token in the launching shell or use a dedicated `MCP_*` name in
+  `$VIBE_HOME/.env`, such as `MCP_API_KEY`. Shell exports win. The shared
+  app server reads other names only from the shell, except `MISTRAL_API_KEY`
+  for `https://api.mistral.ai/mcp` in API-key mode. Static auth never uses
+  the keyring.
 - OAuth auth: use `auth.type = "oauth"`. `scopes` is optional: login requests
   those scopes, plus any scope a server's `insufficient_scope` challenge asks
   for; list `offline_access` if the server needs it to issue refresh tokens.
@@ -782,9 +793,11 @@ provide that completion, so it does not advertise or service sampling requests.
 
 ### Connectors
 
-Mistral connectors are auto-discovered when the active provider is Mistral
-and the API key env var is set. Toggle the master switch or hide individual
-connectors / tools:
+Mistral connectors are auto-discovered through a provider with
+`backend = "mistral"` (the active one, else the first configured) once it has
+an API key or a sign-in. With connectors on and no provider on that backend,
+Vibe warns that connectors are unavailable. Toggle the master switch or hide
+individual connectors / tools:
 
 The Unified Harness enables ready connectors by default in memory. It does not write that
 default to TOML, and the master switch plus explicit connector, tool, allowlist,
@@ -922,6 +935,10 @@ vibe_base_url = "https://chat.mistral.ai"
 ```
 
 With any other URL than this default, Vibe never offers the Vibe Pro plan.
+Because `vibe_base_url`, `console_base_url` and `vibe_code_sessions_base_url`
+receive credentials, a project's `.vibe/config.toml` and agent profiles cannot
+override them (ignored with a warning; set them in user/org config or `VIBE_*`
+environment variables).
 
 When no config layer sets `vibe_base_url` and the Mistral provider's `api_base`
 is `https://api.<domain>/...`, Vibe uses `https://chat.<domain>` instead of
@@ -1737,6 +1754,15 @@ of matching user-invocable skills, with the same scope prefix.
   client-callback lifecycle hooks (`hooks/invoke`) for that server process.
   Per-process switch controlled by whoever launches the app server, not a
   fleet-wide or managed admin kill switch.
+- `VIBE_CLI_OIDC_WEB_ORIGINS` - Comma-separated list of bare HTTPS web origins
+  that also accept the CLI's OIDC ID token (for example Le Chat or Console on
+  a self-hosted deployment). Applies only to custom issuers with no built-in
+  registration, requires a bare HTTPS `VIBE_CLI_OIDC_AUDIENCE`, and cannot name
+  any built-in Mistral origin. Defaults to empty for custom issuers (tokens
+  reach only `VIBE_CLI_OIDC_AUDIENCE`).
+- `VIBE_CLI_OIDC_REGIONAL_API_ORIGINS` - Comma-separated list of bare HTTPS
+  regional API origins that also accept the CLI's OIDC ID token, under the same
+  custom-issuer and validation rules as `VIBE_CLI_OIDC_WEB_ORIGINS`.
 
 ## API Keys (.env file)
 

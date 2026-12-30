@@ -18,6 +18,7 @@ pub const USER_CANCELLED_ACTION: &str = "vibe.user_cancelled_action";
 pub const SESSION_BRANCHED: &str = "vibe.session_branched";
 pub const VOICE_MODE_TOGGLED: &str = "vibe.voice_mode_toggled";
 pub const RAW_MODE_TOGGLED: &str = "vibe.raw_mode_toggled";
+pub const APPROVAL_PATHS_TOGGLED: &str = "vibe.approval_paths.toggled";
 pub const RAIL_WINDOW_TOGGLED: &str = "vibe.rail_window.toggled";
 pub const VIM_NORMAL_MODE_ENTERED: &str = "vibe.vim_normal_mode_entered";
 /// Ctrl+X entered keyboard navigation mode.

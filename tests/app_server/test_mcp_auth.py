@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import AsyncIterator, Iterator
 import gc
 import time
 from unittest.mock import AsyncMock, patch
@@ -860,7 +861,6 @@ def off_host_oauth() -> Iterator[respx.MockRouter]:
         router.post("https://mcp.example.test/token").respond(
             404, json={"error": "not found"}
         )
-        router.get("https://mcp.example.test/mcp").respond(200)
         try:
             yield router
         finally:
@@ -927,6 +927,98 @@ async def test_an_expired_token_refreshes_at_the_advertised_off_host_endpoint(
     assert stored.refresh_token == "fresh-refresh"
 
 
+class _EndlessEventStream(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b": ping\n\n"
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_never_waits_on_the_mcp_event_stream(
+    off_host_oauth: respx.MockRouter,
+) -> None:
+    # Prepare: like a streamable-HTTP server, the MCP endpoint answers a GET with
+    # an event stream that never ends.
+    service = MCPAuthenticationService()
+    server = _off_host_server()
+    await service.bind_catalog([server])
+    await _store_expired_login(server)
+    off_host_oauth.post(_OFF_HOST_TOKEN_URL).mock(return_value=_token_response("fresh"))
+    stream = off_host_oauth.get("https://mcp.example.test/mcp").respond(
+        200, headers={"content-type": "text/event-stream"}, stream=_EndlessEventStream()
+    )
+
+    # Do
+    result = await asyncio.wait_for(
+        service.resolve(service.reference_for(server)), timeout=5
+    )
+
+    # Assert
+    assert isinstance(result, MCPAuthorizationSnapshot)
+    assert result.headers["Authorization"] == "Bearer fresh"
+    assert not stream.called
+
+
+@pytest.mark.asyncio
+async def test_resolves_queued_behind_a_failed_refresh_share_its_failure(
+    off_host_oauth: respx.MockRouter,
+) -> None:
+    # Prepare: the token endpoint is down and slow to say so.
+    service = MCPAuthenticationService()
+    server = _off_host_server()
+    await service.bind_catalog([server])
+    await _store_expired_login(server)
+
+    async def slow_outage(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        return httpx.Response(503)
+
+    token = off_host_oauth.post(_OFF_HOST_TOKEN_URL).mock(side_effect=slow_outage)
+    reference = service.reference_for(server)
+
+    # Do: several resolves queue behind the first one's refresh.
+    queued = await asyncio.gather(*(service.resolve(reference) for _ in range(4)))
+    queued_refreshes = token.call_count
+    later = await service.resolve(reference)
+
+    # Assert: one refresh for the whole queue, and a later resolve retries.
+    for result in [*queued, later]:
+        assert isinstance(result, MCPAuthorizationRequired)
+        assert result.reason == "expired"
+    assert queued_refreshes == 1
+    assert token.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_resolve_queued_behind_a_failed_refresh_still_reads_a_new_login(
+    off_host_oauth: respx.MockRouter,
+) -> None:
+    # Prepare: a login saves a valid token while the refresh is failing.
+    service = MCPAuthenticationService()
+    server = _off_host_server()
+    await service.bind_catalog([server])
+    await _store_expired_login(server)
+
+    async def outage_during_login(_request: httpx.Request) -> httpx.Response:
+        await KeyringTokenStorage(alias=server.name).set_tokens(
+            OAuthToken(access_token="relogged", expires_in=3600)
+        )
+        return httpx.Response(503)
+
+    off_host_oauth.post(_OFF_HOST_TOKEN_URL).mock(side_effect=outage_during_login)
+    reference = service.reference_for(server)
+
+    # Do
+    failed, queued = await asyncio.gather(
+        service.resolve(reference), service.resolve(reference)
+    )
+
+    # Assert
+    assert isinstance(failed, MCPAuthorizationRequired)
+    assert isinstance(queued, MCPAuthorizationSnapshot)
+    assert queued.headers["Authorization"] == "Bearer relogged"
+
+
 @pytest.mark.asyncio
 async def test_a_background_refresh_never_saves_a_client_registration(
     off_host_oauth: respx.MockRouter,
@@ -940,7 +1032,6 @@ async def test_a_background_refresh_never_saves_a_client_registration(
             OAuthToken(access_token="old", expires_in=60, refresh_token="refresh")
         )
     await Fingerprint.compute(server).save(server.name)
-    off_host_oauth.get("https://mcp.example.test/mcp").respond(401)
     register = off_host_oauth.post("https://mcp.example.test/register").respond(
         201,
         json={
@@ -954,7 +1045,8 @@ async def test_a_background_refresh_never_saves_a_client_registration(
 
     # Assert
     assert isinstance(result, MCPAuthorizationRequired)
-    assert register.called
+    assert result.reason == "expired"
+    assert not register.called
     assert await KeyringTokenStorage(alias=server.name).get_client_info() is None
 
 

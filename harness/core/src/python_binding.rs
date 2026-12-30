@@ -102,7 +102,7 @@ impl PyHarnessSession {
                 let engine = Arc::clone(&engine);
                 move || {
                     let config = decode_json(&config_value, "harness config")?;
-                    let checkpoint = crate::core::decode_checkpoint(&checkpoint_value)?;
+                    let checkpoint = crate::core::Checkpoint::load(&checkpoint_value)?;
                     let moved_from = moved_from_value
                         .as_deref()
                         .map(|value| decode_json(value, "moved-from context settings"))
@@ -142,11 +142,8 @@ impl PyHarnessSession {
     fn checkpoint(&self, py: Python<'_>) -> PyResult<String> {
         let engine = Arc::clone(&self.engine);
         let handle = self.required_handle()?;
-        py.detach(move || {
-            let checkpoint = engine.checkpoint(handle)?;
-            encode_json(&checkpoint)
-        })
-        .map_err(PyValueError::new_err)
+        py.detach(move || engine.checkpoint(handle)?.save())
+            .map_err(PyValueError::new_err)
     }
 
     /// Returns active-turn user and context messages in commit order as JSON
@@ -217,6 +214,23 @@ impl PyHarnessSession {
                 .collect()
         })
         .map_err(PyValueError::new_err)
+    }
+
+    /// Replaces the bytes of each image in the conversation with a note, oldest first,
+    /// keeping the newest `keep_latest`. Returns how many images it replaced.
+    fn omit_older_images(&self, py: Python<'_>, keep_latest: usize) -> PyResult<usize> {
+        let engine = Arc::clone(&self.engine);
+        let handle = self.required_handle()?;
+        py.detach(move || engine.omit_older_images(handle, keep_latest))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// How many images in the canonical conversation still hold their bytes.
+    fn held_image_count(&self, py: Python<'_>) -> PyResult<usize> {
+        let engine = Arc::clone(&self.engine);
+        let handle = self.required_handle()?;
+        py.detach(move || engine.held_image_count(handle))
+            .map_err(PyValueError::new_err)
     }
 
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {

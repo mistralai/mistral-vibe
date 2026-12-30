@@ -304,6 +304,117 @@ fn a_text_only_compaction_model_receives_an_image_as_a_placeholder() {
     assert_image_placeholder(&compaction);
 }
 
+///
+/// *Prepare*: History with an image, and a manual compaction pending over it.
+/// *Do*: Omit the older images, keeping none, as a Runtime over its host's size limit does,
+/// then restart from the checkpoint.
+/// *Assert*: The image was replaced in the history and in what the compaction summarizes:
+/// the checkpoint no longer holds its bytes, and it restores.
+///
+#[test]
+fn omitting_older_images_reaches_a_pending_compaction() {
+    // Prepare
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let history = vec![
+        serde_json::from_value(json!({
+            "role": "user",
+            "content": [
+                {"type": "image", "data": png, "mimeType": "image/png"},
+                {"type": "text", "text": "remember this"},
+            ],
+        }))
+        .expect("user image message is valid"),
+        assistant_text("noted"),
+    ];
+    let mut runtime = SynchronousRuntime::new_with_history(config(), history);
+    runtime.apply(
+        json!({"type": "compact", "extra_instructions": ""}),
+        compacting("manual").dispatch(compaction_call("manual", 0, 1)),
+    );
+    assert!(runtime.checkpoint_value().to_string().contains(png));
+
+    // Do
+    let omitted = runtime.omit_older_images(0);
+    let checkpoint = runtime.checkpoint_value().to_string();
+    runtime.restart_from_checkpoint();
+
+    // Assert
+    assert_eq!(omitted, 2);
+    assert!(!checkpoint.contains(png));
+}
+
+///
+/// *Prepare*: History with an image in each of two user messages, then a screenshot tool's
+/// image in the result of the last reply's call. A manual compaction is pending: what it
+/// summarizes ends at that reply, with a placeholder in place of the result. The Session is
+/// restored, as a Runtime does before omitting, from its checkpoint in an older shape without
+/// Turn indexes: restoring assigns them to the history alone.
+/// *Do*: As the Runtime's ladder does on that one Session, omit the older images keeping the
+/// newest two, then keeping the newest one, then restart from the checkpoint.
+/// *Assert*: The images are chosen once per call, on the history, and the compaction keeps the
+/// same ones: keeping two drops the first user message's image from both, keeping one drops
+/// the second's from both. The history keeps the screenshot and the compaction, which does
+/// not hold it, keeps none. The checkpoint then holds the image bytes once, and it restores.
+///
+#[test]
+fn omitting_older_images_keeps_the_same_images_in_a_pending_compaction() {
+    // Prepare
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let image = json!({"type": "image", "data": png, "mimeType": "image/png"});
+    let call_id = "call-screenshot";
+    let history = [
+        json!({"role": "user", "content": [image, {"type": "text", "text": "remember this"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "noted"}]}),
+        json!({"role": "user", "content": [image, {"type": "text", "text": "and this"}]}),
+        model_assistant_tool_calls(&[tool_call(call_id, "screenshot", json!({}))]),
+        json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": "screenshot",
+            "outcome": "success",
+            "content": [image],
+        }),
+    ]
+    .into_iter()
+    .map(|message| serde_json::from_value(message).expect("history message is valid"))
+    .collect();
+    let mut runtime = SynchronousRuntime::new_with_history(config(), history);
+    runtime.apply(
+        json!({"type": "compact", "extra_instructions": ""}),
+        compacting("manual").dispatch(compaction_call("manual", 0, 1)),
+    );
+    let image_copies = |checkpoint: &str| checkpoint.matches(png).count();
+    let mut checkpoint = runtime.checkpoint_value();
+    assert_eq!(image_copies(&checkpoint.to_string()), 5);
+    without_turn_indexes(&mut checkpoint);
+    runtime.restore_checkpoint_value(checkpoint, config());
+
+    // Do
+    let omitted_keeping_two = runtime.omit_older_images(2);
+    let checkpoint_keeping_two = runtime.checkpoint_value().to_string();
+    let omitted_keeping_one = runtime.omit_older_images(1);
+    let checkpoint_keeping_one = runtime.checkpoint_value().to_string();
+    runtime.restart_from_checkpoint();
+
+    // Assert
+    assert_eq!(omitted_keeping_two, 2);
+    assert_eq!(image_copies(&checkpoint_keeping_two), 3);
+    assert_eq!(omitted_keeping_one, 2);
+    assert_eq!(image_copies(&checkpoint_keeping_one), 1);
+}
+
+/// Removes every Turn index from `value`, as in a checkpoint from before they were recorded.
+fn without_turn_indexes(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("turn_index");
+            fields.values_mut().for_each(without_turn_indexes);
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_turn_indexes),
+        _ => {}
+    }
+}
+
 fn tool_image_history(image: Value) -> Vec<Message> {
     let call_id = "call-screenshot";
     [

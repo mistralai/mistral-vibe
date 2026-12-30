@@ -112,9 +112,12 @@ fn prose(message: &CandidateMessage) -> String {
     let mut text = String::new();
     for part in &message.content {
         match part {
-            AssistantPart::Content(ContentBlock::Text(block)) => text.push_str(&block.text),
-            AssistantPart::Content(_)
-            | AssistantPart::Semantic(
+            AssistantPart::Content(block) => {
+                if let Some(block) = block.block().as_text() {
+                    text.push_str(&block.text);
+                }
+            }
+            AssistantPart::Semantic(
                 AssistantSemanticPart::Reasoning { .. } | AssistantSemanticPart::ToolCall { .. },
             ) => {}
         }

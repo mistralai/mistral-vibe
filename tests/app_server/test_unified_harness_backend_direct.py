@@ -4931,6 +4931,73 @@ async def test_unified_child_retry_state_emits_compatibility_notification(
 
 
 @pytest.mark.asyncio
+async def test_goal_notice_published_during_direct_child_event_is_not_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A direct-path adapter with a registered child session whose
+        shell-effect drain yields while a goal notice is published.
+    *Do*: Translate a ``child_session_event`` via ``_translate_direct_event``.
+    *Assert*: The goal notice published during the child event stays in
+        ``_translated_state.history`` instead of being overwritten by the
+        pre-await snapshot.
+    """
+    from vibe.app_server._goal_notices import GoalNotice
+    from vibe.app_server.models import GoalNoticeDetail, GoalStatus
+
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    adapter = _stats_adapter(tmp_path)
+    root = _usage_state()
+    adapter._translated_state = root
+    child_id = "session-child"
+    child = _usage_state(turn=PublicTurnStatus.IN_PROGRESS)
+    child = child.model_copy(
+        update={
+            "session": child.session.model_copy(update={"id": child_id}),
+            "turns": [
+                turn.model_copy(update={"session_id": child_id})
+                for turn in child.turns or []
+            ],
+        }
+    )
+    adapter._child_states[child_id] = child
+    monkeypatch.setattr(adapter, "_updated_state", lambda *_args, **_kwargs: (child, 1))
+
+    notice_id = "goal-continuation-direct-race-1"
+
+    async def publish_notice_during_drain() -> None:
+        await adapter.record_goal_notice(
+            GoalNotice(
+                message="Working on the goal",
+                detail=GoalNoticeDetail(
+                    goal_id="goal-1",
+                    event="continued",
+                    status=GoalStatus.ACTIVE,
+                    continuation=1,
+                ),
+                entry_id=notice_id,
+            ),
+            turn_id="turn-root-1",
+        )
+
+    monkeypatch.setattr(
+        adapter, "_drain_pending_shell_effects", publish_notice_during_drain
+    )
+    wrapper = {
+        "type": "child_session_event",
+        "sessionId": child_id,
+        "eventId": 1,
+        "event": {"type": "session_state_updated", "sessionId": child_id},
+    }
+
+    await adapter._translate_direct_event(wrapper, 20)
+
+    assert adapter._translated_state is not None
+    assert any(
+        entry.id == notice_id for entry in adapter._translated_state.history or []
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session", "expected"),
     [

@@ -825,3 +825,41 @@ async def test_sign_out_cli_fails_closed_on_keyringrc_permission_error(
     assert result.signed_out is True
     assert result.cleared_api_key is True
     assert "MISTRAL_API_KEY" not in dotenv_values(GLOBAL_ENV_FILE.path)
+
+
+@pytest.mark.asyncio
+async def test_clear_cli_oidc_for_logout_invalid_config_preserves_mechanism_on_storage_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When OIDC config is invalid and ``take_all()`` fails before deleting
+    primary tokens (``OidcStorageError``), ``auth_mechanism.json`` must remain
+    intact. When primary tokens *were* deleted (``OidcSignOutIncompleteError``),
+    the persisted OIDC mechanism is cleared and the incomplete error re-raised.
+    """
+    from vibe.setup.auth._auth_mechanism import read_persisted_auth_mechanism
+    from vibe.setup.auth._oidc_credentials import (
+        OidcCredentialStore,
+        OidcSignOutIncompleteError,
+        OidcStorageError,
+    )
+    from vibe.setup.auth.sign_out import clear_cli_oidc_for_logout
+
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "http://insecure.example")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+    async def fail_storage(_self: OidcCredentialStore) -> list[object]:
+        raise OidcStorageError("keyring locked")
+
+    monkeypatch.setattr(OidcCredentialStore, "take_all", fail_storage)
+    with pytest.raises(OidcStorageError):
+        await clear_cli_oidc_for_logout()
+    assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+    async def fail_incomplete(_self: OidcCredentialStore) -> list[object]:
+        raise OidcSignOutIncompleteError([], "leftover keyring entry failed")
+
+    monkeypatch.setattr(OidcCredentialStore, "take_all", fail_incomplete)
+    with pytest.raises(OidcSignOutIncompleteError):
+        await clear_cli_oidc_for_logout()
+    assert read_persisted_auth_mechanism() is None

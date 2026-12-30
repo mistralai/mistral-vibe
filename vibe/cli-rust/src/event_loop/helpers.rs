@@ -13,7 +13,7 @@ use anyhow::Result;
 
 pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: CommandEvent) -> bool {
     // A `/clear` keeps its loader until its own event settles it.
-    if app.session.shell_operation_id.is_none() && !crate::commands::clear::in_flight(app) {
+    if app.session.shell_operations.is_empty() && !crate::commands::clear::in_flight(app) {
         app.view.command_loading = false;
     }
     let id = format!("rs-command-{}", app.view.transcript.revision());
@@ -130,8 +130,14 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
         CommandEvent::ShellCompleted {
             operation_id,
             error,
+            context_injected,
         } => {
-            crate::program_status::shell_completed_with_error(app, &operation_id, error.as_deref());
+            crate::commands::shell::completed(
+                app,
+                &operation_id,
+                error.as_deref(),
+                context_injected,
+            );
             if let Some(error) = error {
                 local::add_command_error(&mut app.view.transcript, &id, &error);
             }

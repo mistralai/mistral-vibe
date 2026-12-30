@@ -98,6 +98,22 @@ fn read_complete(fd: &FileDesc, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
+fn poll_timeout(wait: Duration) -> Duration {
+    // filedescriptor truncates to signed milliseconds on Unix except macOS.
+    let millis = wait.as_millis() + u128::from(wait.subsec_nanos() % 1_000_000 != 0);
+    Duration::from_millis(millis.min(i32::MAX as u128) as u64)
+}
+
+#[test]
+fn poll_timeout_rounds_up_to_whole_milliseconds() {
+    assert_eq!(poll_timeout(Duration::ZERO), Duration::ZERO);
+    assert_eq!(poll_timeout(Duration::from_nanos(1)).as_millis(), 1);
+    assert_eq!(poll_timeout(Duration::from_micros(49_900)).as_millis(), 50);
+    assert_eq!(poll_timeout(Duration::from_millis(50)).as_millis(), 50);
+    assert_eq!(poll_timeout(Duration::MAX).as_millis(), i32::MAX as u128);
+}
+
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
         let timeout = PollTimeout::new(timeout);
@@ -128,7 +144,10 @@ impl EventSource for UnixInternalEventSource {
             if let Some(event) = self.parser.next() {
                 return Ok(Some(event));
             }
-            match poll(&mut fds, timeout.leftover()) {
+            let wait = timeout.leftover();
+            #[cfg(not(target_os = "macos"))]
+            let wait = wait.map(poll_timeout);
+            match poll(&mut fds, wait) {
                 Err(filedescriptor::Error::Poll(e)) | Err(filedescriptor::Error::Io(e)) => {
                     match e.kind() {
                         // retry on EINTR

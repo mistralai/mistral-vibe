@@ -908,4 +908,5 @@ async def test_minimal_harness_prompt_hides_packaged_self_help_plugins_in_local_
 
     assert "vibe" not in names
     assert "vibe-cli" not in names
+    assert "herdr" in names
     assert "desktop-feature" in names

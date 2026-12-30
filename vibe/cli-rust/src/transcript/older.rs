@@ -22,6 +22,15 @@ impl HistoryCursor {
 }
 
 impl Transcript {
+    /// A settled transcript of a whole history read from the server.
+    pub fn from_history(history: Vec<Value>) -> Self {
+        let mut transcript = Self::default();
+        for raw in history {
+            transcript.insert(raw, true);
+        }
+        transcript
+    }
+
     pub fn history_before_cursor(&self) -> Option<&HistoryCursor> {
         self.history_before_cursor.as_ref()
     }

@@ -305,6 +305,7 @@ class _CronLoop(_SourceModel):
     interval_seconds: int | None = Field(default=None, ge=30)
     cron: str | None = None
     next_fire_at: float = Field(allow_inf_nan=False)
+    paused: bool = False
 
 
 class _CronResult(_SourceModel):
@@ -470,6 +471,12 @@ def project_unified_history_entry(
     if projected is None:
         return entry
     effect_detail = projected.detail
+    shell_display = shell_approval_display(detail.effect)
+    if shell_display is not None:
+        # The prompt shows the command as it will run, not a search summary
+        # that drops its flags and extra paths. The projected tool and input
+        # stay: the offered answers and grant scopes are derived from them.
+        effect_detail = effect_detail.model_copy(update={"display": shell_display})
     if (
         isinstance(effect_detail, WebFetchEffectDetail)
         and effect_detail.input is not None
@@ -1082,6 +1089,31 @@ def _project_shell_grep(
     return _ProjectedCall(detail=semantic, project_result=project_result)
 
 
+def shell_approval_display(effect: EffectDetail) -> EffectCallDisplay | None:
+    """How an approval prompt shows a shell call, or None for any other call."""
+    if (
+        not isinstance(effect, GenericEffectDetail)
+        or _PATH_PROJECTORS.get(effect.tool_name) is not _project_shell
+    ):
+        return None
+    try:
+        arguments = _ShellArguments.model_validate(effect.input)
+    except ValidationError:
+        return None
+    return _shell_call_display(arguments.command)
+
+
+def _shell_call_display(command: str) -> EffectCallDisplay:
+    return EffectCallDisplay(
+        summary=f"bash: {command}",
+        verb="Running",
+        message=command,
+        settled_verb="Ran",
+        settled_message=command,
+        status_text="Running command",
+    )
+
+
 def _project_shell(
     detail: GenericEffectDetail, display_roots: Sequence[Path]
 ) -> _ProjectedCall:
@@ -1094,14 +1126,7 @@ def _project_shell(
         input=ShellEffectInput(
             command=arguments.command, description=arguments.description
         ),
-        display=EffectCallDisplay(
-            summary=f"bash: {arguments.command}",
-            verb="Running",
-            message=arguments.command,
-            settled_verb="Ran",
-            settled_message=arguments.command,
-            status_text="Running command",
-        ),
+        display=_shell_call_display(arguments.command),
     )
 
     def project_result(state: CompletedEffectState) -> CompletedEffectState:
@@ -1695,7 +1720,9 @@ def _cron_result_text(result: _CronResult, *, action: str) -> str:
         schedule = _cron_schedule(loop.interval_seconds, loop.cron)
         prompt = loop.prompt.replace("\n", "\n  ")
         lines = [f"Prompt: {prompt}", f"Schedule: {schedule}"]
-        if action != "cancel":
+        if action != "cancel" and loop.paused:
+            lines.append("Next run: paused")
+        elif action != "cancel":
             try:
                 next_run = datetime.fromtimestamp(loop.next_fire_at).astimezone()
             except (OverflowError, OSError) as exc:
@@ -2495,6 +2522,11 @@ _TOOL_LABELS: dict[str, _ToolLabel] = {
         "Searching", "weather", "Searched"
     ),
     "connector_web_search.web_search": _ToolLabel("Searching", "the web", "Searched"),
+    # ── Weather and Finance connectors ──────────────────────────────────
+    "connector_finance.finance_search": _ToolLabel(
+        "Searching", "financial data", "Searched"
+    ),
+    "connector_weather.weather_search": _ToolLabel("Searching", "weather", "Searched"),
 }
 
 
@@ -2720,5 +2752,6 @@ __all__ = [
     "UnifiedToolCategory",
     "is_large_output_receipt",
     "project_unified_history_entry",
+    "shell_approval_display",
     "unified_tool_category",
 ]

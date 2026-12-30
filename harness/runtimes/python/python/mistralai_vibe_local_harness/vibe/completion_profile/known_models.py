@@ -94,6 +94,7 @@ def _claude_model(
             if context_window <= _CLAUDE_SMALL_WINDOW
             else _CLAUDE_LARGE_WINDOW_MAX_IMAGES
         ),
+        signed_thinking_blocks=True,
     )
 
 
@@ -164,6 +165,7 @@ _MISTRAL_LARGE_4 = KnownModel(
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "medium", "high"), can_turn_off=False),
     image_cost=_MISTRAL_IMAGE_COST,
+    max_images=100,
     picks_own_sampling=True,
 )
 _MISTRAL_5_IDS: tuple[str, ...] = (
@@ -175,12 +177,14 @@ _MISTRAL_5_IDS: tuple[str, ...] = (
     "mistral-5-0-nano",
     "mistral-nano-5-0",
     "mistral-nano-5-0-2",
+    "nemochonk-nano-95b-a7b-preview",
 )
 _MISTRAL_5 = KnownModel(
     context_window=1_048_576,
     input_modalities=TEXT_AND_IMAGE,
     reasoning=ReasoningSupport(("low", "high", "max"), can_turn_off=False),
     image_cost=_MISTRAL_IMAGE_COST,
+    max_images=100,
     picks_own_sampling=True,
 )
 
@@ -237,9 +241,24 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
         ),
         _GLM_5,
     ),
-    (("zai-glm-5-3-flash", "zai-glm-5-3-flash-eu"), _GLM_5_3_FLASH),
+    (
+        (
+            "zai-glm-5-3-flash",
+            "zai-glm-5-3-flash-eu",
+            "glm-5.3-flash",
+            "glm-5.3-flash-eu",
+        ),
+        _GLM_5_3_FLASH,
+    ),
     (("zai-glm-5-3-flash-vibe-free",), _GLM_5_3_FLASH_VIBE_FREE),
-    (("deepseek-v4-1-flash-1017",), _DEEPSEEK_V4_1_FLASH),
+    (
+        (
+            "deepseek-v4-1-flash-1017",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-[0-9][0-9][0-9][0-9]",
+        ),
+        _DEEPSEEK_V4_1_FLASH,
+    ),
     (_claude("claude-haiku-5-5"), _claude_model(can_turn_off=True)),
     (
         _claude("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"),
@@ -326,8 +345,6 @@ KNOWN_MODELS: Sequence[KnownModelRow] = (
 # 8. Another Mistral server, such as a self-hosted install, can keep 8 for the same
 # model, so only a route on the `mistral` format to Mistral's public API reads it.
 MISTRAL_API_MAX_IMAGES: Sequence[MistralApiImageRow] = (
-    (("mistral-large-4", "mistral-large-4-0"), 100),
-    (_MISTRAL_5_IDS, 100),
     (("deepseek-v4-1-flash-1017",), 20),
     (("ministral-8b-2512",), 85),
 )

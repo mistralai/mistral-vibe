@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -31,17 +32,31 @@ impl Waiter {
 
 type Waiters = Option<HashMap<u64, Waiter>>;
 
-/// `None` once closed: a request can never wait on an app-server that is gone.
+/// `None` once closed: a request can never wait on an app-server that is gone. Also when the
+/// app-server last sent a frame, so a client can tell a quiet server from a silent one.
 #[derive(Clone)]
-pub struct Pending(Arc<Mutex<Waiters>>);
+pub struct Pending(Arc<Mutex<Waiters>>, Arc<Mutex<Instant>>);
 
 impl Default for Pending {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(Some(HashMap::new()))))
+        Self(
+            Arc::new(Mutex::new(Some(HashMap::new()))),
+            Arc::new(Mutex::new(crate::clock::real_now())),
+        )
     }
 }
 
 impl Pending {
+    /// The app-server sent a frame.
+    pub fn heard(&self) {
+        *self.1.lock().unwrap_or_else(|err| err.into_inner()) = crate::clock::real_now();
+    }
+
+    /// When the app-server last sent a frame, or when the client was wired before any.
+    pub fn last_heard(&self) -> Instant {
+        *self.1.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
     /// The reply channel for `id`; already failed when the app-server is closed.
     pub fn register(&self, id: u64) -> oneshot::Receiver<Reply> {
         let (tx, rx) = oneshot::channel();

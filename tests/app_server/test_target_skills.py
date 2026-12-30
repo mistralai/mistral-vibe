@@ -113,7 +113,7 @@ def test_agent_config_passes_materialized_skills_and_builtin_flag(
             config=SimpleNamespace(
                 providers=[provider],
                 api_stream_idle_timeout=0,
-                api_timeout=0,
+                api_timeout=720.0,
                 enable_subagents=False,
                 max_concurrent_subagents=2,
                 enable_background_processes=False,

@@ -829,3 +829,93 @@ fn a_queue_emptied_while_idle_lands_idle() {
     assert!(app.queue.is_empty(), "a paused head is never promoted");
     assert!(matches!(app.session.status, Status::Ready));
 }
+
+#[tokio::test]
+async fn server_auto_steer_keeps_prompt_visible_across_history_and_queue_update() {
+    let mut app = generating_app();
+    let client = stub();
+    mq::enqueue_prompt(&mut app, &client, "what about the docs?".to_owned());
+    let message_id = app.queue.items[0].message_id.clone();
+    mq::apply_event(&mut app, &client, accepted(&message_id, "q-1"));
+    assert!(app.view.transcript.contains(&message_id));
+    assert!(app.view.transcript.is_pending(&message_id));
+
+    let entry = json!({
+        "entry": {
+            "id": message_id,
+            "type": "message",
+            "role": "user",
+            "source": "turn_steer",
+            "content": [{"type": "text", "text": "what about the docs?"}],
+            "generationStatus": "completed",
+        }
+    });
+    assert!(mq::steering_history_added(&mut app, &client, &entry));
+    app.view.transcript.add(&entry);
+    mq::sync(&mut app, &client, &queue(&[], false));
+
+    assert!(app.queue.is_empty());
+    assert!(app.view.transcript.contains(&message_id));
+    assert!(!app.view.transcript.is_pending(&message_id));
+}
+
+#[tokio::test]
+async fn external_steer_of_non_head_prompt_survives_queue_update() {
+    let mut app = generating_app();
+    let client = stub();
+    app.queue.items = vec![
+        item("a", "first", Some("qa")),
+        item("b", "second", Some("qb")),
+    ];
+    mount(&mut app, "a", "first", true);
+    mount(&mut app, "b", "second", true);
+
+    let entry = json!({
+        "entry": {
+            "id": "b",
+            "type": "message",
+            "role": "user",
+            "source": "turn_steer",
+            "content": [{"type": "text", "text": "second"}],
+            "generationStatus": "completed",
+        }
+    });
+    assert!(mq::steering_history_added(&mut app, &client, &entry));
+    app.view.transcript.add(&entry);
+    mq::sync(&mut app, &client, &queue(&[("qa", "a")], false));
+
+    assert_eq!(app.queue.len(), 1);
+    assert_eq!(app.queue.items[0].message_id, "a");
+    assert!(app.view.transcript.contains("b"));
+    assert!(!app.view.transcript.is_pending("b"));
+}
+
+#[tokio::test]
+async fn reconcile_snapshot_settles_server_auto_steered_prompt_without_dropping_it() {
+    let mut app = generating_app();
+    let client = stub();
+    app.queue.items = vec![item("a", "what about the docs?", Some("qa"))];
+    mount(&mut app, "a", "what about the docs?", true);
+
+    let state: vibe_rs::server::PublicSessionState = serde_json::from_value(json!({
+        "eventId": 10,
+        "session": {"id": "sess"},
+        "history": [{
+            "id": "a",
+            "type": "message",
+            "role": "user",
+            "source": "turn_steer",
+            "content": [{"type": "text", "text": "what about the docs?"}],
+            "generationStatus": "completed",
+        }],
+        "turns": [{"id": "turn-1", "status": "in_progress"}],
+        "turnQueue": {"paused": false, "items": []},
+    }))
+    .unwrap();
+
+    mq::reconcile_snapshot(&mut app, &client, &state);
+
+    assert!(app.queue.is_empty());
+    assert!(app.view.transcript.contains("a"));
+    assert!(!app.view.transcript.is_pending("a"));
+}

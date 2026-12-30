@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import ValidationError
 
+from vibe.app_server._execution import log_failure, run_to_the_end
 from vibe.app_server._model import ProtocolModel, validate_backend_wire, validate_wire
 from vibe.app_server._streaming import finish_event_queue
 from vibe.app_server._turn_input import session_content_blocks
@@ -22,6 +24,7 @@ from vibe.app_server.events import (
     CallbackRequested,
     EventSequenceError,
     HistoryEntryAdded,
+    HistoryEntryUpdated,
     SessionCompacted,
     SessionContextCleared,
     SessionUpdated,
@@ -137,6 +140,8 @@ class _PublishedEvent:
 
 type _QueuedEvent = _PublishedEvent | _StreamClosed
 
+logger = logging.getLogger(__name__)
+
 _EVENT_QUEUE_MAX_SIZE = 256
 
 # Only the cancellation path is bounded, and not to make a wedged interrupt succeed --
@@ -173,6 +178,7 @@ class AppServerSession:  # noqa: PLR0904
         session_options: SessionOptions,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        close_server: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if capabilities.client_tools and client_tool_handler is None:
             raise ValueError("Client tool capabilities require a client tool handler")
@@ -195,6 +201,7 @@ class AppServerSession:  # noqa: PLR0904
         self._turn_started = asyncio.Event()
         self._turn_started.set()
         self._callback_sessions: dict[str, str] = {}
+        self._open_callbacks: dict[str, asyncio.Event] = {}
         self._events: asyncio.Queue[_QueuedEvent] = asyncio.Queue(
             maxsize=_EVENT_QUEUE_MAX_SIZE
         )
@@ -204,6 +211,7 @@ class AppServerSession:  # noqa: PLR0904
         self._message_task: asyncio.Task[None] | None = None
         self._handling_unsolicited_event = False
         self._closing = False
+        self._close_server = close_server
         self._client_tool_handler = client_tool_handler
         self._client_request_tasks: set[asyncio.Task[None]] = set()
 
@@ -219,6 +227,7 @@ class AppServerSession:  # noqa: PLR0904
         continue_session: bool = False,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        close_server: Callable[[], Awaitable[None]] | None = None,
     ) -> AppServerSession:
         from vibe.app_server.host import AppServerHost
 
@@ -231,15 +240,19 @@ class AppServerSession:  # noqa: PLR0904
             continue_session=continue_session,
             client_tool_handler=client_tool_handler,
             client_factory=client_factory,
+            close_server=close_server,
         )
         try:
             return await host.open_session()
         except BaseException:
-            await host.close()
+            await run_to_the_end(
+                log_failure(host.close(), "close app-server host after open failed"),
+                reraise_cancelled=False,
+            )
             raise
 
     @classmethod
-    async def open(
+    async def open(  # noqa: PLR0913 - keyword-only session options and lifecycle hooks
         cls,
         client: AppServerClient,
         *,
@@ -248,9 +261,11 @@ class AppServerSession:  # noqa: PLR0904
         session_options: SessionOptions | None = None,
         resume_session_id: str | None = None,
         continue_session: bool = False,
+        interrupt_left_turn: bool = False,
         session_kind: SessionKind = SessionKind.NORMAL,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        close_server: Callable[[], Awaitable[None]] | None = None,
     ) -> AppServerSession:
         if resume_session_id is not None and continue_session:
             raise ValueError("Cannot resume a specific session and continue the latest")
@@ -276,23 +291,37 @@ class AppServerSession:  # noqa: PLR0904
                 await client.request(
                     "session/resume",
                     SessionResumeParams(
-                        session_id=resume_session_id, agent_config=agent_config
+                        session_id=resume_session_id,
+                        agent_config=agent_config,
+                        interrupt_left_turn=interrupt_left_turn,
                     ),
                 ),
             ).state
-        bootstrap = await _read_bootstrap(client, state)
-        session = cls(
-            client,
-            bootstrap,
-            client_info,
-            capabilities,
-            agent_config,
-            client_tool_handler,
-            client_factory,
-        )
-        session._connection.adopt_initialized_session(state.session.id)
-        await session._ensure_attached()
-        return session
+        try:
+            bootstrap = await _read_bootstrap(client, state)
+            session = cls(
+                client,
+                bootstrap,
+                client_info,
+                capabilities,
+                agent_config,
+                client_tool_handler,
+                client_factory,
+                close_server=close_server,
+            )
+            session._connection.adopt_initialized_session(state.session.id)
+            await session._ensure_attached()
+            return session
+        except BaseException:
+            if close_server is not None:
+                await run_to_the_end(
+                    log_failure(
+                        close_server(),
+                        f"close in-process app server after opening {state.session.id} failed",
+                    ),
+                    reraise_cancelled=False,
+                )
+            raise
 
     @property
     def session_id(self) -> str:
@@ -901,6 +930,15 @@ class AppServerSession:  # noqa: PLR0904
             CallbackResultResponse, await client.request("callback/result", params)
         )
 
+    async def wait_for_callback_close(self, callback_id: str) -> None:
+        """Return once the callback is no longer open, e.g. its approval timed out.
+
+        shortcut: only this session's callbacks are seen closing, so a sub-agent's
+        never returns; upgrade once child sessions report their callbacks.
+        """
+        if (closed := self._open_callbacks.get(callback_id)) is not None:
+            await closed.wait()
+
     async def reject_callback(
         self, callback_id: str, error: CallbackResultError
     ) -> None:
@@ -950,29 +988,49 @@ class AppServerSession:  # noqa: PLR0904
         await self.resources.refresh()
 
     async def close(self) -> None:
-        await self.resources.telemetry.flush()
-        self._closing = True
-        client = self._connection.current
-        if client is not None:
-            with suppress(Exception):
-                validate_wire(
-                    SessionStopResponse,
-                    await client.request(
-                        "session/stop", SessionStopParams(session_id=self.session_id)
-                    ),
-                )
-        await self._connection.close()
-        if self._message_task is not None:
-            with suppress(asyncio.CancelledError):
-                await self._message_task
-            self._message_task = None
-        client_request_tasks = list(self._client_request_tasks)
-        for task in client_request_tasks:
-            task.cancel()
-        if client_request_tasks:
-            await asyncio.gather(*client_request_tasks, return_exceptions=True)
-            self._client_request_tasks.clear()
-        self._close_event_streams()
+        stopped = False
+        try:
+            await self.resources.telemetry.flush()
+            self._closing = True
+            client = self._connection.current
+            if client is not None:
+                try:
+                    validate_wire(
+                        SessionStopResponse,
+                        await client.request(
+                            "session/stop",
+                            SessionStopParams(session_id=self.session_id),
+                        ),
+                    )
+                    stopped = True
+                except Exception:
+                    logger.warning(
+                        "Failed to stop app-server session %s over RPC",
+                        self.session_id,
+                        exc_info=True,
+                    )
+        finally:
+            self._closing = True
+            try:
+                await self._connection.close()
+            finally:
+                try:
+                    if not stopped and self._close_server is not None:
+                        await self._close_server()
+                finally:
+                    if self._message_task is not None:
+                        with suppress(asyncio.CancelledError):
+                            await self._message_task
+                        self._message_task = None
+                    client_request_tasks = list(self._client_request_tasks)
+                    for task in client_request_tasks:
+                        task.cancel()
+                    if client_request_tasks:
+                        await asyncio.gather(
+                            *client_request_tasks, return_exceptions=True
+                        )
+                        self._client_request_tasks.clear()
+                    self._close_event_streams()
 
     async def _ensure_attached(self) -> AppServerClient:
         client = await self._connection.connect()
@@ -1186,6 +1244,7 @@ class AppServerSession:  # noqa: PLR0904
             return
         callback = params.callback
         self._callback_sessions[callback.callback_id] = callback.session_id
+        self._open_callbacks.setdefault(callback.callback_id, asyncio.Event())
         if (
             callback.session_id == self.session_id
             and self._state.projection.ensure_callback(callback)
@@ -1209,6 +1268,13 @@ class AppServerSession:  # noqa: PLR0904
             finish_event_queue(queue, closed)
 
     async def _publish_event(self, event: AppServerEvent) -> None:
+        if (
+            isinstance(event, HistoryEntryUpdated)
+            and isinstance(event.entry, PublicCallbackEntry)
+            and event.entry.state.status != "open"
+            and (closed := self._open_callbacks.pop(event.entry.callback_id, None))
+        ):
+            closed.set()
         if isinstance(event, TurnCompleted) and event.turn.id == self._consumed_turn_id:
             self._consumed_turn_id = None
             await self._events.put(_PublishedEvent(self._event_generation, event))

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 
 from vibe.core.platform_auth._mistral import OIDC_PRINCIPAL_PREFIX
 from vibe.observability.logging import logger
-from vibe.setup.auth._oidc_config import OidcError
+from vibe.setup.auth._oidc_config import OidcError, validate_oidc_url
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
 _PAGE_SIZE = 100
@@ -166,9 +166,33 @@ async def _fetch_organizations_best_effort(
         return []
 
 
+def _audience_base_url(
+    audience: str, *, action: str, suggest_organization_override: bool = True
+) -> str:
+    """Validate ``audience`` and return it without a trailing slash.
+
+    Fails fast with ``OidcError`` before any HTTP call when ``audience`` is
+    empty, not a valid HTTPS URL (loopback HTTP allowed), or contains
+    whitespace, control characters, userinfo, query, or fragment.
+    """
+    override = f" or {ORGANIZATION_ENV}" if suggest_organization_override else ""
+    if not audience.strip():
+        raise OidcError(f"OIDC {action} requires VIBE_CLI_OIDC_AUDIENCE{override}")
+    try:
+        validate_oidc_url(audience)
+    except OidcError as exc:
+        raise OidcError(
+            f"OIDC {action} requires a valid HTTPS VIBE_CLI_OIDC_AUDIENCE URL"
+            f"{override}: {exc}"
+        ) from None
+    return audience.rstrip("/")
+
+
 async def list_oidc_tenants(audience: str, id_token: str) -> list[OidcTenantOption]:
     """List every accessible (organization, workspace) pair for ``id_token``."""
-    base_url = audience.rstrip("/")
+    base_url = _audience_base_url(
+        audience, action="workspace listing", suggest_organization_override=False
+    )
     headers = {"Authorization": f"Bearer {id_token}"}
     try:
         async with (
@@ -223,10 +247,11 @@ async def discover_tenant(
     audience: str, id_token: str, workspace_id: str
 ) -> OidcTenant:
     """The selected workspace, else the first one the user belongs to."""
+    base_url = _audience_base_url(audience, action="workspace discovery")
     # Producer: dashboard/users/public/routes.py:list_workspaces, ordered by
     # organization then workspace name. Its route takes the ID token without
     # tenant headers (vortex remote-auth-api-no-mandatory-customer).
-    url = f"{audience.rstrip('/')}/v1/users/me/workspaces"
+    url = f"{base_url}/v1/users/me/workspaces"
     headers = {"Authorization": f"Bearer {id_token}"}
     async with VibeAsyncHTTPClient(
         verify=build_ssl_context(), follow_redirects=False, timeout=_PAGE_TIMEOUT_S

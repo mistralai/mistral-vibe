@@ -58,7 +58,7 @@ fn markdown_app(text: &str) -> App {
     let banner = app
         .view
         .banner
-        .view(&app.session.startup_config, None, WIDTH);
+        .view(&app.session.startup_config, None, false, WIDTH);
     let top = i32::from(banner.lines().len() as u16 + 1);
     app.view.selection_region.end_exclusive = true;
     app.selection.region = Some(Selection {

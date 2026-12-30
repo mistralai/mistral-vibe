@@ -54,6 +54,8 @@ class GatedCall:
     arguments: Mapping[str, JsonValue]
     can_ask_user: bool
     """False for headless runs, where nobody can answer a prompt."""
+    resolved_path: str | None = None
+    """Canonical path opened by a file tool, when the runtime resolved one."""
 
 
 @dataclass(frozen=True, slots=True)

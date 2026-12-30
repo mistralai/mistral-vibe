@@ -8,7 +8,8 @@ use crate::core::features::compaction::{
     PartialSummary, PendingCompaction,
 };
 use crate::core::features::programmatic_tool_calling::{
-    PendingProgramOperation, ProgramExecution, ProgramFunctionRecord, ProgramOperationRecord,
+    PendingProgramOperation, ProgramExecution, ProgramOperation, ProgramOperationRecord,
+    ToolFunction,
 };
 use crate::core::features::repeated_tool_failure::{FailingCalls, ProgramCalls, ProgramFailure};
 use crate::core::features::skills;
@@ -82,6 +83,7 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
                 TurnInputKind::Context,
                 Vec::new(),
                 vec![HookContextMessage {
+                    unknown: Default::default(),
                     content: vec![text_block("Agent result from /root/worker: done")],
                 }],
             ),
@@ -126,30 +128,38 @@ pub(super) fn fixture_cases() -> Vec<FixtureCase> {
         terminal_case(
             "terminal-completed.json",
             TurnOutcome::Completed {
+                unknown: Default::default(),
                 output: vec![ContentBlock::image("aW1hZ2U=", "image/png")],
             },
         ),
         terminal_case(
             "terminal-rejected.json",
             TurnOutcome::Rejected {
+                unknown: Default::default(),
                 reason: "policy rejected the completion".to_string(),
             },
         ),
         terminal_case(
             "terminal-failed.json",
             TurnOutcome::Failed {
+                error_unknown: Default::default(),
+                unknown: Default::default(),
                 error: protocol_error("provider_failed", "provider request failed"),
             },
         ),
         terminal_case(
             "terminal-interrupted.json",
             TurnOutcome::Interrupted {
+                unknown: Default::default(),
                 reason: Some("user stopped the turn".to_string()),
             },
         ),
         terminal_case(
             "terminal-interrupted-without-reason.json",
-            TurnOutcome::Interrupted { reason: None },
+            TurnOutcome::Interrupted {
+                unknown: Default::default(),
+                reason: None,
+            },
         ),
     ];
     cases
@@ -167,7 +177,9 @@ fn align_synthetic_turn_context(state: &mut HarnessState) {
     let committed_or_terminal = match &state.turn {
         TurnState::Active(active) => !active.is_awaiting_pre_agent_hook(),
         TurnState::Terminal { .. } => true,
-        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => false,
+        TurnState::Idle { .. } | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+            false
+        }
     };
     if committed_or_terminal {
         state
@@ -250,8 +262,10 @@ fn source_image_state() -> HarnessState {
 fn idle_history_notifications_state() -> HarnessState {
     let mut state = historical_state();
     let pending = Notification {
+        unknown: Default::default(),
         id: "notification-pending".to_string(),
         source: NotificationSource::BackgroundProcess {
+            unknown: Default::default(),
             process_id: "process-1".to_string(),
             status: ProcessTerminalStatus::Completed,
             exit_code: Some(0),
@@ -261,8 +275,8 @@ fn idle_history_notifications_state() -> HarnessState {
         content: vec![text_block("notification attachment")],
     };
     state.pending_input = PendingInput::try_from_parts(
-        vec![PendingEntry::Notification(pending)],
-        vec!["notification-received".to_string()],
+        vec![PendingEntry::Notification(pending).into()],
+        vec!["notification-received".to_string().into()],
     )
     .unwrap();
     state
@@ -336,6 +350,7 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
                     PartialSummary::new(
                         Some("The user asked to rename the config".to_string()),
                         Some(TokenUsage {
+                            unknown: Default::default(),
                             input_tokens: 1_200,
                             output_tokens: 300,
                             total_tokens: 1_500,
@@ -354,9 +369,11 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
     });
     let phase = match compaction_projection {
         None => ActivePhase::AwaitingCompletion {
+            unknown: Default::default(),
             action_id: crate::core::action_id::completion("checkpoint-fixture-task", 2, 3),
         },
         Some(projection) => ActivePhase::AwaitingCompaction {
+            unknown: Default::default(),
             pending: PendingCompaction::in_turn(
                 crate::core::action_id::compaction("checkpoint-fixture-task", 3),
                 turn_id.clone(),
@@ -366,6 +383,8 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         },
     };
     state.turn = TurnState::Active(ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id,
         iterations,
         phase,
@@ -374,6 +393,7 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
@@ -384,16 +404,22 @@ fn awaiting_state(compaction: Option<CompactionFixturePhase>) -> HarnessState {
         crate::core::features::compaction::EstimateCorrection::restore(1.25)
             .expect("fixture estimate correction is valid");
     state.last_reported_context_tokens = Some(41_000);
-    state.committed_token_usage = Some(CommittedTokenUsage {
-        input_tokens: 96_000,
-        output_tokens: 4_500,
-        cached_input_tokens: 64_000,
-    });
-    state.turn_token_usage = Some(CommittedTokenUsage {
-        input_tokens: 41_000,
-        output_tokens: 1_500,
-        cached_input_tokens: 32_000,
-    });
+    state.committed_token_usage = Some(
+        CommittedTokenUsage {
+            input_tokens: 96_000,
+            output_tokens: 4_500,
+            cached_input_tokens: 64_000,
+        }
+        .into(),
+    );
+    state.turn_token_usage = Some(
+        CommittedTokenUsage {
+            input_tokens: 41_000,
+            output_tokens: 1_500,
+            cached_input_tokens: 32_000,
+        }
+        .into(),
+    );
     state
 }
 
@@ -401,6 +427,7 @@ fn between_turn_manual_compaction_state() -> HarnessState {
     let mut state = historical_state();
     let projection = fixture_projection(&state, "preserve fixture details");
     state.turn = TurnState::Compacting {
+        unknown: Default::default(),
         pending: PendingCompaction::between_turns(
             crate::core::action_id::compaction("checkpoint-fixture-task", 3),
             CompactionTrigger::Manual,
@@ -421,10 +448,14 @@ fn pre_agent_hook_state(
     let mut state = empty_state();
     let turn_id = "turn-pre-agent".to_string();
     state.turn = TurnState::Active(ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id: turn_id.clone(),
         iterations: 0,
         phase: ActivePhase::AwaitingHook {
+            unknown: Default::default(),
             pending: PendingLifecycleHook::PreAgentTurn {
+                unknown: Default::default(),
                 action_id: hook_action_id(&turn_id, HookPoint::PreAgentTurn),
                 hook_binding_ids: vec!["hook-pre-agent".to_string()],
                 turn_id,
@@ -439,6 +470,7 @@ fn pre_agent_hook_state(
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
@@ -490,9 +522,12 @@ fn context_turn_input_state() -> HarnessState {
 /// A running Turn that committed its input and waits on its model reply.
 fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
     ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id: turn_id.to_string(),
         iterations: 1,
         phase: ActivePhase::AwaitingCompletion {
+            unknown: Default::default(),
             action_id: crate::core::action_id::completion("checkpoint-fixture-task", 2, 5),
         },
         pending_context: Vec::new(),
@@ -500,6 +535,7 @@ fn committed_turn(turn_id: &str, delivered_steering: u32) -> ActiveTurn {
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering,
         input_reduced: false,
         program_calls: Vec::new(),
@@ -517,11 +553,13 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         .expect("the fixture context measures");
     let pending = match point {
         HookPoint::PreLlmCall => PendingLifecycleHook::PreLlmCall {
+            unknown: Default::default(),
             action_id,
             hook_binding_ids,
             completion_action_id,
         },
         HookPoint::PostLlmCall => PendingLifecycleHook::PostLlmCall {
+            unknown: Default::default(),
             action_id,
             hook_binding_ids,
             completion_action_id,
@@ -529,6 +567,7 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
             context: context.clone(),
         },
         HookPoint::PostAgentTurn => PendingLifecycleHook::PostAgentTurn {
+            unknown: Default::default(),
             action_id,
             hook_binding_ids,
             completion_action_id,
@@ -538,14 +577,20 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
         point => panic!("unsupported completion-hook fixture point: {point:?}"),
     };
     state.turn = TurnState::Active(ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id: "turn-hook".to_string(),
         iterations: 2,
-        phase: ActivePhase::AwaitingHook { pending },
+        phase: ActivePhase::AwaitingHook {
+            unknown: Default::default(),
+            pending,
+        },
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
@@ -556,12 +601,15 @@ fn completion_hook_state(point: HookPoint) -> HarnessState {
 
 fn completion_candidate() -> CompletionCandidate {
     CompletionCandidate {
+        unknown: Default::default(),
         message: CandidateMessage {
+            unknown: Default::default(),
             role: AssistantRole::Assistant,
             content: vec![AssistantPart::Content(text_block("candidate answer"))],
         },
         finish_reason: CompletionFinishReason::Stop,
         usage: Some(TokenUsage {
+            unknown: Default::default(),
             input_tokens: 10,
             output_tokens: 4,
             total_tokens: 14,
@@ -589,16 +637,23 @@ fn tool_batch_state() -> HarnessState {
             &executions,
         )));
     state.turn = TurnState::Active(ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id: "turn-tools".to_string(),
         iterations: 4,
         phase: ActivePhase::AwaitingToolBatch {
-            batch: ToolBatch { executions },
+            unknown: Default::default(),
+            batch: ToolBatch {
+                unknown: Default::default(),
+                executions,
+            },
         },
         pending_context: Vec::new(),
         model_input_ready: false,
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering: 0,
         input_reduced: false,
         program_calls: vec![ProgramCalls {
@@ -609,11 +664,14 @@ fn tool_batch_state() -> HarnessState {
                     arguments: json!({"path": "notes.txt"}),
                     error: json!({"code": "file_not_found", "message": "notes.txt: no such file"}),
                     content: vec![ContentBlock::text("notes.txt: no such file")],
+                    unknown: Default::default(),
                 },
                 count: 2,
                 every_call: true,
+                unknown: Default::default(),
             },
             stopped: true,
+            unknown: Default::default(),
         }],
         connector_guidance_shown: BTreeSet::from(["github".to_string()]),
     });
@@ -621,10 +679,13 @@ fn tool_batch_state() -> HarnessState {
         vec![
             PendingEntry::Steering(StoredMessage::visible(Message::user_text(
                 "steer after the current batch",
-            ))),
+            )))
+            .into(),
             PendingEntry::Notification(Notification {
+                unknown: Default::default(),
                 id: "notification-after-steering".to_string(),
                 source: NotificationSource::BackgroundProcess {
+                    unknown: Default::default(),
                     process_id: "process-2".to_string(),
                     status: ProcessTerminalStatus::Completed,
                     exit_code: Some(0),
@@ -632,7 +693,8 @@ fn tool_batch_state() -> HarnessState {
                 level: NotificationLevel::Info,
                 message: "background process completed".to_string(),
                 content: Vec::new(),
-            }),
+            })
+            .into(),
         ],
         Vec::new(),
     )
@@ -659,10 +721,14 @@ fn skill_read_state() -> HarnessState {
             std::slice::from_ref(&execution),
         )));
     state.turn = TurnState::Active(ActiveTurn {
+        queued_unknown: Default::default(),
+        unknown: Default::default(),
         turn_id: "turn-skill-read".to_string(),
         iterations: 1,
         phase: ActivePhase::AwaitingToolBatch {
+            unknown: Default::default(),
             batch: ToolBatch {
+                unknown: Default::default(),
                 executions: vec![execution],
             },
         },
@@ -671,6 +737,7 @@ fn skill_read_state() -> HarnessState {
         output_limit_retries: 0,
         text_tool_call_retries: 0,
         output_type: None,
+        output_type_unknown: Default::default(),
         delivered_steering: 0,
         input_reduced: false,
         program_calls: Vec::new(),
@@ -705,9 +772,11 @@ fn tool_batch_assistant_message(executions: &[ToolExecution]) -> Message {
             .iter()
             .map(|execution| {
                 AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                    unknown: Default::default(),
                     id: execution.call.id.clone(),
                     name: execution.call.name.clone(),
                     arguments: ToolArguments::Json {
+                        unknown: Default::default(),
                         raw: serde_json::to_string(&execution.call.arguments).unwrap(),
                         value: execution.call.arguments.clone(),
                     },
@@ -776,8 +845,11 @@ fn direct_post_hook_execution() -> ToolExecution {
                 hook_binding_ids: vec!["hook-direct-post".to_string()],
                 result: successful_tool_result("raw direct result"),
                 duration_ms: None,
+                unknown: Default::default(),
+                result_unknown: Default::default(),
             },
             call,
+            call_unknown: Default::default(),
         }),
     }
 }
@@ -797,13 +869,11 @@ fn completed_execution() -> ToolExecution {
                 }
             }),
         ),
-        state: ToolExecutionState::Completed {
-            message: Message::tool_success_text(
-                call_id.to_string(),
-                "read_file".to_string(),
-                "completed direct result",
-            ),
-        },
+        state: ToolExecutionState::completed(Message::tool_success_text(
+            call_id.to_string(),
+            "read_file".to_string(),
+            "completed direct result",
+        )),
     }
 }
 
@@ -815,13 +885,11 @@ fn completed_failure_execution() -> ToolExecution {
             "read_file",
             json!({ "path": "missing-completed.txt" }),
         ),
-        state: ToolExecutionState::Completed {
-            message: Message::tool_failure_text(
-                call_id.to_string(),
-                "read_file".to_string(),
-                "completed direct failure",
-            ),
-        },
+        state: ToolExecutionState::completed(Message::tool_failure_text(
+            call_id.to_string(),
+            "read_file".to_string(),
+            "completed direct failure",
+        )),
     }
 }
 
@@ -842,10 +910,12 @@ fn program_execution(message_count: usize) -> ToolExecution {
     let post_call = external_read_call(&post_id, ToolOrigin::Programmatic, "effective-post.txt");
     let operations = vec![
         ProgramOperationRecord::InternalResolved {
+            unknown: Default::default(),
             id: operation_id("step", 0),
             value: json!(1_700_000_000_000_u64),
         },
         ProgramOperationRecord::InternalRejected {
+            unknown: Default::default(),
             id: operation_id("step", 1),
             error: json!({ "name": "SyntaxError", "message": "unexpected end of JSON" }),
         },
@@ -881,19 +951,24 @@ fn program_execution(message_count: usize) -> ToolExecution {
                         hook_binding_ids: vec!["hook-program-post".to_string()],
                         result: successful_tool_result("raw program result"),
                         duration_ms: None,
+                        unknown: Default::default(),
+                        result_unknown: Default::default(),
                     },
                     call: post_call,
+                    call_unknown: Default::default(),
                 },
                 requested_sleep_seconds: None,
             }),
         },
         ProgramOperationRecord::ExternalResolved {
+            unknown: Default::default(),
             id: resolved_id,
             function: program_function("read_file", json!({ "path": "resolved.txt" })),
             value: json!({ "path": "resolved.txt", "content": "resolved" }),
             content: vec![ContentBlock::image("cHJldmlldw==", "image/png")],
         },
         ProgramOperationRecord::ExternalRejected {
+            unknown: Default::default(),
             id: rejected_id,
             function: program_function("read_file", json!({ "path": "missing.txt" })),
             error: json!({ "code": "not_found", "message": "missing.txt was not found" }),
@@ -906,15 +981,15 @@ fn program_execution(message_count: usize) -> ToolExecution {
             "run_typescript",
             json!({ "code": fixture_program_code() }),
         ),
-        state: ToolExecutionState::ProgramPending {
-            execution: ProgramExecution::restore(
+        state: ToolExecutionState::program_pending(
+            ProgramExecution::restore(
                 fixture_program_code().to_string(),
-                operations,
+                operations.into_iter().map(ProgramOperation::from).collect(),
                 0,
                 Default::default(),
             )
             .unwrap(),
-        },
+        ),
     }
 }
 
@@ -934,8 +1009,9 @@ fn fixture_program_code() -> &'static str {
 }"#
 }
 
-fn program_function(name: &str, arguments: Value) -> ProgramFunctionRecord {
-    ProgramFunctionRecord {
+fn program_function(name: &str, arguments: Value) -> ToolFunction {
+    ToolFunction {
+        unknown: Default::default(),
         name: name.to_string(),
         arguments,
     }
@@ -978,7 +1054,11 @@ fn terminal_case(file_name: &'static str, outcome: TurnOutcome) -> FixtureCase {
     let mut state = historical_state();
     let turn_id = file_name.trim_end_matches(".json").to_string();
     state.last_finished_turn_id = Some(turn_id.clone());
-    state.turn = TurnState::Terminal { turn_id, outcome };
+    state.turn = TurnState::Terminal {
+        unknown: Default::default(),
+        turn_id,
+        outcome,
+    };
     FixtureCase { file_name, state }
 }
 

@@ -2857,12 +2857,18 @@ async def test_unified_a_session_following_a_new_account_fetches_its_catalog(
         ModelCatalogKey, "current", classmethod(lambda _cls, *_args: other)
     )
 
-    await adapter._settle_configuration()
-    for _ in range(50):
-        if fetch.await_count == 2:
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.05)
+    adopted = asyncio.Event()
+
+    def on_adopted(key: ModelCatalogKey) -> None:
+        if key == other:
+            adopted.set()
+
+    unsubscribe = process_services.model_catalog._cache.on_adopted(on_adopted)
+    try:
+        await adapter._settle_configuration()
+        await adopted.wait()
+    finally:
+        unsubscribe()
     await adapter._settle_configuration()
 
     assert fetch.await_count == 2

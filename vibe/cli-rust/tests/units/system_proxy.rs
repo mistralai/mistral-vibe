@@ -110,17 +110,26 @@ async fn request_error_details_names_the_deepest_cause() {
     );
 }
 
-use super::setup_probe::ENV_LOCK;
+use super::setup_probe::{EnvRestore, ENV_LOCK};
 use vibe_rs::setup::auth::sign_in_gateway::SignInGateway;
 use vibe_rs::utils::system_proxy::proxy_for_scheme;
+
+/// Both cases of every proxy var: env_url reads lowercase first, so tests clear all upfront and restore on drop.
+const PROXY_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 #[test]
 fn proxy_for_scheme_follows_the_env_precedence() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    std::env::remove_var("HTTP_PROXY");
-    std::env::remove_var("http_proxy");
-    std::env::remove_var("ALL_PROXY");
-    std::env::remove_var("all_proxy");
+    let _restore = EnvRestore::cleared(&PROXY_VARS);
     std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:10");
     assert_eq!(
         proxy_for_scheme("https").as_deref(),
@@ -135,11 +144,22 @@ fn proxy_for_scheme_follows_the_env_precedence() {
     std::env::remove_var("https_proxy");
     #[cfg(not(target_os = "windows"))]
     assert_eq!(proxy_for_scheme("https"), None);
+    // Pin the lowercase-wins precedence hermetically; Windows aliases both cases to one variable.
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::set_var("https_proxy", "http://127.0.0.1:1");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:2");
+        assert_eq!(
+            proxy_for_scheme("https").as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+    }
 }
 
 #[test]
 fn the_gateway_names_the_effective_proxy() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _restore = EnvRestore::cleared(&PROXY_VARS);
     std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:10");
     let gateway = SignInGateway::new(
         "https://console.example.com",
@@ -160,19 +180,24 @@ fn the_gateway_names_the_effective_proxy() {
     assert_eq!(gateway.proxy.as_deref(), Some("http://127.0.0.1:9"));
     std::env::remove_var("HTTPS_PROXY");
     std::env::remove_var("https_proxy");
-    let gateway = SignInGateway::new(
-        "https://console.example.com",
-        "https://api.example.com",
-        false,
-        false,
-    )
-    .unwrap();
-    assert_eq!(gateway.proxy, None);
+    // None only where no registry proxy exists: Windows machines with one supply a value.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let gateway = SignInGateway::new(
+            "https://console.example.com",
+            "https://api.example.com",
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(gateway.proxy, None);
+    }
 }
 
 #[test]
 fn proxy_credentials_are_redacted_in_diagnostics() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _restore = EnvRestore::cleared(&PROXY_VARS);
     std::env::set_var("HTTPS_PROXY", "http://user:pass@127.0.0.1:8080");
     let gateway = SignInGateway::new(
         "https://console.example.com",
@@ -194,8 +219,6 @@ fn proxy_credentials_are_redacted_in_diagnostics() {
         vibe_rs::utils::system_proxy::redact_proxy_url("proxy:3128"),
         "proxy:3128"
     );
-    std::env::remove_var("HTTPS_PROXY");
-    std::env::remove_var("https_proxy");
 }
 
 use vibe_rs::utils::system_proxy::{proxy_action, ProxyAction};
@@ -203,23 +226,14 @@ use vibe_rs::utils::system_proxy::{proxy_action, ProxyAction};
 #[test]
 fn a_lone_no_proxy_wins_over_the_registry_like_getproxies() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    for name in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
-        std::env::remove_var(name);
-    }
+    let _restore = EnvRestore::cleared(&PROXY_VARS);
     // Auto only where no registry proxy exists: Windows CI machines set their own.
     #[cfg(not(target_os = "windows"))]
     assert_eq!(proxy_action(), ProxyAction::Auto);
     // An empty NO_PROXY keeps the registry in charge, a lone one wins wholesale.
     std::env::set_var("NO_PROXY", "");
+    // Same gate as above.
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(proxy_action(), ProxyAction::Auto);
     std::env::set_var("NO_PROXY", "*.corp.com,10.0.0.0/8");
     assert_eq!(proxy_action(), ProxyAction::Direct);

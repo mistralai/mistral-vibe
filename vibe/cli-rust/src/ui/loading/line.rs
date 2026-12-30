@@ -9,36 +9,40 @@ use super::{failure, format_elapsed, hint, WAITING_GLYPH};
 use crate::app::{App, Status};
 use crate::hints::Hint;
 use crate::ui::theme;
+use crate::utils::text::format_compact_count;
 
 /// The loading line's spans drawn at `width`; `None` when there is nothing to show or a startup failure shows instead.
 pub(super) fn spans(app: &App, width: u16) -> Option<Vec<Span<'static>>> {
-    let full = build(app, Some(width), true)?;
-    if app.view.loading.egg.is_none() {
-        return Some(full);
+    let egg = app.view.loading.egg.is_some();
+    let tokens = crate::turn_tokens::shown(app).is_some();
+    let plain = build(app, Some(width), false, false)?;
+    if !egg && !tokens {
+        return Some(plain);
     }
-    let rows = super::wrap::rows(full.clone(), width);
-    let clipped = rows
-        .first()
-        .is_some_and(|row| row.width() > usize::from(width));
-    if rows.len() == 1 && !clipped {
-        return Some(full);
-    }
-    let plain = build(app, Some(width), false);
-    // An easter egg never costs the line a row nor gets cut: the plain label shows instead.
-    match plain {
-        Some(plain) if clipped || rows.len() > super::wrap::rows(plain.clone(), width).len() => {
-            Some(plain)
-        }
-        _ => Some(full),
-    }
+    // The token count, then an easter egg, never costs the line a row nor gets cut: each drops in turn.
+    let floor = super::wrap::rows(plain.clone(), width).len();
+    let fits = |spans: &Vec<Span<'static>>| {
+        let rows = super::wrap::rows(spans.clone(), width);
+        rows.len() <= floor && rows.iter().all(|row| row.width() <= usize::from(width))
+    };
+    [(egg, tokens), (egg, false), (false, tokens)]
+        .into_iter()
+        .filter_map(|(egg, tokens)| build(app, Some(width), egg, tokens))
+        .find(fits)
+        .or(Some(plain))
 }
 
-/// The spans with the plain label, which layout measures so an easter egg only fills room already free; its natural form without `width`.
+/// The spans with the plain label and no token count, which layout measures so either only fills room already free; its natural form without `width`.
 pub(super) fn measured(app: &App, width: Option<u16>) -> Option<Vec<Span<'static>>> {
-    build(app, width, false)
+    build(app, width, false, false)
 }
 
-fn build(app: &App, width: Option<u16>, show_egg: bool) -> Option<Vec<Span<'static>>> {
+fn build(
+    app: &App,
+    width: Option<u16>,
+    show_egg: bool,
+    show_tokens: bool,
+) -> Option<Vec<Span<'static>>> {
     // The main loading row is hidden while a subagent is viewed, which
     // shows the subagent's own status instead (Running / Waiting for input)
     // and the key that interrupts it.
@@ -114,22 +118,32 @@ fn build(app: &App, width: Option<u16>, show_egg: bool) -> Option<Vec<Span<'stat
 
     // Background slash commands have no timer or controls; manual shell commands do.
     // Startup offers no turn interruption; the queue header carries its cancellation.
-    let background = app.view.command_loading && app.session.shell_operation_id.is_none();
+    let background = app.view.command_loading && app.session.shell_operations.is_empty();
     if background || app.session.status == Status::Starting {
         let hints = queue_hints.map(<[_]>::to_vec).unwrap_or_default();
         hint::push(&mut spans, String::new(), &hints);
         return Some(spans);
     }
 
-    // Status is always `Generating` here (draw returned above otherwise).
-    let elapsed = match (app.session.shell_started_at, app.session.status) {
-        (Some(since), _) => anim.elapsed(since),
-        (None, Status::Generating { since }) => anim.elapsed(since),
+    // A turn times the line; the earliest `!` command times it once no turn runs.
+    let shell_since = app
+        .session
+        .shell_operations
+        .iter()
+        .map(|op| op.started_at)
+        .min();
+    let elapsed = match (app.session.status, shell_since) {
+        (Status::Generating { since }, _) | (_, Some(since)) => anim.elapsed(since),
         _ => Duration::default(),
     };
     let hints = queue_hints.map_or_else(|| hint::running(app), <[_]>::to_vec);
     let timer = format!("{} ", format_elapsed(elapsed.as_secs()));
-    hint::push(&mut spans, timer.clone(), &hints);
+    let tokens = crate::turn_tokens::shown(app).filter(|_| show_tokens && !waiting);
+    let prefix = match tokens {
+        Some(count) => format!("{timer}↓{} ", format_compact_count(count)),
+        None => timer.clone(),
+    };
+    hint::push(&mut spans, prefix, &hints);
     // A callback is waiting for the user to stop typing.
     let note = (crate::question_app::waiting(app)
         || (app.approval.active.is_none() && app.approval.has_pending()))

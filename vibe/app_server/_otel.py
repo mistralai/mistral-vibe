@@ -44,7 +44,9 @@ from vibe.utils.keyring_reads import after_keyring_reads
 
 if TYPE_CHECKING:
     from mistralai.observability.otel import Observability, OperationDataTransformer
+    from opentelemetry.metrics import Meter
     from opentelemetry.sdk._logs.export import LogRecordExporter
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
     from opentelemetry.sdk.trace.export import SpanExporter
 
     from vibe.core.config.models import ProviderConfig
@@ -251,7 +253,10 @@ def _build_strict_span_exporter(target: _ExportTarget) -> SpanExporter:
 
 
 def _create_observability(
-    config: OtelConfig, target: _ExportTarget, span_exporter: SpanExporter | None
+    config: OtelConfig,
+    target: _ExportTarget,
+    span_exporter: SpanExporter | None,
+    metric_reader: InMemoryMetricReader,
 ) -> Observability:
     from mistralai.observability.otel import (
         DEFAULT_SENSITIVE_ATTRIBUTE_KEYS,
@@ -260,7 +265,6 @@ def _create_observability(
         ObservabilityConfig,
         RegexRedactionPolicy,
     )
-    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
     policy: tuple[OperationDataTransformer, ...] = {
         OtelRedactionMode.STRICT: (
@@ -282,12 +286,14 @@ def _create_observability(
             endpoint=target.endpoint,
             headers=target.headers,
         )
-        # Traces only: metrics stay in memory and logs are dropped.
+        # Traces only: metrics stay in memory (``self._metric_reader``, for a
+        # process-local consumer such as the event loop health summary) and
+        # logs are dropped.
         return Observability.create(
             obs_cfg,
             operation_data_transformers=policy,
             span_exporter=exporter,
-            metric_reader=InMemoryMetricReader(),
+            metric_reader=metric_reader,
             log_exporter=_dropped_log_exporter(),
         )
     except Exception:
@@ -305,6 +311,7 @@ class ProcessOtel:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._obs: Observability | None = None
+        self._metric_reader: InMemoryMetricReader | None = None
         self._endpoint: str | None = None
         self._configured_redaction: OtelRedactionMode | None = None
         self._enabled = False
@@ -340,6 +347,32 @@ class ProcessOtel:
     def facade(self) -> Observability | None:
         with self._lock:
             return self._obs if self._enabled else None
+
+    @property
+    def meter(self) -> Meter | None:
+        """This process's own OpenTelemetry meter, once configured and enabled.
+
+        Bound to the isolated ``MeterProvider`` this owner builds for itself,
+        never the OpenTelemetry global API: ``ProcessOtel`` installs no
+        globals (every owner's pipeline is independent), so an instrument
+        created from ``opentelemetry.metrics.get_meter`` would never reach
+        this reader or any exporter this owner configures. ``None`` until
+        ``configure``/``start_configure`` finishes, or when disabled.
+        """
+        with self._lock:
+            if not self._enabled or self._obs is None:
+                return None
+            return self._obs._sdk().meter
+
+    @property
+    def metric_reader(self) -> InMemoryMetricReader | None:
+        """This owner's in-memory metric reader, once configured and enabled.
+
+        Lets a process-local consumer (the event loop health summary) read
+        its own instruments back without waiting for an exporter.
+        """
+        with self._lock:
+            return self._metric_reader if self._enabled else None
 
     def state_snapshot(
         self,
@@ -397,7 +430,9 @@ class ProcessOtel:
             ):
                 return
             self._configure_claimed = True
+
         obs: Observability | None = None
+        reader: InMemoryMetricReader | None = None
         endpoint: str | None = None
         redaction: OtelRedactionMode | None = None
         mark_configured = False
@@ -405,7 +440,10 @@ class ProcessOtel:
             if config.enable_telemetry and config.enable_otel:
                 resolved = _resolve_export_target(config) if target is None else target
                 if resolved is not None:
-                    obs = _create_observability(config, resolved, span_exporter)
+                    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+                    reader = InMemoryMetricReader()
+                    obs = _create_observability(config, resolved, span_exporter, reader)
                     endpoint = resolved.endpoint
                     redaction = config.otel_redaction
             mark_configured = True
@@ -417,6 +455,7 @@ class ProcessOtel:
             with self._lock:
                 if obs is not None and not (self._closing or self._shutdown_started):
                     self._obs = obs
+                    self._metric_reader = reader
                     self._endpoint = endpoint
                     self._configured_redaction = redaction
                     self._enabled = True

@@ -140,13 +140,11 @@ class LocalGenAISpans:
         self, facade: Observability, event: genai_spans.ToolSpan, ids: tuple[int, int]
     ) -> tuple[otel_models.Operation, str | None]:
         res = event.result
-        app = res.meta.get("approval") if res and isinstance(res.meta, dict) else None
+        gate = event.approval
         approval = None
-        if isinstance(app, dict):
-            skip = app.get("decision") == "skip"
-            approval = (
-                "denied" if skip else _APPROVALS.get(str(app.get("approvalType")))
-            )
+        if gate is not None:
+            skip = gate.decision == "skip"
+            approval = "denied" if skip else _APPROVALS.get(gate.approval_type)
         payload: object = res.structured_content if res else None
         if res and payload is None:
             if isinstance(res, proto.RustToolSuccessResult) or res.content:

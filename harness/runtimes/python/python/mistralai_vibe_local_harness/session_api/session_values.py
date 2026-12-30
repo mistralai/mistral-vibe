@@ -16,6 +16,7 @@ from pydantic import (
     GetJsonSchemaHandler,
     JsonValue,
     Tag,
+    TypeAdapter,
     ValidationInfo,
     model_serializer,
     model_validator,
@@ -25,6 +26,26 @@ from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema, PydanticCustomError, PydanticOmit, core_schema
 
 EMBEDDED_RESOURCE_URI_PREFIX = "vibe-agents://embedded-resources/"
+
+MAX_TIMEOUT_SECONDS = 1_000_000_000
+# A timeout: positive and finite, with no upper bound. Sessions, Agents Controller rows and workflow
+# histories save these values, and a maximum would refuse what an earlier build saved (ADR 0044
+# rule 2), so the code that waits on a timeout bounds the wait with `bounded_wait_seconds`.
+PositiveFiniteSeconds = Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+OptionalPositiveFiniteSeconds = Annotated[
+    float | None, Field(gt=0, strict=True, allow_inf_nan=False)
+]
+POSITIVE_FINITE_SECONDS_ADAPTER: TypeAdapter[float] = TypeAdapter(PositiveFiniteSeconds)
+
+
+def bounded_wait_seconds(seconds: float) -> float:
+    """``seconds``, or ``MAX_TIMEOUT_SECONDS`` (about 31.7 years) when it is longer.
+
+    A timeout has no upper bound, and a longer wait overflows the conversions that take it: a
+    socket timeout past about 9.2e9 seconds, MCP 1's ``timedelta`` past about 8.6e13 seconds, a
+    count of milliseconds near the float maximum.
+    """
+    return min(seconds, MAX_TIMEOUT_SECONDS)
 
 
 REQUEST_CONTEXT = {"request": True}

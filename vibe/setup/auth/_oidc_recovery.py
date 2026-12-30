@@ -347,12 +347,21 @@ def cli_login_unavailable_reason(
             "In-app `/login` is unavailable while `VIBE_AUTH_MECHANISM=api_key` "
             "is set. Unset `VIBE_AUTH_MECHANISM` or run `vibe --setup`."
         )
+    from vibe.utils.session_environment import session_variables
+
+    pinned_console_url = pinned_console_url_from_env(
+        environ=session_variables() if environ is None else environ
+    )
+    if pinned_console_url is not None:
+        return (
+            "In-app `/login` is only available for public Mistral accounts; "
+            "your configuration uses a custom or self-hosted provider. "
+            "Run `vibe --setup` to configure authentication."
+        )
     if config is not None:
         provider = config.get_mistral_provider()
         if provider is None or not _is_public_mistral_saas_provider(
-            config,
-            provider,
-            pinned_console_url=pinned_console_url_from_env(environ=environ),
+            config, provider, pinned_console_url=pinned_console_url
         ):
             return (
                 "In-app `/login` is only available for public Mistral accounts; "

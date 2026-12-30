@@ -107,6 +107,7 @@ async fn connect_inner(
         let found = elect::find_or_start(&election).await?;
         let outcome = elect::outcome(&found);
         let (client, notifications, crash_rx) = Client::over_stream(found.stream);
+        let closes = client.close_on_drop();
         let wait = deadline
             .saturating_duration_since(clock::real_now())
             .max(Duration::from_secs(1));
@@ -115,10 +116,10 @@ async fn connect_inner(
             crate::startup::initialize_connection_with(&client, Some(&environment)),
         )
         .await;
-        // A connection left unused would stay open on the shared server for the CLI's lifetime:
-        // the reader task keeps the writer alive, so dropping the client does not close it.
-        if !matches!(initialized, Ok(Ok(_))) {
-            client.close_stdin().await;
+        if matches!(initialized, Ok(Ok(_))) {
+            closes.keep();
+        } else {
+            drop(closes);
         }
         match initialized {
             Ok(Ok(server_version)) => {

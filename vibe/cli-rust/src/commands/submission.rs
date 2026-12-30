@@ -162,7 +162,7 @@ pub fn submit(
             remember(app, &value);
             crate::telemetry::slash_command_used(app, command, "removed");
         }
-        ClassifiedInput::Bash { command } => match shell_blocker(app) {
+        ClassifiedInput::Bash { command } => match gate::shell(app) {
             Some(Blocker::Starting) => wait(app, &value, Waiting::Shell(command)),
             Some(blocker) => {
                 let message = format!("Shell commands cannot be queued — {}", blocker.hint());
@@ -214,14 +214,6 @@ fn defer_prompt(app: &mut App, prompt: Prompt) -> bool {
         crate::ui::notice::show(app, Severity::Information, text, NOTICE_TIMEOUT_SECS);
     }
     false
-}
-
-/// What holds a typed `!` command back: one at a time, including one waiting for the session.
-fn shell_blocker(app: &App) -> Option<Blocker> {
-    if super::waiting::has_shell(app) {
-        return Some(Blocker::Shell);
-    }
-    gate::shell(app)
 }
 
 const SHELL_PENDING: &str =

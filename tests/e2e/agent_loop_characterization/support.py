@@ -144,15 +144,12 @@ def assert_message_content_present(
 def answer_approval(
     child: pexpect.spawn, captured: io.StringIO, *, tool_name: str, key: str
 ) -> None:
-    """Answer a tool approval prompt.
-
-    ``tool_name`` is the name the prompt title displays: the unified runtime
-    names builtin tools by their canonical route (``file_system.bash`` stands
-    for Vibe's ``bash``).
-    """
-    wait_for_dialog_to_accept_keys(
-        child, captured, needle=f"Permission for the {tool_name} tool"
+    title = (
+        "Allow Vibe to run this command?"
+        if tool_name == "file_system.bash"
+        else f"Permission for the {tool_name} tool"
     )
+    wait_for_dialog_to_accept_keys(child, captured, needle=title)
     child.send(key)
     child.send("\r")
 

@@ -17,6 +17,7 @@ from tests.stubs.fake_client import FakeClient
 from tests.stubs.process_services import FakeOrgConfigServer
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.exceptions import InvalidRequestError
+from vibe.acp.session import AcpSession
 
 
 def _connected_agent() -> VibeAcpAgent:
@@ -129,9 +130,10 @@ async def test_the_thinking_option_uses_the_acp_thought_level_category(
 
 @pytest.mark.asyncio
 async def test_a_model_list_the_session_loads_unasked_reaches_the_client(
-    config_dir: Path, tmp_path: Path
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """*Prepare*: An ACP session over a real backend with two models.
+    """*Prepare*: An ACP session over a real backend with two models, done
+    warming up.
     *Do*: The session's config drops one, as an org config or a model catalog
     it loads while idle does.
     *Assert*: The client is sent the new model option, without asking.
@@ -140,6 +142,16 @@ async def test_a_model_list_the_session_loads_unasked_reaches_the_client(
     agent = _connected_agent()
     client = agent.client
     assert isinstance(client, FakeClient)
+    warm_up = agent._warm_up
+    warmed_up = asyncio.Event()
+
+    async def warm_up_then_signal(session: AcpSession) -> None:
+        try:
+            await warm_up(session)
+        finally:
+            warmed_up.set()
+
+    monkeypatch.setattr(agent, "_warm_up", warm_up_then_signal)
     response = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
 
     def pushed() -> list[ConfigOptionUpdate]:
@@ -150,6 +162,9 @@ async def test_a_model_list_the_session_loads_unasked_reaches_the_client(
         ]
 
     try:
+        # The warm-up re-reads the config from the backend, which still lists
+        # "small": landing after the change below, it would undo it.
+        await asyncio.wait_for(warmed_up.wait(), timeout=10)
         config = agent.sessions[response.session_id].app_server.resources.config
         before = len(pushed())
         previous = config.current

@@ -14,12 +14,22 @@ terminal. Before the runtime loads, in this order:
 3. it refuses a build id other than its own and a run directory that is not
    its own 0700 directory (``stdio.main`` refused another user's Vibe home
    before it set the home up);
-4. it takes ``<key>.lock`` for its whole life, waiting up to 27 s for a server
+4. started to replace a stuck server (:data:`REPLACE_STUCK_ENV`), it removes
+   ``<key>.lock`` when another server holds it and that server's socket went
+   untouched for that long (:func:`retire_stuck_server`);
+5. it takes ``<key>.lock`` for its whole life, waiting up to 27 s for a server
    still draining; without it, it exits with :data:`EXIT_LOST_ELECTION` and
    touches nothing;
-5. it moves to the empty, read-only ``<run dir>/cwd``;
-6. only then does it remove a stale ``<key>.sock`` and bind its own socket,
+6. it moves to the empty, read-only ``<run dir>/cwd``;
+7. only then does it remove a stale ``<key>.sock`` and bind its own socket,
    mode 0600.
+
+A failure in 6 or 7 once step 4 did retire a stuck server exits with
+:data:`EXIT_LOST_ELECTION` rather than :data:`EXIT_REFUSED` (:func:`_post_lock_refusal`):
+the key is unlocked either way, but the CLI only retries a lost election, not
+a refusal, and a client waiting on the replacement should get one, not a
+private server. Unlike a plain lock race, its stderr log keeps the reason:
+something worth a look, even though the CLI heals on its own.
 
 On Windows, ``_shared_pipe`` runs the same steps with Windows means: no
 session but no elevation and no job that ends it with its starter, an
@@ -73,9 +83,16 @@ EXIT_REFUSED = 78
 # within the 30 s a client waits for the server it started.
 LOCK_WAIT_S = 27.0
 SELF_CHECK_INTERVAL_S = 30.0
+MISSED_SELF_CHECKS = 4
 # How long the server stays up once no client is connected and no session
 # runs a turn; a client that connects meanwhile keeps it up.
 LINGER_S = 5.0
+# How long the event loop may stay blocked in a call that releases the GIL
+# (a read, a write, a process or a lock waited for on the loop) before the
+# server ends itself (``_shared_watchdog``). A call that holds the GIL, as a
+# collection or a fork does, stops the watchdog too and never counts. Meanwhile
+# each CLI that connects waits out its 15 s hello and uses a private server.
+LOOP_STUCK_S = 60.0
 STDERR_LOGS_KEPT = 5
 _LOCK_POLL_S = 0.05
 # The server's own variables: how a client starts it, and test overrides.
@@ -87,6 +104,9 @@ PRIVATE_VARIABLE_PREFIXES = ("VIBE_APP_SERVER_", "VIBE_SHARED_")
 LOCK_WAIT_ENV = "VIBE_SHARED_APP_SERVER_LOCK_WAIT_MS"
 SELF_CHECK_ENV = "VIBE_SHARED_APP_SERVER_SELF_CHECK_MS"
 LINGER_ENV = "VIBE_SHARED_APP_SERVER_LINGER_MS"
+# 0 turns the watchdog off, as for a debugger that pauses the loop.
+WATCHDOG_ENV = "VIBE_SHARED_APP_SERVER_WATCHDOG_MS"
+REPLACE_STUCK_ENV = "VIBE_SHARED_APP_SERVER_REPLACE_STUCK_MS"
 # Tests run the server against clients that are not ``vibe-rs``: the file
 # they run instead, accepted as this build's CLI. A source checkout's server
 # only: a release ignores it (``_shared_access``).
@@ -102,22 +122,39 @@ class SharedServerTimings:
     lock_wait_s: float = LOCK_WAIT_S
     self_check_interval_s: float = SELF_CHECK_INTERVAL_S
     linger_s: float = LINGER_S
+    # 0: no watchdog.
+    loop_stuck_s: float = LOOP_STUCK_S
+    replace_stuck_after_s: float | None = None
 
     @classmethod
     def from_env(cls) -> SharedServerTimings:
+        replace = os.environ.get(REPLACE_STUCK_ENV)
         return cls(
             lock_wait_s=_env_ms(LOCK_WAIT_ENV, LOCK_WAIT_S),
             self_check_interval_s=_env_ms(SELF_CHECK_ENV, SELF_CHECK_INTERVAL_S),
             linger_s=_env_ms(LINGER_ENV, LINGER_S),
+            loop_stuck_s=_env_ms(WATCHDOG_ENV, LOOP_STUCK_S),
+            replace_stuck_after_s=(
+                _env_ms(REPLACE_STUCK_ENV, 0.0) if replace else None
+            ),
         )
 
 
 class SharedServerRefused(Exception):
-    """The process must not serve; it exits with ``exit_code``."""
+    """The process must not serve; it exits with ``exit_code``.
 
-    def __init__(self, message: str, *, exit_code: int = EXIT_REFUSED) -> None:
+    ``keep_log`` overrides the default that an :data:`EXIT_LOST_ELECTION` has
+    nothing worth keeping: a failure after this process already retired a
+    stuck holder (:func:`_post_lock_refusal`) sets it, so its stderr log
+    survives with the reason, unlike a plain lock race.
+    """
+
+    def __init__(
+        self, message: str, *, exit_code: int = EXIT_REFUSED, keep_log: bool = False
+    ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+        self.keep_log = keep_log
 
 
 type ConnectionHandler = Callable[
@@ -373,10 +410,15 @@ def prepare_shared_server(
             build=build, run_dir=run_dir, vibe_home=vibe_home, timings=timings
         )
     except BaseException as e:
-        if isinstance(e, SharedServerRefused) and e.exit_code == EXIT_LOST_ELECTION:
-            # Nothing to tell: the exit code says it. On Windows the log is
-            # this process's open stderr, which stays until a later server
-            # prunes it: the code must still be 75, never an OSError's 1.
+        if (
+            isinstance(e, SharedServerRefused)
+            and e.exit_code == EXIT_LOST_ELECTION
+            and not e.keep_log
+        ):
+            # A plain lock race: nothing to tell, the exit code says it. On
+            # Windows the log is this process's open stderr, which stays
+            # until a later server prunes it: the code must still be 75,
+            # never an OSError's 1.
             with suppress(OSError):
                 log_path.unlink(missing_ok=True)
         else:
@@ -414,19 +456,48 @@ def _prepare_detached(
     except RunDirRejected as e:
         raise SharedServerRefused(f"Run directory refused: {e}") from e
     endpoint = SharedEndpoint(run_dir, current_rendezvous_key(build, vibe_home))
+    retired = False
+    if timings.replace_stuck_after_s is not None:
+        stuck_after_s = max(
+            timings.replace_stuck_after_s, MISSED_SELF_CHECKS * SELF_CHECK_INTERVAL_S
+        )
+        retired = retire_stuck_server(endpoint, stuck_after_s=stuck_after_s)
     lock_fd = take_lifetime_lock(endpoint.lock, wait_s=timings.lock_wait_s)
     try:
         try:
             os.chdir(prepare_server_cwd(endpoint))
         except (OSError, RunDirRejected) as e:
-            raise SharedServerRefused(f"Working directory refused: {e}") from e
-        listener = bind_listener(endpoint)
+            raise _post_lock_refusal(f"Working directory refused: {e}", retired) from e
+        try:
+            listener = bind_listener(endpoint)
+        except SharedServerRefused as e:
+            raise _post_lock_refusal(str(e), retired) from e
     except BaseException:
         os.close(lock_fd)
         raise
     return SharedServerSetup(
         endpoint, build, lock_fd, listener, timings, test_cli=test_cli
     )
+
+
+def _post_lock_refusal(message: str, retired: bool) -> SharedServerRefused:
+    """A working-directory or bind failure once this process already holds
+    the lock. A retirement already freed the key before this process took
+    it: a client that started it is still waiting for a replacement, and
+    this failure leaves the key unlocked again, exactly as a lost election
+    does. Exiting with :data:`EXIT_LOST_ELECTION` there, instead of
+    :data:`EXIT_REFUSED`, makes the CLI retry once more
+    (``elect.rs``'s ``may_start``) instead of showing this reason and
+    falling back to a private server while the key sits unlocked for
+    whichever CLI next happens to need it.
+
+    Unlike a plain lock race, this is worth a line in the stderr log: a
+    retirement already happened, so the reason (and its errno, folded into
+    ``message`` by the ``OSError`` it came from) stays for whoever looks,
+    rather than vanishing with the rest of a lost election's log.
+    """
+    exit_code = EXIT_LOST_ELECTION if retired else EXIT_REFUSED
+    return SharedServerRefused(message, exit_code=exit_code, keep_log=True)
 
 
 def refuse_another_users_vibe_home(vibe_home: Path) -> None:
@@ -450,7 +521,7 @@ def detach_stdio(vibe_home: Path, build: str) -> Path:
     """Null stdin and stdout, stderr to this server's own log file, so the
     terminal that started it can close.
     """
-    log_dir = vibe_home / "logs" / "app-server"
+    log_dir = stderr_log_dir(vibe_home)
     # Level by level: ``parents=True`` would make ``logs`` with the umask's mode.
     for directory in (log_dir.parent, log_dir):
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -477,6 +548,11 @@ def detach_stdio(vibe_home: Path, build: str) -> Path:
         os.close(null)
         os.close(log)
     return log_path
+
+
+def stderr_log_dir(vibe_home: Path) -> Path:
+    """Where shared servers write their stderr logs."""
+    return vibe_home / "logs" / "app-server"
 
 
 _LOG_PID = re.compile(r"-(\d+)\.stderr\.log$")
@@ -559,27 +635,89 @@ def take_lifetime_lock(path: Path, *, wait_s: float) -> int:
     not, since PEP 446). Windows locks its first byte: it cannot delete or
     replace a file another process holds open.
     """
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags, 0o600)
-    except OSError as e:
-        raise SharedServerRefused(f"Lock file {path} refused: {e.strerror}") from e
     deadline = time.monotonic() + wait_s
     while True:
+        fd = _open_lock(path)
         try:
             _try_lock(fd)
-            return fd
         except BlockingIOError:
+            os.close(fd)
             if time.monotonic() >= deadline:
-                os.close(fd)
                 raise SharedServerRefused(
                     "Another shared app server holds this key",
                     exit_code=EXIT_LOST_ELECTION,
                 ) from None
             time.sleep(_LOCK_POLL_S)
+            continue
         except OSError as e:
             os.close(fd)
             raise SharedServerRefused(f"Could not lock {path}: {e.strerror}") from e
+        if _still_names(path, fd):
+            return fd
+        os.close(fd)
+        if time.monotonic() >= deadline:
+            raise SharedServerRefused(
+                "Another shared app server holds this key", exit_code=EXIT_LOST_ELECTION
+            )
+
+
+def _open_lock(path: Path) -> int:
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(path, flags, 0o600)
+    except OSError as e:
+        raise SharedServerRefused(f"Lock file {path} refused: {e.strerror}") from e
+
+
+def _still_names(path: Path, fd: int) -> bool:
+    """Whether ``path`` is still the file open as ``fd``."""
+    if sys.platform == "win32":
+        return True
+    try:
+        named = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(fd)
+    return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+
+
+def retire_stuck_server(endpoint: SharedEndpoint, *, stuck_after_s: float) -> bool:
+    """Remove ``<key>.lock`` when another server holds it and its socket went
+    untouched for ``stuck_after_s``: that server finds its lock gone at its
+    next self-check and only serves its connected clients until they leave.
+    """
+    try:
+        touched = os.lstat(endpoint.socket).st_mtime
+    except FileNotFoundError:
+        return False
+    untouched_s = time.time() - touched
+    if untouched_s < stuck_after_s or not _lock_is_held(endpoint.lock):
+        return False
+    with suppress(FileNotFoundError):
+        os.unlink(endpoint.lock)
+    from vibe.observability.logging import logger
+
+    logger.warning(
+        "Retired the stuck shared app server: its socket went untouched for %.0f s",
+        untouched_s,
+    )
+    return True
+
+
+def _lock_is_held(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        _try_lock(fd)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 def _try_lock(fd: int) -> None:
@@ -800,6 +938,7 @@ __all__ = [
     "EXIT_REFUSED",
     "PRIVATE_VARIABLE_PREFIXES",
     "TEST_CLI_ENV",
+    "WATCHDOG_ENV",
     "ConnectionHandler",
     "InstallWatch",
     "Listening",
@@ -819,6 +958,8 @@ __all__ = [
     "prune_stderr_logs",
     "refuse_another_users_vibe_home",
     "remove_private_variables",
+    "retire_stuck_server",
+    "stderr_log_dir",
     "take_lifetime_lock",
     "telemetry_allowed_at_start",
     "telemetry_value_allows",

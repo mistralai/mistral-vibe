@@ -59,6 +59,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderDeltaObserver,
     ProviderRetryObserver,
     ProviderStreamDelta,
+    current_request_images,
 )
 from mistralai_vibe_local_harness.vibe._ssl import build_ssl_context
 from mistralai_vibe_local_harness.vibe.adapters._correlation import correlation_hook
@@ -90,15 +91,15 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
     finish_reason as map_finish_reason,
     reasoning_wire_value,
     takes_reasoning_input,
+    takes_signed_reasoning_input,
 )
 
-# The Mistral API rejects a request whose messages hold more images than the
-# model allows. Its model cards do not give that limit, which is 8 on some
-# models, so every request keeps at most 8 images.
-_MAX_REQUEST_IMAGES = 8
-_DROPPED_IMAGE_TEXT = (
-    f"[Image removed: only the {_MAX_REQUEST_IMAGES} most recent images are sent]"
-)
+# The image limit of a request whose Core configuration states none: a Turn
+# replayed under settings saved without `max_images` runs under them until it
+# ends. The Mistral API refuses more images than the route takes, which is 8 on
+# many routes, so such a request keeps the 8 most recent images. It is also the
+# limit a refusal for too many images falls to when its sentence names none.
+FALLBACK_IMAGE_LIMIT = 8
 
 # Mistral's in-band signal that it aborted a generation part way.
 _ABORTED_FINISH_REASON = "error"
@@ -132,6 +133,13 @@ async def execute_mistral_completion(
     malformed: MalformedToolCalls | None = None,
 ) -> RustCompletionResult:
     """Run one completion against the Mistral API.
+
+    The image limit of the caller's ``request_images`` is the limit of the Core
+    configuration this request was built
+    under, which Core already cut the images to: the request keeps the most recent
+    ``image_limit`` images, so it sends every image Core gave it and its prefix
+    holds from one call to the next. Without a limit it keeps the
+    ``FALLBACK_IMAGE_LIMIT`` most recent images.
 
     The route's reasoning setting, or the request's own, goes out as
     ``reasoning_effort``; off goes out only to a model known to reason, since a
@@ -188,15 +196,25 @@ async def execute_mistral_completion(
             # The SDK applies this one timeout to every phase of a request.
             timeout_ms=int(read_timeout_s * 1000),
         )
+        thinking = route.reasoning_setting(WireFormat.MISTRAL)
         replay_reasoning = takes_reasoning_input(
             WireFormat.MISTRAL, route.thinking, route.reasoning, route.request_thinking
+        )
+        replay_signed_thinking = takes_signed_reasoning_input(
+            WireFormat.MISTRAL,
+            route.thinking,
+            route.reasoning,
+            route.request_thinking,
+            signed_thinking_blocks=route.signed_thinking_blocks,
         )
         build = partial(
             _sdk_inputs,
             tuple(messages),
             tuple(tools),
             replay_reasoning=replay_reasoning,
+            replay_signed_thinking=replay_signed_thinking,
             stream=stream,
+            image_limit=current_request_images().limit,
         )
         sdk_messages, sdk_tools = (
             await asyncio.to_thread(build)
@@ -208,7 +226,7 @@ async def execute_mistral_completion(
             "messages": sdk_messages,
             **_sampling(route),
         }
-        if (thinking := route.reasoning_setting(WireFormat.MISTRAL)) is not None:
+        if thinking is not None:
             kwargs["reasoning_effort"] = reasoning_wire_value(
                 WireFormat.MISTRAL, thinking
             )
@@ -222,10 +240,7 @@ async def execute_mistral_completion(
             kwargs["tools"] = sdk_tools
             kwargs["parallel_tool_calls"] = True
         log_completion_request(
-            config.provider,
-            route.model,
-            WireFormat.MISTRAL,
-            route.reasoning_setting(WireFormat.MISTRAL),
+            config.provider, route.model, WireFormat.MISTRAL, thinking
         )
         source = CompletionSource(provider=config.provider, model=route.model)
         if stream:
@@ -312,20 +327,9 @@ def _read_completion(
     if choice is None:
         raise ValueError("Completion response has no choices")
     message = _read_field(choice, "message")
-    content = _read_field(message, "content")
-    parts: list[RustCompletionResultPart] = []
-    if isinstance(content, str):
-        if content:
-            parts.append(RustTextContentBlock(text=content))
-    elif isinstance(content, list):
-        reasoning, reasoning_meta = _extract_reasoning(content)
-        if reasoning:
-            parts.append(
-                RustReasoningPart(content=reasoning, _meta=reasoning_meta or None)
-            )
-        text = _delta_text(content)
-        if text:
-            parts.append(RustTextContentBlock(text=text))
+    reply_parts = _OrderedReplyParts(streamed=False)
+    reply_parts.add_content(_read_field(message, "content"))
+    parts = reply_parts.finish({})
     tool_calls = _read_field(message, "tool_calls")
     tool_call_parts = _message_tool_call_parts(tool_calls)
     parts.extend(tool_call_parts)
@@ -356,11 +360,7 @@ def _carries_model_output(event: Any) -> bool:
         return False
     delta = _read_field(choice, "delta")
     content = _read_field(delta, "content")
-    return bool(
-        _delta_text(content)
-        or _delta_reasoning(content)[0]
-        or _read_field(delta, "tool_calls")
-    )
+    return bool(_has_content_output(content) or _read_field(delta, "tool_calls"))
 
 
 async def _read_stream(
@@ -372,9 +372,7 @@ async def _read_stream(
     record: MalformedToolCalls | None = None,
     provider_attempt: ProviderAttempt | None = None,
 ) -> RustCompletionResult:
-    text_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    reasoning_meta: JsonObject = {}
+    reply_parts = _OrderedReplyParts(streamed=True)
     tool_calls: dict[int, dict[str, str]] = {}
     # The usage the stream reports last; Mistral sends it on the final chunk.
     raw_usage: object = None
@@ -398,18 +396,14 @@ async def _read_stream(
         if choice is None:
             continue
         delta = _read_field(choice, "delta")
-        delta_content = _read_field(delta, "content")
-        delta_text = _delta_text(delta_content)
-        if delta_text:
-            text_parts.append(delta_text)
-        delta_reasoning, delta_meta = _delta_reasoning(delta_content)
-        if delta_reasoning:
-            reasoning_parts.append(delta_reasoning)
-        if delta_meta:
-            reasoning_meta.update(delta_meta)
-        delta_tool_call = _collect_tool_call_deltas(
+        delta_text, delta_reasoning = reply_parts.add_content(
+            _read_field(delta, "content")
+        )
+        delta_tool_call, new_tool_indices = _collect_tool_call_deltas(
             tool_calls, _read_field(delta, "tool_calls")
         )
+        if new_tool_indices:
+            reply_parts.mark_tool_calls(new_tool_indices)
         if isinstance(reason := _read_field(choice, "finish_reason"), str):
             if reason == _ABORTED_FINISH_REASON:
                 raise IncompleteProviderStream(
@@ -428,18 +422,16 @@ async def _read_stream(
         # The last chunk of a complete stream carries a finish reason, and the
         # SDK also ends iteration when the body closes early.
         raise IncompleteProviderStream("Model stream ended without a finish reason.")
-    tool_call_parts = _tool_call_parts(tool_calls)
+    tool_calls_by_index = _tool_call_parts_by_index(tool_calls)
+    parts = reply_parts.finish(tool_calls_by_index)
+    if not parts:
+        parts.append(RustTextContentBlock(text=" "))
     return RustCompletionResult(
-        parts=_streamed_parts(
-            reasoning="".join(reasoning_parts),
-            reasoning_meta=reasoning_meta,
-            text="".join(text_parts),
-            tool_call_parts=tool_call_parts,
-        ),
+        parts=parts,
         finish_reason=align_finish_reason(
             finish_reason,
-            kept_tool_calls=len(tool_call_parts),
-            dropped_tool_calls=len(tool_calls) - len(tool_call_parts),
+            kept_tool_calls=len(tool_calls_by_index),
+            dropped_tool_calls=len(tool_calls) - len(tool_calls_by_index),
             source=source,
             record=record,
         ),
@@ -482,96 +474,144 @@ def _report_provider_usage(
     return usage
 
 
-def _streamed_parts(
-    *,
-    reasoning: str,
-    reasoning_meta: JsonObject,
-    text: str,
-    tool_call_parts: list[RustCompletionResultToolCallPart],
-) -> list[RustCompletionResultPart]:
-    parts: list[RustCompletionResultPart] = []
-    if reasoning:
-        parts.append(
-            RustReasoningPart(
-                content=[RustReasoningTextContent(text=reasoning)],
-                _meta=reasoning_meta or None,
-            )
-        )
-    if text:
-        parts.append(RustTextContentBlock(text=text))
-    parts.extend(tool_call_parts)
-    if not parts:
-        parts.append(RustTextContentBlock(text=" "))
-    return parts
+class _OrderedReplyParts:
+    """Assemble Mistral reply chunks in exact wire order for streaming and non-streaming.
 
-
-def _delta_text(content: object) -> str:
-    """Read the visible assistant text out of one streaming delta.
-
-    Mistral types delta content as ``str | list[ContentChunk]``. A model asked
-    for ``reasoning_effort`` answers in the list arm, mixing ``text`` chunks
-    with ``thinking`` chunks inside a single delta, and it may switch arms
-    mid-stream. Reading only the ``str`` arm dropped whichever visible tokens
-    rode in a list-shaped delta -- typically the first ones, right after the
-    reasoning block closed.
-
-    Chunks are discriminated on their ``type`` field rather than against SDK
-    models, so both mappings and SDK objects are accepted, matching the rest
-    of this module.
-
-    ``thinking`` chunks are extracted by ``_delta_reasoning`` and carried as a
-    ``RustReasoningPart``. ``_message_payload`` replays them back to the API on
-    subsequent turns so the model sees its own reasoning history.
+    Mistral types content as ``str | list[ContentChunk]`` and may interleave
+    ``thinking``, ``text``, and ``tool_calls`` or switch between the ``str`` and
+    ``list`` arms mid-stream. Preserving each block boundary keeps interleaved
+    reasoning ordered and keeps each signed thinking block separate with its
+    ``{"signature", "closed"}`` metadata.
     """
+
+    def __init__(self, *, streamed: bool) -> None:
+        self._streamed = streamed
+        self._entries: list[RustCompletionResultPart | int] = []
+        self._text_buffer: list[str] = []
+        self._thinking_items: list[str] = []
+        self._thinking_closed: bool | None = None
+
+    def add_content(self, content: object) -> tuple[str, str]:
+        """Ingest one content payload and return ``(delta_text, delta_reasoning)``."""
+        if isinstance(content, str):
+            if content:
+                self._flush_thinking()
+                self._text_buffer.append(content)
+            return content, ""
+        if not isinstance(content, list):
+            return "", ""
+
+        text_deltas: list[str] = []
+        reasoning_deltas: list[str] = []
+        for chunk in cast(list[object], content):
+            chunk_type = _read_field(chunk, "type")
+            if chunk_type == "text":
+                if isinstance(text := _read_field(chunk, "text"), str) and text:
+                    self._flush_thinking()
+                    self._text_buffer.append(text)
+                    text_deltas.append(text)
+            elif chunk_type == "thinking":
+                reasoning_deltas.extend(self._add_thinking_chunk(chunk))
+        return "".join(text_deltas), "".join(reasoning_deltas)
+
+    def mark_tool_calls(self, indices: Sequence[int]) -> None:
+        """Close open content blocks and record slots for newly started tool calls."""
+        if not indices:
+            return
+        self._flush_thinking()
+        self._flush_text()
+        self._entries.extend(indices)
+
+    def finish(
+        self, tool_calls_by_index: Mapping[int, RustCompletionResultToolCallPart]
+    ) -> list[RustCompletionResultPart]:
+        self._flush_thinking()
+        self._flush_text()
+        parts: list[RustCompletionResultPart] = []
+        for entry in self._entries:
+            if isinstance(entry, int):
+                if (tool_call := tool_calls_by_index.get(entry)) is not None:
+                    parts.append(tool_call)
+            else:
+                parts.append(entry)
+        return parts
+
+    def _add_thinking_chunk(self, chunk: object) -> list[str]:
+        chunk_texts: list[str] = []
+        thinking = _read_field(chunk, "thinking")
+        if isinstance(thinking, list):
+            for inner in cast(list[object], thinking):
+                if (text := _thinking_inner_text(inner)) is not None and text:
+                    chunk_texts.append(text)
+
+        raw_signature = _read_field(chunk, "signature")
+        signature = (
+            raw_signature if isinstance(raw_signature, str) and raw_signature else None
+        )
+        raw_closed = _read_field(chunk, "closed")
+        closed = raw_closed if isinstance(raw_closed, bool) else None
+
+        if chunk_texts:
+            self._flush_text()
+            self._thinking_items.extend(chunk_texts)
+
+        # Only attach ``closed`` when a thinking block is actually open so an
+        # orphan metadata-only chunk cannot leak onto a later thinking block.
+        if self._thinking_items and closed is not None:
+            self._thinking_closed = closed
+
+        if signature is not None:
+            # A signature seals the currently open thinking block; if no text
+            # was opened, the orphan signature is dropped. Do not flush on
+            # ``closed=True`` alone: Mistral sends ``closed=True`` on
+            # intermediate deltas, and a signature may arrive on a trailing
+            # empty-text chunk in either streaming or non-streaming replies.
+            self._flush_thinking(signature=signature)
+
+        return chunk_texts
+
+    def _flush_text(self) -> None:
+        if not self._text_buffer:
+            return
+        self._entries.append(RustTextContentBlock(text="".join(self._text_buffer)))
+        self._text_buffer.clear()
+
+    def _flush_thinking(self, *, signature: str | None = None) -> None:
+        if not self._thinking_items:
+            self._thinking_closed = None
+            return
+        content: list[RustReasoningContent] = (
+            [RustReasoningTextContent(text="".join(self._thinking_items))]
+            if self._streamed
+            else [RustReasoningTextContent(text=item) for item in self._thinking_items]
+        )
+        meta: JsonObject = {}
+        if signature is not None:
+            meta["signature"] = signature
+        if self._thinking_closed is not None:
+            meta["closed"] = self._thinking_closed
+        self._entries.append(RustReasoningPart(content=content, _meta=meta or None))
+        self._thinking_items.clear()
+        self._thinking_closed = None
+
+
+def _has_content_output(content: object) -> bool:
     if isinstance(content, str):
-        return content
+        return bool(content)
     if not isinstance(content, list):
-        return ""
-    chunks: list[str] = []
+        return False
     for chunk in cast(list[object], content):
-        if _read_field(chunk, "type") != "text":
-            continue
-        if isinstance(text := _read_field(chunk, "text"), str):
-            chunks.append(text)
-    return "".join(chunks)
-
-
-def _delta_reasoning(content: object) -> tuple[str, JsonObject]:
-    """Extract reasoning text and continuation metadata from one streaming delta."""
-    if not isinstance(content, list):
-        return "", {}
-    parts: list[str] = []
-    meta: JsonObject = {}
-    for chunk in cast(list[object], content):
-        if _read_field(chunk, "type") != "thinking":
-            continue
-        thinking = _read_field(chunk, "thinking")
-        if isinstance(thinking, list):
-            for inner in cast(list[object], thinking):
-                if (text := _thinking_inner_text(inner)) is not None:
-                    parts.append(text)
-        if chunk_meta := _thinking_meta(chunk):
-            meta.update(chunk_meta)
-    return "".join(parts), meta
-
-
-def _extract_reasoning(
-    content: list[object],
-) -> tuple[list[RustReasoningContent], JsonObject]:
-    """Extract reasoning and continuation metadata from a non-streaming response."""
-    parts: list[RustReasoningContent] = []
-    meta: JsonObject = {}
-    for chunk in content:
-        if _read_field(chunk, "type") != "thinking":
-            continue
-        thinking = _read_field(chunk, "thinking")
-        if isinstance(thinking, list):
-            for inner in cast(list[object], thinking):
-                if (text := _thinking_inner_text(inner)) is not None:
-                    parts.append(RustReasoningTextContent(text=text))
-        if chunk_meta := _thinking_meta(chunk):
-            meta.update(chunk_meta)
-    return parts, meta
+        chunk_type = _read_field(chunk, "type")
+        if chunk_type == "text":
+            if isinstance(text := _read_field(chunk, "text"), str) and text:
+                return True
+        elif chunk_type == "thinking":
+            thinking = _read_field(chunk, "thinking")
+            if isinstance(thinking, list):
+                for inner in cast(list[object], thinking):
+                    if (text := _thinking_inner_text(inner)) is not None and text:
+                        return True
+    return False
 
 
 def _thinking_inner_text(inner: object) -> str | None:
@@ -583,16 +623,6 @@ def _thinking_inner_text(inner: object) -> str | None:
     return None
 
 
-def _thinking_meta(chunk: object) -> JsonObject:
-    """Extract continuation metadata (signature, closed) from a thinking chunk."""
-    meta: JsonObject = {}
-    if isinstance(signature := _read_field(chunk, "signature"), str):
-        meta["signature"] = signature
-    if isinstance(closed := _read_field(chunk, "closed"), bool):
-        meta["closed"] = closed
-    return meta
-
-
 def _server_url_from_api_base(api_base: str) -> str | None:
     if match := re.match(r"(https?://.+)(/v\d+.*)", api_base):
         return match.group(1)
@@ -600,7 +630,10 @@ def _server_url_from_api_base(api_base: str) -> str | None:
 
 
 def _message_payload(
-    message: RustMessage, *, replay_reasoning: bool = True
+    message: RustMessage,
+    *,
+    replay_reasoning: bool = True,
+    replay_signed_thinking: bool = False,
 ) -> ChatCompletionStreamRequestMessageTypedDict:
     if isinstance(message, RustSystemMessage | RustUserMessage):
         return cast(
@@ -608,33 +641,14 @@ def _message_payload(
             {"role": message.role, "content": _content(message.content)},
         )
     if isinstance(message, RustAssistantMessage):
-        # Replay reasoning as structured ``thinking`` chunks so the API
-        # receives the model's own reasoning history, matching the legacy
-        # backend's ``ThinkChunk`` replay.
-        reasoning_chunks: list[dict[str, Any]] = []
-        for block in message.content:
-            if replay_reasoning and isinstance(block, RustReasoningPart):
-                thinking_items = [
-                    {"type": "text", "text": item.text}
-                    for item in block.content
-                    if isinstance(item, RustReasoningTextContent)
-                ]
-                if thinking_items:
-                    reasoning_chunks.append({
-                        "type": "thinking",
-                        "thinking": thinking_items,
-                    })
-        text_content = _text(message.content)
-        if reasoning_chunks:
-            all_chunks = reasoning_chunks.copy()
-            if text_content:
-                all_chunks.append({"type": "text", "text": text_content})
-            payload: dict[str, Any] = {"role": "assistant", "content": all_chunks}
-        else:
-            payload = {
-                "role": "assistant",
-                "content": _content(message.content) or None,
-            }
+        payload: dict[str, Any] = {
+            "role": "assistant",
+            "content": _assistant_content(
+                message.content,
+                replay_reasoning=replay_reasoning,
+                replay_signed_thinking=replay_signed_thinking,
+            ),
+        }
         tool_calls = [
             _assistant_tool_call_payload(part)
             for part in message.content
@@ -659,11 +673,179 @@ def _message_payload(
     raise TypeError(f"Unsupported message type: {type(message).__name__}")
 
 
+def sent_image_count(messages: Sequence[RustMessage], image_limit: int | None) -> int:
+    """How many images a request of ``messages`` sends under ``image_limit``.
+
+    Every role counts: the request sends the images of each message it holds.
+    """
+    held = sum(
+        isinstance(block, RustImageContentBlock)
+        for message in messages
+        for block in message.content
+    )
+    return min(held, FALLBACK_IMAGE_LIMIT if image_limit is None else image_limit)
+
+
+def _assistant_content(
+    content: Sequence[Any], *, replay_reasoning: bool, replay_signed_thinking: bool
+) -> str | list[dict[str, Any]] | None:
+    """Build assistant message content, preserving exact block order when replaying reasoning."""
+    if not replay_reasoning or not any(
+        isinstance(block, RustReasoningPart) and _thinking_chunk_items(block)
+        for block in content
+    ):
+        return _content(content) or None
+
+    entries: list[tuple[dict[str, Any], int]] = []
+    pending_text: list[str] = []
+    segment = 0
+
+    def flush_text() -> None:
+        if not pending_text:
+            return
+        joined = "\n\n".join(pending_text)
+        pending_text.clear()
+        if joined:
+            entries.append(({"type": "text", "text": joined}, segment))
+
+    for block in content:
+        if isinstance(block, RustModelToolCallPart):
+            # Tool calls travel outside ``content``; track the boundary so
+            # pre-tool unsigned reasoning is never merged into a post-tool
+            # signed thinking block.
+            flush_text()
+            segment += 1
+        elif isinstance(block, RustReasoningPart):
+            thinking_items = _thinking_chunk_items(block)
+            if not thinking_items:
+                continue
+            flush_text()
+            chunk: dict[str, Any] = {"type": "thinking", "thinking": thinking_items}
+            if replay_signed_thinking and (signed_meta := _signed_thinking_meta(block)):
+                chunk.update(signed_meta)
+            entries.append((chunk, segment))
+        elif isinstance(block, RustImageContentBlock):
+            flush_text()
+            entries.append((
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{block.mime_type};base64,{block.data}"},
+                },
+                segment,
+            ))
+        elif (text := _block_text(block)) is not None and text:
+            pending_text.append(text)
+    flush_text()
+    chunks = _coalesce_adjacent_thinking(
+        entries, replay_signed_thinking=replay_signed_thinking
+    )
+    return chunks or None
+
+
+def _thinking_chunk_items(block: RustReasoningPart) -> list[dict[str, str]]:
+    return [
+        {"type": "text", "text": item.text}
+        for item in block.content
+        if isinstance(item, RustReasoningTextContent) and item.text
+    ]
+
+
+def _signed_thinking_meta(block: RustReasoningPart) -> dict[str, Any]:
+    """Read ``signature`` and ``closed`` from Mistral reasoning metadata."""
+    meta = block.meta
+    if not isinstance(meta, Mapping):
+        return {}
+    result: dict[str, Any] = {}
+    if isinstance(signature := meta.get("signature"), str) and signature:
+        result["signature"] = signature
+    if isinstance(closed := meta.get("closed"), bool):
+        result["closed"] = closed
+    return result
+
+
+def _coalesce_adjacent_thinking(
+    entries: list[tuple[dict[str, Any], int]], *, replay_signed_thinking: bool
+) -> list[dict[str, Any]]:
+    """Collapse each contiguous run of thinking chunks into one ``ThinkChunk``.
+
+    Because tool calls travel outside ``content``, a message with thinking
+    around a tool call (``[thinking, tool_call, thinking]``) produces adjacent
+    thinking chunks in ``content``, and Mistral's request validator allows at
+    most one leading ``ThinkChunk``.
+
+    When ``replay_signed_thinking`` is enabled and the run ends with a signed
+    block, keep only that final signed block within its own tool-call segment
+    (including any directly adjacent preceding unsigned deltas from the same
+    block, such as rolled-back target-runtime history) so neither earlier
+    signatures nor pre-tool reasoning text are merged into its signed text.
+    Otherwise, merge all thinking items in the run into a single unsigned
+    ``ThinkChunk``. Interleaved runs separated by text or images stay distinct.
+    """
+    coalesced: list[dict[str, Any]] = []
+    run: list[tuple[dict[str, Any], int]] = []
+
+    def flush_run() -> None:
+        if not run:
+            return
+        last_chunk, last_segment = run[-1]
+        last_signature = last_chunk.get("signature") if replay_signed_thinking else None
+        if isinstance(last_signature, str) and last_signature:
+            segment_start = next(
+                index for index, (_, seg) in enumerate(run) if seg == last_segment
+            )
+            block_start = max(
+                (
+                    index + 1
+                    for index, (chunk, _) in enumerate(run[:-1])
+                    if index >= segment_start
+                    and isinstance(sig := chunk.get("signature"), str)
+                    and sig
+                    and sig != last_signature
+                ),
+                default=segment_start,
+            )
+            kept = [chunk for chunk, _ in run[block_start:]]
+            merged: dict[str, Any] = {
+                "type": "thinking",
+                "thinking": [item for chunk in kept for item in chunk["thinking"]],
+                "signature": last_signature,
+            }
+            closed = next(
+                (
+                    chunk["closed"]
+                    for chunk in reversed(kept)
+                    if isinstance(chunk.get("closed"), bool)
+                ),
+                None,
+            )
+            if closed is not None:
+                merged["closed"] = closed
+            coalesced.append(merged)
+        else:
+            coalesced.append({
+                "type": "thinking",
+                "thinking": [item for chunk, _ in run for item in chunk["thinking"]],
+            })
+        run.clear()
+
+    for chunk, seg in entries:
+        if chunk.get("type") == "thinking":
+            run.append((chunk, seg))
+        else:
+            flush_run()
+            coalesced.append(chunk)
+    flush_run()
+    return coalesced
+
+
 def _keep_recent_images(
-    payloads: list[ChatCompletionStreamRequestMessageTypedDict],
+    payloads: list[ChatCompletionStreamRequestMessageTypedDict], limit: int
 ) -> list[ChatCompletionStreamRequestMessageTypedDict]:
-    """Replace every image before the `_MAX_REQUEST_IMAGES` most recent ones
-    with a text chunk, in place, so the request stays within the API's limit.
+    """Replace every image before the ``limit`` most recent ones with a text chunk,
+    in place, so the request stays within the route's limit.
+
+    Core already cut the images to its configuration's limit, so under that limit
+    this replaces nothing and the request keeps the prefix of the one before.
     """
     kept = 0
     for payload in reversed(payloads):
@@ -673,10 +855,16 @@ def _keep_recent_images(
         for index in range(len(content) - 1, -1, -1):
             if cast(dict[str, Any], content[index]).get("type") != "image_url":
                 continue
-            if kept < _MAX_REQUEST_IMAGES:
+            if kept < limit:
                 kept += 1
                 continue
-            content[index] = cast(Any, {"type": "text", "text": _DROPPED_IMAGE_TEXT})
+            content[index] = cast(
+                Any,
+                {
+                    "type": "text",
+                    "text": f"[Image removed: only the {limit} most recent images are sent]",
+                },
+            )
     return payloads
 
 
@@ -759,13 +947,22 @@ def _sdk_inputs(
     tools: Sequence[RustToolDefinition],
     *,
     replay_reasoning: bool,
+    replay_signed_thinking: bool = False,
     stream: bool,
+    image_limit: int | None,
 ) -> tuple[list[Any], list[Any]]:
     message_adapter, tool_adapter = _SDK_ADAPTERS[stream]
-    payloads = _keep_recent_images([
-        _message_payload(message, replay_reasoning=replay_reasoning)
-        for message in messages
-    ])
+    payloads = _keep_recent_images(
+        [
+            _message_payload(
+                message,
+                replay_reasoning=replay_reasoning,
+                replay_signed_thinking=replay_signed_thinking,
+            )
+            for message in messages
+        ],
+        FALLBACK_IMAGE_LIMIT if image_limit is None else image_limit,
+    )
     return (
         message_adapter.validate_python(payloads),
         tool_adapter.validate_python([_tool_payload(tool) for tool in tools]),
@@ -785,14 +982,18 @@ def _tool_payload(tool: RustToolDefinition) -> dict[str, Any]:
 
 def _collect_tool_call_deltas(
     tool_calls: dict[int, dict[str, str]], deltas: object
-) -> bool:
-    """Merge a chunk's tool call fragments; whether the chunk carried any."""
+) -> tuple[bool, list[int]]:
+    """Merge a chunk's tool call fragments; return ``(had_deltas, new_indices)``."""
     if not isinstance(deltas, list):
-        return False
+        return False, []
+    new_indices: list[int] = []
     for delta in deltas:
         raw_index = _read_field(delta, "index")
         index = raw_index if isinstance(raw_index, int) else len(tool_calls)
-        current = tool_calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        if index not in tool_calls:
+            tool_calls[index] = {"id": "", "name": "", "arguments": ""}
+            new_indices.append(index)
+        current = tool_calls[index]
         if (
             isinstance(identifier := _read_field(delta, "id"), str)
             and identifier != "null"
@@ -803,7 +1004,7 @@ def _collect_tool_call_deltas(
             current["name"] += name
         if isinstance(arguments := _read_field(function, "arguments"), str):
             current["arguments"] += arguments
-    return bool(deltas)
+    return bool(deltas), new_indices
 
 
 def _merge_streamed_value(current: str, fragment: str) -> str:
@@ -814,18 +1015,18 @@ def _merge_streamed_value(current: str, fragment: str) -> str:
     return current + fragment
 
 
-def _tool_call_parts(
+def _tool_call_parts_by_index(
     tool_calls: dict[int, dict[str, str]],
-) -> list[RustCompletionResultToolCallPart]:
-    return [
-        RustCompletionResultToolCallPart(
+) -> dict[int, RustCompletionResultToolCallPart]:
+    return {
+        index: RustCompletionResultToolCallPart(
             id=values["id"] or f"tool_call_{index}",
             name=values["name"],
             arguments_json=values["arguments"] or "{}",
         )
-        for index, values in sorted(tool_calls.items())
+        for index, values in tool_calls.items()
         if values["name"]
-    ]
+    }
 
 
 def _message_tool_call_parts(
@@ -834,7 +1035,7 @@ def _message_tool_call_parts(
     """Convert a non-streaming message's ``tool_calls`` array to result parts.
 
     The streaming path accumulates deltas into ``{index: {id, name, arguments}}``
-    and renders them through :func:`_tool_call_parts`. The non-streaming response
+    and renders them through :func:`_tool_call_parts_by_index`. The non-streaming response
     carries complete tool calls under ``message.tool_calls`` with ``id`` and
     ``function.name``/``function.arguments`` fields; this maps that shape to the
     same result parts so both paths produce equivalent ``RustCompletionResult``
@@ -889,4 +1090,4 @@ def _first_choice(chunk: object) -> object | None:
     return choices[0]
 
 
-__all__ = ["execute_mistral_completion"]
+__all__ = ["FALLBACK_IMAGE_LIMIT", "execute_mistral_completion", "sent_image_count"]

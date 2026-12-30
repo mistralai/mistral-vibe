@@ -13,12 +13,63 @@ use crate::core::features::notifications::{
     Notification, NotificationSource, Settings as NotificationSettings, encoded_size,
     validate_admission, validate_stored_notification,
 };
-use crate::core::wire::message::StoredMessage;
+use crate::core::wire::message::{StoredMessage, UnknownFields};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PendingEntry {
     Steering(StoredMessage),
     Notification(Notification),
+}
+
+/// A delivered notification identity, with the fields a newer build wrote on
+/// its record. Commit and delivery create the record; it starts with none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReceivedId {
+    pub(crate) id: String,
+    pub(crate) unknown: UnknownFields,
+}
+
+impl From<String> for ReceivedId {
+    fn from(id: String) -> Self {
+        Self {
+            id,
+            unknown: UnknownFields::new(),
+        }
+    }
+}
+
+/// A queued entry with the fields a newer build wrote on its queue object.
+///
+/// The fields sit beside the entry, not inside it, and travel with it until
+/// commit. Commit creates a new message, which starts with none.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingItem {
+    entry: PendingEntry,
+    pub(crate) unknown: UnknownFields,
+}
+
+impl PendingItem {
+    pub(crate) fn entry(&self) -> &PendingEntry {
+        &self.entry
+    }
+
+    pub(crate) fn into_entry(self) -> PendingEntry {
+        self.entry
+    }
+
+    pub(crate) fn with_unknown(mut self, unknown: UnknownFields) -> Self {
+        self.unknown = unknown;
+        self
+    }
+}
+
+impl From<PendingEntry> for PendingItem {
+    fn from(entry: PendingEntry) -> Self {
+        Self {
+            entry,
+            unknown: UnknownFields::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,19 +80,19 @@ pub(crate) enum Acceptance {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PendingInput {
-    entries: Vec<PendingEntry>,
+    entries: Vec<PendingItem>,
     /// Count and encoded size of pending notifications, kept in step so
     /// admission checks the notification limits without re-encoding the queue.
     notification_count: usize,
     notification_bytes: usize,
     /// Notification identities used for duplicate suppression, oldest first.
     /// Pending identities are always present; delivered ones are bounded.
-    received_ids: VecDeque<String>,
+    received_ids: VecDeque<ReceivedId>,
 }
 
 impl PendingInput {
     pub(crate) fn push_steering(&mut self, message: StoredMessage) {
-        self.entries.push(PendingEntry::Steering(message));
+        self.entries.push(PendingEntry::Steering(message).into());
     }
 
     pub(crate) fn accept_notification(
@@ -50,7 +101,11 @@ impl PendingInput {
         settings: &NotificationSettings,
     ) -> Result<Acceptance, CoreError> {
         validate_admission(&notification)?;
-        if self.received_ids.contains(&notification.id) {
+        if self
+            .received_ids
+            .iter()
+            .any(|received| received.id == notification.id)
+        {
             return Ok(Acceptance::Duplicate);
         }
         let bytes = self
@@ -61,8 +116,9 @@ impl PendingInput {
         }
         self.notification_count += 1;
         self.notification_bytes = bytes;
-        self.received_ids.push_back(notification.id.clone());
-        self.entries.push(PendingEntry::Notification(notification));
+        self.received_ids.push_back(notification.id.clone().into());
+        self.entries
+            .push(PendingEntry::Notification(notification).into());
         Ok(Acceptance::Accepted)
     }
 
@@ -70,10 +126,10 @@ impl PendingInput {
     pub(crate) fn take_all(&mut self, recent_limit: usize) -> Vec<PendingEntry> {
         self.notification_count = 0;
         self.notification_bytes = 0;
-        let entries = std::mem::take(&mut self.entries);
+        let items = std::mem::take(&mut self.entries);
         // The Runtime's process record, not Core, keeps a delivered process
         // notification from being submitted again.
-        let delivered_process_ids = notifications(&entries)
+        let delivered_process_ids = notifications(&items)
             .filter(|notification| {
                 matches!(
                     notification.source,
@@ -83,9 +139,9 @@ impl PendingInput {
             .map(|notification| notification.id.as_str())
             .collect::<BTreeSet<_>>();
         self.received_ids
-            .retain(|id| !delivered_process_ids.contains(id.as_str()));
+            .retain(|received| !delivered_process_ids.contains(received.id.as_str()));
         self.retain_recent(recent_limit);
-        entries
+        items.into_iter().map(PendingItem::into_entry).collect()
     }
 
     /// Removes pending steering and leaves notifications queued.
@@ -94,22 +150,36 @@ impl PendingInput {
     /// model context, because clients have already shown it to the user.
     /// Notifications belong to the Session and wait for the next model call.
     pub(crate) fn take_steering(&mut self) -> Vec<StoredMessage> {
-        let mut steering = Vec::new();
-        self.entries.retain(|entry| match entry {
-            PendingEntry::Steering(message) => {
-                steering.push(message.clone());
-                false
-            }
-            PendingEntry::Notification(_) => true,
-        });
+        self.take_steering_items()
+            .into_iter()
+            .filter_map(|item| match item.into_entry() {
+                PendingEntry::Steering(message) => Some(message),
+                PendingEntry::Notification(_) => None,
+            })
+            .collect()
+    }
+
+    /// Removes pending steering as queued, with the fields a newer build wrote
+    /// on each entry, for [`PendingInput::requeue_steering`] to put back.
+    pub(crate) fn take_steering_items(&mut self) -> Vec<PendingItem> {
+        let (steering, rest) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|item| matches!(item.entry(), PendingEntry::Steering(_)));
+        self.entries = rest;
         steering
+    }
+
+    /// Queues steering taken with [`PendingInput::take_steering_items`] again,
+    /// in order, each entry with the fields it was queued with.
+    pub(crate) fn requeue_steering(&mut self, items: Vec<PendingItem>) {
+        self.entries.extend(items);
     }
 
     pub(crate) fn retain_recent(&mut self, recent_limit: usize) {
         let pending_ids = pending_notification_ids(&self.entries);
         let mut excess = (self.received_ids.len() - pending_ids.len()).saturating_sub(recent_limit);
-        self.received_ids.retain(|id| {
-            if excess == 0 || pending_ids.contains(id.as_str()) {
+        self.received_ids.retain(|received| {
+            if excess == 0 || pending_ids.contains(received.id.as_str()) {
                 return true;
             }
             excess -= 1;
@@ -126,38 +196,38 @@ impl PendingInput {
     }
 
     pub(crate) fn steering(&self) -> impl Iterator<Item = &StoredMessage> {
-        self.entries.iter().filter_map(|entry| match entry {
+        self.entries.iter().filter_map(|item| match item.entry() {
             PendingEntry::Steering(message) => Some(message),
             PendingEntry::Notification(_) => None,
         })
     }
 
-    pub(crate) fn entries(&self) -> &[PendingEntry] {
+    pub(crate) fn entries(&self) -> &[PendingItem] {
         &self.entries
     }
 
-    /// Delivered notification identities still kept for duplicate
-    /// suppression, oldest first. Pending identities are implied by the queue.
-    pub(crate) fn delivered_ids(&self) -> impl Iterator<Item = &str> {
+    /// Delivered notification records still kept for duplicate suppression,
+    /// oldest first. Pending identities are implied by the queue.
+    pub(crate) fn delivered(&self) -> impl Iterator<Item = &ReceivedId> {
         let pending_ids = pending_notification_ids(&self.entries);
         self.received_ids
             .iter()
-            .map(String::as_str)
-            .filter(move |id| !pending_ids.contains(id))
+            .filter(move |received| !pending_ids.contains(received.id.as_str()))
     }
 
     pub(crate) fn try_from_parts(
-        entries: Vec<PendingEntry>,
-        delivered_ids: Vec<String>,
+        entries: Vec<PendingItem>,
+        delivered: Vec<ReceivedId>,
     ) -> Result<Self, CoreError> {
         let mut received = BTreeSet::new();
-        for id in &delivered_ids {
+        for delivered_id in &delivered {
+            let id = delivered_id.id.as_str();
             if id.trim().is_empty() {
                 return Err(CoreError::invalid_command(
                     "received notification ID must not be empty",
                 ));
             }
-            if !received.insert(id.as_str()) {
+            if !received.insert(id) {
                 return Err(CoreError::invalid_command(format!(
                     "duplicate notification ID {id:?}"
                 )));
@@ -166,8 +236,8 @@ impl PendingInput {
         let mut notification_count = 0usize;
         let mut notification_bytes = 0usize;
         let mut pending_ids = Vec::new();
-        for entry in &entries {
-            let PendingEntry::Notification(notification) = entry else {
+        for item in &entries {
+            let PendingEntry::Notification(notification) = item.entry() else {
                 continue;
             };
             validate_stored_notification(notification)?;
@@ -185,19 +255,22 @@ impl PendingInput {
             entries,
             notification_count,
             notification_bytes,
-            received_ids: delivered_ids.into_iter().chain(pending_ids).collect(),
+            received_ids: delivered
+                .into_iter()
+                .chain(pending_ids.into_iter().map(ReceivedId::from))
+                .collect(),
         })
     }
 }
 
-fn notifications(entries: &[PendingEntry]) -> impl Iterator<Item = &Notification> {
-    entries.iter().filter_map(|entry| match entry {
+fn notifications(entries: &[PendingItem]) -> impl Iterator<Item = &Notification> {
+    entries.iter().filter_map(|item| match item.entry() {
         PendingEntry::Notification(notification) => Some(notification),
         PendingEntry::Steering(_) => None,
     })
 }
 
-fn pending_notification_ids(entries: &[PendingEntry]) -> BTreeSet<&str> {
+fn pending_notification_ids(entries: &[PendingItem]) -> BTreeSet<&str> {
     notifications(entries)
         .map(|notification| notification.id.as_str())
         .collect()
@@ -211,8 +284,10 @@ mod tests {
 
     fn notification(id: &str) -> Notification {
         Notification {
+            unknown: Default::default(),
             id: id.to_string(),
             source: NotificationSource::BackgroundProcess {
+                unknown: Default::default(),
                 process_id: "process".to_string(),
                 status: ProcessTerminalStatus::Completed,
                 exit_code: None,
@@ -230,7 +305,7 @@ mod tests {
     fn restored(queue: &PendingInput) -> PendingInput {
         PendingInput::try_from_parts(
             queue.entries().to_vec(),
-            queue.delivered_ids().map(str::to_string).collect(),
+            queue.delivered().cloned().collect(),
         )
         .unwrap()
     }
@@ -319,17 +394,17 @@ mod tests {
         for (entries, delivered) in [
             (
                 vec![
-                    PendingEntry::Notification(notification("n")),
-                    PendingEntry::Notification(notification("n")),
+                    PendingEntry::Notification(notification("n")).into(),
+                    PendingEntry::Notification(notification("n")).into(),
                 ],
                 vec![],
             ),
             (
-                vec![PendingEntry::Notification(notification("n"))],
-                vec!["n".to_string()],
+                vec![PendingEntry::Notification(notification("n")).into()],
+                vec!["n".to_string().into()],
             ),
-            (vec![], vec!["n".to_string(), "n".to_string()]),
-            (vec![], vec![" ".to_string()]),
+            (vec![], vec!["n".to_string().into(), "n".to_string().into()]),
+            (vec![], vec![" ".to_string().into()]),
         ] {
             assert!(PendingInput::try_from_parts(entries, delivered).is_err());
         }

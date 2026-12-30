@@ -752,9 +752,8 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
                     reason=f"Command denied: '{part}' is not allowed as a standalone command. Do not attempt to run this command.",
                 )
             tokens = self._tokenize_command(part)
-            cwd_is_unknown = (
-                _update_guardrail_cwds(tokens, possible_cwds) or cwd_is_unknown
-            )
+            cwd_became_unknown = _update_guardrail_cwds(tokens, possible_cwds)
+            cwd_is_unknown = cwd_became_unknown or cwd_is_unknown
             policy = analyze_shell_command_policy(tokens)
             repository_requires_approval = policy.inspect_git_repository and (
                 cwd_is_unknown
@@ -764,7 +763,8 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
                 )
             )
             if not (
-                policy.requires_approval
+                cwd_became_unknown
+                or policy.requires_approval
                 or repository_requires_approval
                 or _unreadable_wrapper_needs_approval(
                     part, self.config.sensitive_file_patterns

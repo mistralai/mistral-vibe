@@ -597,6 +597,31 @@ def test_a_failed_target_call_keeps_the_details_of_its_error(
 
 
 @pytest.mark.parametrize(
+    ("name", "expected"),
+    [("exec", "Running exec"), ("file_system.bash", "Running command")],
+)
+def test_running_tool_without_display_does_not_ask_for_approval(
+    name: str, expected: str
+) -> None:
+    call = ToolCallHistoryEntry(
+        **_base("tool:call", 1),
+        tool_call_id="call-1",
+        tool_kind="builtin",
+        name=name,
+        arguments={"command": "pwd"},
+    )
+    result = ToolResultHistoryEntry(
+        **_base("tool:result", 2, generating=True), tool_call_id="call-1", name=name
+    )
+
+    entry = _public(_projection([call, result]), "tool")
+
+    assert entry["state"]["status"] == "running"
+    assert entry["detail"]["display"]["verb"] == "Running"
+    assert entry["detail"]["display"]["statusText"] == expected
+
+
+@pytest.mark.parametrize(
     ("tool_kind", "expected"),
     [
         pytest.param("connector", "channel_not_found", id="a connector's tool"),

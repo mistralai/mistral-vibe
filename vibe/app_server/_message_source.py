@@ -12,10 +12,12 @@ every later user message of the Turn is a steer. A subagent's task is the user
 message that starts its Turn. A Turn that another input started, such as a
 subagent's result or a message from another agent, has no start message, so
 each of its user messages is a steer. Context that a client sent with a user
-message never decides. A user message outside any Turn has no source. The rows
-the app server keeps beside a target Session (``HostEffectRows``), such as a
-context message sent between Turns, are never input to the rule, so the prompt
-after one is still its Turn's start.
+message never decides. A user message outside any Turn has no source. Entries
+from a ``pre_agent`` hook (notices and ``hook_run`` checkpoints) can come before
+the Turn's first input and never mark the Turn as started. The rows the app
+server keeps beside a target Session (``HostEffectRows``), such as a context
+message sent between Turns, are never input to the rule, so the prompt after one
+is still its Turn's start.
 
 Two cases the history cannot tell apart:
 
@@ -35,8 +37,10 @@ from dataclasses import dataclass
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentContextMessageHistoryEntry,
     AgentResultContextMessageHistoryEntry,
+    CheckpointHistoryEntry,
     HistoryEntry,
     MessageHistoryEntry,
+    NoticeHistoryEntry,
 )
 from vibe.app_server.models import PublicMessageSource
 
@@ -50,24 +54,32 @@ class TurnOpener:
     is_start_message: bool
 
 
-def already_started_before(index: int) -> TurnOpener:
-    """Placeholder opener for a Turn whose first entry in a page is not an opener.
-
-    Sits just below ``index`` so every user message at or after ``index`` reads
-    as a steer, while a real opener that arrives later at an earlier index
-    still replaces it.
-    """
-    return TurnOpener(entry_id=None, index=index - 1, is_start_message=False)
+def _precedes_turn_opener(entry: HistoryEntry) -> bool:
+    if isinstance(entry, NoticeHistoryEntry) and isinstance(entry.details, dict):
+        kind = entry.details.get("kind")
+        return (
+            isinstance(kind, str)
+            and kind.startswith("hook_")
+            and entry.details.get("scope") == "pre_agent"
+        )
+    if isinstance(entry, CheckpointHistoryEntry) and isinstance(entry.details, dict):
+        return (
+            entry.checkpoint_kind == "hook_run"
+            and entry.details.get("point") == "pre_agent_turn"
+        )
+    return False
 
 
 def turn_opener(entry: HistoryEntry) -> TurnOpener | None:
-    """``entry`` as the input that started its Turn; None when it cannot be one.
+    """``entry`` as its Turn's opening input, a mid-Turn placeholder, or None.
 
     A Turn starts on a user message, a subagent's task, a message from another
-    agent, or a subagent's result. Any other entry, such as the model's answer,
-    a notice or context sent with a user message, comes after that input.
+    agent, or a subagent's result. ``pre_agent`` hook notices and ``hook_run``
+    checkpoints can precede that input and return None. Any other in-Turn entry
+    comes after that input, so it returns a placeholder just below ``index``
+    that a real earlier opener still replaces.
     """
-    if entry.turn_id is None:
+    if entry.turn_id is None or _precedes_turn_opener(entry):
         return None
     if is_user_message(entry):
         return TurnOpener(entry_id=entry.id, index=entry.index, is_start_message=True)
@@ -75,7 +87,7 @@ def turn_opener(entry: HistoryEntry) -> TurnOpener | None:
         entry, AgentContextMessageHistoryEntry | AgentResultContextMessageHistoryEntry
     ):
         return TurnOpener(entry_id=entry.id, index=entry.index, is_start_message=False)
-    return None
+    return TurnOpener(entry_id=None, index=entry.index - 1, is_start_message=False)
 
 
 def is_user_message(entry: HistoryEntry) -> bool:
@@ -101,10 +113,4 @@ def message_source(
     return "turn_steer"
 
 
-__all__ = [
-    "TurnOpener",
-    "already_started_before",
-    "is_user_message",
-    "message_source",
-    "turn_opener",
-]
+__all__ = ["TurnOpener", "is_user_message", "message_source", "turn_opener"]

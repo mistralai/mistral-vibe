@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import functools
 import os
 from pathlib import Path
@@ -228,6 +228,24 @@ def test_acp_policy_runs_before_bootstrap(
     assert calls == ["policy"]
 
 
+def test_acp_raises_open_file_limit_before_bootstrap(
+    pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe import _open_files, _thread_stack
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        _thread_stack, "configure_thread_stack", lambda: calls.append("stack")
+    )
+    monkeypatch.setattr(
+        _open_files, "raise_open_file_limit", lambda: calls.append("open-files")
+    )
+    reader, writer = pipe
+    with pytest.raises(AssertionError, match="ACP startup ran"):
+        _start_acp(monkeypatch, reader, writer)
+    assert calls == ["stack", "open-files"]
+
+
 def test_acp_policy_error_stays_off_stdout(
     pipe: tuple[IO[str], IO[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -254,9 +272,10 @@ def test_acp_policy_error_stays_off_stdout(
 def test_acp_special_routes_do_not_apply_normal_policy(
     monkeypatch: pytest.MonkeyPatch, arguments: list[str]
 ) -> None:
-    from vibe import _thread_stack
+    from vibe import _open_files, _thread_stack
 
     monkeypatch.setattr(_thread_stack, "configure_thread_stack", _forbid)
+    monkeypatch.setattr(_open_files, "raise_open_file_limit", _forbid)
     monkeypatch.setattr("sys.argv", ["vibe-acp", *arguments])
     monkeypatch.setattr(entrypoint, "_run_setup", lambda: None)
     monkeypatch.setattr("vibe.app_server.stdio.main", lambda _: None)
@@ -326,6 +345,38 @@ def test_acp_exits_before_startup_when_its_folder_was_deleted(
 
 
 @_POSIX_ONLY
+def test_acp_does_not_report_a_folder_deleted_during_startup(
+    pipe: tuple[IO[str], IO[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    reported: list[BaseException] = []
+    monkeypatch.setattr(
+        entrypoint,
+        "_report_startup_failure",
+        lambda error, *, fatal: reported.append(error),
+    )
+
+    def harness_loses_the_folder() -> None:
+        project.rmdir()
+        raise ExperimentalHarnessUnavailableError("initialization failed")
+
+    _launch_until_the_harness_check(
+        monkeypatch,
+        pipe,
+        config=build_test_vibe_config(enable_telemetry=False),
+        harness_check=harness_loses_the_folder,
+    )
+
+    assert reported == []
+    assert "no longer exists" in capsys.readouterr().err
+
+
+@_POSIX_ONLY
 def test_acp_defers_other_folder_errors_to_normal_startup(
     pipe: tuple[IO[str], IO[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,6 +400,53 @@ def test_acp_starts_over_stdio_pipes(
         _start_acp(monkeypatch, reader, writer)
 
 
+def _break_the_acp_dependency(
+    monkeypatch: pytest.MonkeyPatch, pipe: tuple[IO[str], IO[str]], tmp_path: Path
+) -> None:
+    import acp.schema
+
+    # As with an agent-client-protocol older than the one Vibe requires.
+    monkeypatch.delattr(acp.schema, "AcceptElicitationResponse")
+    monkeypatch.delitem(sys.modules, "vibe.acp.agent", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(entrypoint, "bootstrap_vibe_home", lambda: None)
+    monkeypatch.setattr(entrypoint, "init_harness_files_manager", lambda *_: None)
+    monkeypatch.setattr(entrypoint, "init_file_logging", lambda _path: None)
+    monkeypatch.setattr(entrypoint, "_hold_crash_reports", lambda: None)
+    monkeypatch.setattr("sys.stdin", pipe[0])
+    monkeypatch.setattr("sys.stdout", pipe[1])
+    monkeypatch.setattr("sys.argv", ["vibe-acp"])
+
+
+@_POSIX_ONLY
+def test_acp_exits_with_a_reinstall_hint_when_a_dependency_is_out_of_date(
+    pipe: tuple[IO[str], IO[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _break_the_acp_dependency(monkeypatch, pipe, tmp_path)
+
+    with pytest.raises(SystemExit) as exit_info:
+        entrypoint.main()
+
+    assert exit_info.value.code == 1
+    error = capsys.readouterr().err
+    assert "agent-client-protocol" in error
+    assert "Reinstall Vibe" in error
+
+
+@_POSIX_ONLY
+def test_acp_still_crashes_when_the_failing_import_belongs_to_no_installed_package(
+    pipe: tuple[IO[str], IO[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _break_the_acp_dependency(monkeypatch, pipe, tmp_path)
+    monkeypatch.setattr("importlib.metadata.packages_distributions", dict)
+
+    with pytest.raises(ImportError, match="AcceptElicitationResponse"):
+        entrypoint.main()
+
+
 def _launch_until_the_harness_check(
     monkeypatch: pytest.MonkeyPatch,
     pipe: tuple[IO[str], IO[str]],
@@ -356,6 +454,7 @@ def _launch_until_the_harness_check(
     *,
     config_error: Exception | None = None,
     org_config_known: bool = True,
+    harness_check: Callable[[], None] | None = None,
 ) -> None:
     async def build_orchestrator() -> object:
         if config is None:
@@ -369,7 +468,9 @@ def _launch_until_the_harness_check(
     monkeypatch.setattr(entrypoint, "init_harness_files_manager", lambda *_: None)
     monkeypatch.setattr(entrypoint, "init_file_logging", lambda _path: None)
     monkeypatch.setattr(entrypoint, "build_default_orchestrator", build_orchestrator)
-    monkeypatch.setattr(entrypoint, "require_experimental_harness", no_harness)
+    monkeypatch.setattr(
+        entrypoint, "require_experimental_harness", harness_check or no_harness
+    )
     monkeypatch.setattr(
         entrypoint, "_apply_held_org_config", lambda _orchestrator: org_config_known
     )

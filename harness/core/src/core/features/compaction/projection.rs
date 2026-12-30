@@ -2,17 +2,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
 use crate::core::model_input_budget::estimate_model_input_tokens;
+use crate::core::older_images::OlderImages;
 use crate::core::step_protocol::ToolDefinition;
 use crate::core::wire::completion::TokenUsage;
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{
-    AssistantPart, Message, StoredMessage, ToolOutcome, tool_calls_from_parts,
+    AssistantPart, Message, StoredMessage, ToolOutcome, UnknownFields, tool_calls_from_parts,
 };
 
 use super::standalone::{standalone_estimate, standalone_messages};
 use super::{
-    CompactionBudget, Prompts, fit_latest_user_message_to_budget, latest_preserved_user_index,
-    prompt_message, validate_prompt,
+    CompactionBudget, Prompts, fit_latest_user_message_to_budget, is_truncated_user_message,
+    latest_preserved_user_index, prompt_message, validate_prompt,
 };
 
 /// The shape of one compaction model request, as the Runtime sees it.
@@ -68,6 +69,8 @@ pub(crate) enum CompactionPhase {
     CutOffRetry {
         attempt: u32,
         partial: Option<PartialSummary>,
+        /// Keys the cut-off retry object carries beyond its attempt and partial.
+        unknown: UnknownFields,
     },
 }
 
@@ -124,12 +127,31 @@ pub(crate) struct CompactionProjection {
     refit_limit: Option<u64>,
     /// The messages this attempt sends.
     request: Vec<StoredMessage>,
+    /// Canonical conversation indexes for a legacy checkpoint whose fitted request was saved as
+    /// the projection messages. None keeps the usual positional copy alignment. This is derived
+    /// at restore, never serialized, and stays stable as images are replaced.
+    conversation_indices: Option<Box<[Option<usize>]>>,
+    /// Keys the projection object carries beyond the fields above.
+    unknown: UnknownFields,
 }
 
 pub(crate) enum CompactionProjectionFit {
     Fitted(CompactionProjection),
     /// Not even the smallest standalone request fits the budget.
     TooLarge,
+}
+
+/// The result of replacing chosen older images in a compaction projection.
+pub(crate) enum CompactionImageOmission {
+    /// The projection holds none of the selected images.
+    Unchanged,
+    /// The projection holds selected images, but its request cannot be refitted.
+    TooLarge,
+    /// The refitted projection and how many images it replaced.
+    Refitted {
+        projection: CompactionProjection,
+        omitted: usize,
+    },
 }
 
 impl CompactionProjection {
@@ -182,9 +204,78 @@ impl CompactionProjection {
         )
     }
 
+    /// Finds the stable canonical coverage of a legacy projection that saved its removal-fitted
+    /// request as `messages`. A current checkpoint already has positional coverage and keeps the
+    /// usual copy path. A legacy request must instead align every conversational message, in
+    /// order and with its source, to one unambiguous canonical message. The sole exception is the
+    /// latest sent user message, which the old fitting code could verifiably truncate. Generated
+    /// system and compaction prompt messages are projection-owned. None retains the conservative
+    /// positional behavior when coverage is normal or cannot be established unambiguously.
+    pub(crate) fn restored_conversation_indices(
+        messages: &[StoredMessage],
+        conversation: &[StoredMessage],
+    ) -> Option<Vec<Option<usize>>> {
+        if has_positional_coverage(messages, conversation) {
+            return None;
+        }
+        legacy_conversation_indices(messages, conversation)
+    }
+
+    /// Keeps the canonical alignment derived when a legacy checkpoint was restored.
+    pub(crate) fn with_conversation_indices(
+        mut self,
+        conversation_indices: Option<Box<[Option<usize>]>>,
+    ) -> Self {
+        self.conversation_indices = conversation_indices;
+        self
+    }
+
     /// What the summary covers, ending with the compaction prompt.
     pub(crate) fn messages(&self) -> &[StoredMessage] {
         &self.messages
+    }
+
+    /// This projection with the images `older` chose on `conversation` replaced by notes, for
+    /// a Runtime whose saved state is over its host's size limit; its request refitted. What
+    /// the summary covers is a copy of the conversation's start, so it keeps the images the
+    /// conversation keeps (see [`OlderImages::apply_to_copy`]). Distinguishes a projection with
+    /// no selected images from one whose refitted request no longer fits, so the caller can
+    /// leave both it and the conversation unchanged in the latter case.
+    pub(crate) fn without_older_images(
+        &self,
+        older: &OlderImages,
+        conversation: &[StoredMessage],
+        tools: &[ToolDefinition],
+        budget: CompactionBudget,
+        prompts: &Prompts,
+    ) -> Result<CompactionImageOmission, CoreError> {
+        let mut messages = self.messages.clone();
+        let omitted = match &self.conversation_indices {
+            Some(indices) => older.apply_to_aligned_copy(&mut messages, indices),
+            None => older.apply_to_copy(conversation, &mut messages),
+        };
+        if omitted == 0 {
+            return Ok(CompactionImageOmission::Unchanged);
+        }
+        Ok(
+            match Self::fit(
+                messages,
+                self.attempt,
+                self.phase.clone(),
+                self.refit_limit,
+                tools,
+                budget,
+                prompts,
+            )? {
+                CompactionProjectionFit::Fitted(projection) => CompactionImageOmission::Refitted {
+                    projection: projection
+                        .with_unknown(self.unknown.clone())
+                        .with_conversation_indices(self.conversation_indices.clone()),
+                    omitted,
+                },
+                CompactionProjectionFit::TooLarge => CompactionImageOmission::TooLarge,
+            },
+        )
     }
 
     /// The messages the Runtime sends for this attempt.
@@ -194,6 +285,17 @@ impl CompactionProjection {
 
     pub(crate) fn attempt(&self) -> u32 {
         self.attempt
+    }
+
+    /// Keys the projection object carried beyond its own fields.
+    pub(crate) fn unknown(&self) -> &UnknownFields {
+        &self.unknown
+    }
+
+    /// Sets the keys the projection object carried in the checkpoint it restores from.
+    pub(crate) fn with_unknown(mut self, unknown: UnknownFields) -> Self {
+        self.unknown = unknown;
+        self
     }
 
     pub(crate) fn phase(&self) -> &CompactionPhase {
@@ -251,6 +353,7 @@ impl CompactionProjection {
             CompactionPhase::CutOffRetry {
                 attempt,
                 partial: saved,
+                ..
             } => {
                 if *attempt >= SUMMARY_CUT_OFF_RETRIES {
                     return Ok(None);
@@ -259,7 +362,11 @@ impl CompactionProjection {
             }
         };
         self.next_attempt(
-            CompactionPhase::CutOffRetry { attempt, partial },
+            CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
+                attempt,
+                partial,
+            },
             None,
             tools,
             budget,
@@ -325,7 +432,9 @@ impl CompactionProjection {
             budget,
             prompts,
         )? {
-            CompactionProjectionFit::Fitted(next) => Ok(Some(next)),
+            CompactionProjectionFit::Fitted(next) => Ok(Some(
+                next.with_conversation_indices(self.conversation_indices.clone()),
+            )),
             CompactionProjectionFit::TooLarge => Ok(None),
         }
     }
@@ -347,11 +456,13 @@ impl CompactionProjection {
         if phase == CompactionPhase::InContext {
             if let Some(request) = fit_in_context(&messages, tools, budget, limit)? {
                 return Ok(CompactionProjectionFit::Fitted(Self {
+                    unknown: Default::default(),
                     messages,
                     attempt,
                     phase,
                     refit_limit,
                     request,
+                    conversation_indices: None,
                 }));
             }
             phase = CompactionPhase::Standalone;
@@ -364,13 +475,142 @@ impl CompactionProjection {
             return Ok(CompactionProjectionFit::TooLarge);
         };
         Ok(CompactionProjectionFit::Fitted(Self {
+            unknown: Default::default(),
             messages,
             attempt,
             phase,
             refit_limit,
             request,
+            conversation_indices: None,
         }))
     }
+}
+
+/// Whether a restored projection has the current summary scope's positional coverage. Generated
+/// system content can be rebuilt under new settings, and the prompt and reply placeholders are
+/// projection-owned, so none of those needs a canonical content match. Every other position,
+/// including the reply's position and the presence of all earlier messages, must agree.
+fn has_positional_coverage(messages: &[StoredMessage], conversation: &[StoredMessage]) -> bool {
+    if messages.len() < 2
+        || !messages[0].is_generated_system()
+        || validate_prompt(messages).is_err()
+    {
+        return false;
+    }
+    let body = &messages[..messages.len() - 1];
+    let positional = |projected: &[StoredMessage]| {
+        projected.iter().enumerate().all(|(index, message)| {
+            conversation.get(index).is_some_and(|original| {
+                if message.is_generated_system() || original.is_generated_system() {
+                    message.is_generated_system()
+                        && original.is_generated_system()
+                        && matches!(message.message, Message::System { .. })
+                        && matches!(original.message, Message::System { .. })
+                } else {
+                    same_message_source_and_content(message, original)
+                }
+            })
+        })
+    };
+    match (reply_index(body), reply_index(conversation)) {
+        (Some(projected_reply), Some(canonical_reply)) if projected_reply == canonical_reply => {
+            positional(&body[..=projected_reply])
+                && valid_reply_placeholders(&body[projected_reply], &body[projected_reply + 1..])
+        }
+        (None, None) => {
+            (conversation.is_empty() && body.len() == 1 && body[0].is_generated_system())
+                || (body.len() == conversation.len() && positional(body))
+        }
+        _ => false,
+    }
+}
+
+/// Reply placeholders are identified by their position, source and the reply's tool calls, not
+/// by prompt text, which can change between the checkpoint and its restore.
+fn valid_reply_placeholders(reply: &StoredMessage, placeholders: &[StoredMessage]) -> bool {
+    let Message::Assistant { content, .. } = &reply.message else {
+        return false;
+    };
+    let calls = tool_calls_from_parts(content);
+    calls.len() == placeholders.len()
+        && calls.iter().zip(placeholders).all(|(call, stored)| {
+            stored.is_injected()
+                && matches!(
+                    &stored.message,
+                    Message::Tool {
+                        tool_call_id,
+                        name,
+                        outcome: ToolOutcome::Success,
+                        content,
+                        ..
+                    } if tool_call_id == &call.id
+                        && name == &call.name
+                        && content.len() == 1
+                        && matches!(
+                            content[0].block(),
+                            rmcp::model::ContentBlock::Text(_)
+                        )
+                )
+        })
+}
+
+fn same_message_source_and_content(left: &StoredMessage, right: &StoredMessage) -> bool {
+    left.source == right.source && left.message == right.message
+}
+
+/// Aligns the whole-history scope used by checkpoints written before the summary scope ended at
+/// the last reply. Oldest-first removal leaves a subsequence. Matching from the newest message
+/// back reflects that removal, but a repeated source-and-content match is rejected rather than
+/// guessed: only one candidate may remain at each step. The old fitter's one latest-user text cut
+/// is accepted only at that same structural position in both sequences.
+fn legacy_conversation_indices(
+    messages: &[StoredMessage],
+    conversation: &[StoredMessage],
+) -> Option<Vec<Option<usize>>> {
+    if messages.len() < 2
+        || !messages[0].is_generated_system()
+        || validate_prompt(messages).is_err()
+    {
+        return None;
+    }
+    let projected_latest_user = latest_preserved_user_index(messages);
+    let canonical_latest_user = latest_preserved_user_index(conversation);
+    let mut indices = vec![None; messages.len()];
+    let mut before = conversation.len();
+    let mut truncated = false;
+    for index in (1..messages.len() - 1).rev() {
+        let message = &messages[index];
+        let mut candidates = conversation[..before]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, original)| same_message_source_and_content(message, original));
+        let exact = candidates.next().map(|(original, _)| original);
+        if candidates.next().is_some() {
+            return None;
+        }
+        let original = if let Some(original) = exact {
+            original
+        } else {
+            if truncated || projected_latest_user != Some(index) || canonical_latest_user.is_none()
+            {
+                return None;
+            }
+            let canonical = canonical_latest_user.unwrap();
+            if canonical >= before
+                || !conversation[canonical].is_sent_user_message()
+                || !message.is_sent_user_message()
+                || !is_truncated_user_message(&message.message, &conversation[canonical].message)
+            {
+                return None;
+            }
+            truncated = true;
+            canonical
+        };
+        indices[index] = Some(original);
+        before = original;
+    }
+    Some(indices)
 }
 
 /// The history a summary covers: up to and including the last reply, then a
@@ -394,7 +634,7 @@ fn summary_scope(
         .rposition(|stored| matches!(stored.message, Message::Assistant { .. }))
     {
         messages.truncate(reply + 1);
-        let Message::Assistant { content } = &messages[reply].message else {
+        let Message::Assistant { content, .. } = &messages[reply].message else {
             unreachable!("the reply is an assistant message");
         };
         let placeholders = tool_calls_from_parts(content)
@@ -606,21 +846,21 @@ fn validate_projection(messages: &[StoredMessage]) -> Result<(), CoreError> {
 /// and a later assistant message that reuses an ID starts another exchange.
 fn remove_rest_of_exchange(messages: &mut Vec<StoredMessage>, index: usize, removed: &Message) {
     match removed {
-        Message::Assistant { content } => {
+        Message::Assistant { content, .. } => {
             remove_tool_results_from(messages, index, tool_call_ids(content));
         }
         Message::Tool { tool_call_id, .. } => {
             let Some(assistant_index) = messages[..index].iter().rposition(|stored| {
                 matches!(
                     &stored.message,
-                    Message::Assistant { content }
+                    Message::Assistant { content , .. }
                         if tool_call_ids(content).contains(tool_call_id)
                 )
             }) else {
                 return;
             };
             let removed = messages.remove(assistant_index);
-            let Message::Assistant { content } = &removed.message else {
+            let Message::Assistant { content, .. } = &removed.message else {
                 return;
             };
             remove_tool_results_from(messages, assistant_index, tool_call_ids(content));
@@ -646,7 +886,7 @@ fn remove_tool_results_from(
     let mut index = start;
     while index < messages.len() && !call_ids.is_empty() {
         match &messages[index].message {
-            Message::Assistant { content } => {
+            Message::Assistant { content, .. } => {
                 let reused = tool_call_ids(content);
                 call_ids.retain(|call_id| !reused.contains(call_id));
             }

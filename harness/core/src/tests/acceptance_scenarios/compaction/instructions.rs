@@ -693,8 +693,8 @@ fn context_messages_carry_no_key_and_have_no_delete() {
     }
 }
 
-/// *Prepare*: An idle Session with the default limit of 16,000 tokens.
-/// *Do*: Set instructions of about 17,500 tokens, then send the same text as
+/// *Prepare*: An idle Session with the default limit of 25,600 tokens.
+/// *Do*: Set instructions of about 27,500 tokens, then send the same text as
 /// a context message.
 /// *Assert*: Core rejects the instructions without storing them, and admits
 /// the context message: context messages are not bounded.
@@ -702,52 +702,97 @@ fn context_messages_carry_no_key_and_have_no_delete() {
 fn instructions_over_the_limit_are_rejected() {
     // Prepare
     let mut runtime = SynchronousRuntime::new(config());
-    let text = text_of_tokens(17_500);
+    let text = text_of_tokens(27_500);
 
     // Do / Assert
     runtime.reject(
         upsert("repository", &text),
         invalid_command(
             "instructions cannot be admitted: the instructions would take about \
-             17532 tokens, over the limit of 16000",
+             27532 tokens, over the limit of 25600",
         ),
     );
     runtime.apply(context_message(&text), idle());
 }
 
-/// *Prepare*: Instructions of about 10,000 and 5,000 tokens under two keys.
-/// *Do*: Set about 10,000 tokens again under the first key.
+/// *Prepare*: Idle Sessions with automatic compaction and the default
+/// instructions bound at thresholds of 256,000, 60,000 and 400,000 tokens.
+/// *Do*: Upsert instructions under the limit, then an upsert that pushes the
+/// live set past the limit in each Session.
+/// *Assert*: At a 256,000-token threshold, two keys totaling about 19,100
+/// tokens are admitted and a third pushing past 25,600 is rejected; a
+/// 60,000-token threshold caps at 6,000 (10%); a 400,000-token threshold still
+/// caps at 25,600.
+#[test]
+fn default_instructions_limit_scales_up_to_25600_tokens() {
+    // Prepare / Do / Assert: 256,000 threshold -> 25,600 limit (10% of 256,000)
+    let mut standard = SynchronousRuntime::new(automatic_compaction_config_with_threshold(256_000));
+    standard.apply(upsert("guide", &text_of_tokens(14_200)), idle());
+    standard.apply(upsert("context", &text_of_tokens(4_900)), idle());
+    standard.reject(
+        upsert("extra", &text_of_tokens(7_000)),
+        invalid_command(
+            "instructions cannot be admitted: the instructions would take about \
+             26189 tokens, over the limit of 25600",
+        ),
+    );
+
+    // Prepare / Do / Assert: 60,000 threshold -> 6,000 limit (10% of 60,000)
+    let mut small = SynchronousRuntime::new(automatic_compaction_config_with_threshold(60_000));
+    small.apply(upsert("guide", &text_of_tokens(5_500)), idle());
+    small.reject(
+        upsert("extra", &text_of_tokens(1_000)),
+        invalid_command(
+            "instructions cannot be admitted: the instructions would take about \
+             6560 tokens, over the limit of 6000",
+        ),
+    );
+
+    // Prepare / Do / Assert: 400,000 threshold -> 25,600 limit (capped at 25,600)
+    let mut large = SynchronousRuntime::new(automatic_compaction_config_with_threshold(400_000));
+    large.apply(upsert("guide", &text_of_tokens(25_000)), idle());
+    large.reject(
+        upsert("extra", &text_of_tokens(1_000)),
+        invalid_command(
+            "instructions cannot be admitted: the instructions would take about \
+             26060 tokens, over the limit of 25600",
+        ),
+    );
+}
+
+/// *Prepare*: Instructions of about 16,000 and 8,000 tokens under two keys.
+/// *Do*: Set about 16,000 tokens again under the first key.
 /// *Assert*: Core admits it: the new text replaces the old one in the live
-/// set, which stays at about 15,000 tokens.
+/// set, which stays at about 24,000 tokens.
 #[test]
 fn a_replaced_key_no_longer_counts_toward_the_limit() {
     // Prepare
     let mut runtime = SynchronousRuntime::new(config());
-    runtime.apply(upsert("repository", &text_of_tokens(10_000)), idle());
-    runtime.apply(upsert("plan", &text_of_tokens(5_000)), idle());
+    runtime.apply(upsert("repository", &text_of_tokens(16_000)), idle());
+    runtime.apply(upsert("plan", &text_of_tokens(8_000)), idle());
 
     // Do / Assert
-    runtime.apply(upsert("repository", &text_of_tokens(10_000)), idle());
+    runtime.apply(upsert("repository", &text_of_tokens(16_000)), idle());
 }
 
-/// *Prepare*: About 10,000 tokens of instructions, then their removal.
-/// *Do*: Set about 10,000 tokens under another key.
+/// *Prepare*: About 15,000 tokens of instructions, then their removal.
+/// *Do*: Set about 15,000 tokens under another key.
 /// *Assert*: Core admits it: a removed key no longer counts toward the limit,
 /// and neither does its removal note.
 #[test]
 fn a_removed_key_no_longer_counts_toward_the_limit() {
     // Prepare
     let mut runtime = SynchronousRuntime::new(config());
-    runtime.apply(upsert("repository", &text_of_tokens(10_000)), idle());
+    runtime.apply(upsert("repository", &text_of_tokens(15_000)), idle());
     runtime.apply(delete("repository"), idle());
 
     // Do / Assert
-    runtime.apply(upsert("plan", &text_of_tokens(10_000)), idle());
+    runtime.apply(upsert("plan", &text_of_tokens(15_000)), idle());
 }
 
-/// *Prepare*: A Turn waiting on its completion, with about 10,000 tokens of
+/// *Prepare*: A Turn waiting on its completion, with about 15,000 tokens of
 /// instructions set during it and not yet committed.
-/// *Do*: Set another 10,000 tokens under a second key.
+/// *Do*: Set another 15,000 tokens under a second key.
 /// *Assert*: Core rejects it: instructions waiting for the Turn count toward
 /// the limit.
 #[test]
@@ -757,16 +802,16 @@ fn instructions_waiting_for_the_turn_count_toward_the_limit() {
     let turn_id = "first";
     let completion = runtime.start_turn(turn_id, "open the pull request");
     runtime.apply(
-        upsert("review", &text_of_tokens(10_000)),
+        upsert("review", &text_of_tokens(15_000)),
         running(turn_id).keep(&completion),
     );
 
     // Do / Assert
     runtime.reject(
-        upsert("plan", &text_of_tokens(10_000)),
+        upsert("plan", &text_of_tokens(15_000)),
         invalid_command(
             "instructions cannot be admitted: the instructions would take about \
-             20060 tokens, over the limit of 16000",
+             30060 tokens, over the limit of 25600",
         ),
     );
 }
@@ -802,7 +847,7 @@ fn instructions_that_leave_no_room_for_a_summary_are_rejected() {
 }
 
 /// *Prepare*: An idle Session without automatic compaction and about 10,000
-/// tokens of instructions, under the 16,000-token limit.
+/// tokens of instructions, under the 25,600-token limit.
 /// *Do*: Reconfigure to automatic compaction at 40,000 tokens, whose limit is
 /// 10% of the threshold, then remove the instructions.
 /// *Assert*: Core accepts both: the limit only bounds instructions that grow,
@@ -819,7 +864,7 @@ fn settings_under_which_instructions_exceed_the_limit_are_accepted() {
 }
 
 /// *Prepare*: An idle Session without automatic compaction and about 15,500
-/// tokens of instructions, under the 16,000-token limit.
+/// tokens of instructions, under the 25,600-token limit.
 /// *Do*: Reconfigure to automatic compaction at 16,000 tokens.
 /// *Assert*: Core rejects the reconfiguration and keeps the Session as it
 /// was: the instructions leave no room for a summary, so every compaction

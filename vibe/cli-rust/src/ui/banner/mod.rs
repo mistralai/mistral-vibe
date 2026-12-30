@@ -21,6 +21,8 @@ const CAT_COLS: usize = 14;
 const CAT_FIRST_ROW: u16 = 1;
 /// The cat's screen rows: its 12 dot rows pack four-per-glyph into braille rows.
 const CAT_ROW_COUNT: u16 = 3;
+/// The model line until the server names the active model.
+const LOADING_MODEL: &str = "Loading model\u{2026}";
 
 /// The welcome banner: an animated cat beside a static info block.
 #[derive(Default)]
@@ -58,8 +60,14 @@ impl Banner {
         self.chat.render()
     }
 
-    /// The full banner: the info block beside the cat, or under it when `width` is too narrow. `model` replaces the session's.
-    pub fn view(&self, config: &StartupConfig, model: Option<&str>, width: u16) -> LinkedLines {
+    /// The full banner: the info block beside the cat, or under it when `width` is too narrow. `model` replaces the session's; `starting` shows a placeholder for an unknown one.
+    pub fn view(
+        &self,
+        config: &StartupConfig,
+        model: Option<&str>,
+        starting: bool,
+        width: u16,
+    ) -> LinkedLines {
         // `#banner-container` `padding: 1 1 0 0`: one blank row above the cat.
         let mut lines = LinkedLines::default();
         lines.push_gap();
@@ -70,21 +78,24 @@ impl Banner {
             .add_modifier(Modifier::BOLD);
         let cmd = Style::default().fg(theme::secondary());
 
-        let model = [
-            Some(model.unwrap_or(&config.active_model)),
-            self.plan_title.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let model = model.unwrap_or(&config.active_model);
+        let model = if model.is_empty() && starting {
+            Span::styled(LOADING_MODEL, theme::muted_style())
+        } else {
+            let line = [Some(model), self.plan_title.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Span::styled(line, meta)
+        };
         let info = [
             Line::from(vec![
                 Span::styled("Mistral Vibe", brand),
                 Span::styled(format!(" v{}", config.server_version), meta),
             ]),
-            Line::from(Span::styled(model, meta)),
+            Line::from(model),
             Line::from(vec![
                 Span::styled("Type ", meta),
                 Span::styled("/help", cmd),

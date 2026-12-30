@@ -1,26 +1,32 @@
-"""Session ID generation with a stable suffix preserved across fork and rewind."""
+"""Session ID generation: RFC 9562 UUIDv7 with a stable suffix across fork and rewind."""
 
 from __future__ import annotations
 
 import re
-import secrets
 from uuid import UUID
+
+from uuid_utils import uuid4, uuid7
 
 _SUFFIX_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 
 
 def generate_session_id(*, suffix: str | None = None) -> str:
-    """Generate a UUID-shaped session ID with an optional stable suffix.
+    """Generate a lowercase RFC 9562 UUIDv7 session ID with an optional stable suffix.
 
-    The last segment (12 hex chars after the final hyphen) is either
-    the provided *suffix* or freshly random.  The first four segments
-    (20 hex chars) are always random.
-
-    Format: ``xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx``
+    Time-ordered by creation timestamp (48-bit Unix milliseconds). When a valid
+    12 lowercase hex *suffix* is given, it fills the trailing 48 bits (the
+    segment after the last hyphen) so forks and rewinds share a family suffix
+    for analytics grouping, while the 26 random bits between the version nibble
+    and the suffix are drawn fresh so same-millisecond forks stay distinct.
     """
-    head = secrets.token_hex(10)  # 10 bytes = 20 hex chars
-    tail = suffix or secrets.token_hex(6)  # 6 bytes = 12 hex chars
-    return f"{head[:8]}-{head[8:12]}-{head[12:16]}-{head[16:20]}-{tail}"
+    value = str(uuid7())
+    if suffix is not None and _SUFFIX_PATTERN.fullmatch(suffix):
+        # uuid_utils.uuid7() keeps the leading 80 bits constant within a
+        # millisecond and increments its counter inside the trailing 48 bits,
+        # so splice fresh random middle bits (with RFC 4122 variant) from uuid4().
+        random_mid = str(uuid4())
+        return f"{value[:15]}{random_mid[15:24]}{suffix}"
+    return value
 
 
 def is_canonical_uuid(value: str) -> bool:

@@ -21,9 +21,14 @@ linger first, which a new connection cancels; at that idle exit it hears the
 hellos of the clients already queued on its socket (on a pipe: those
 connecting meanwhile) rather than drop them, and only an accepted ``connect``
 keeps it up. It stops taking connections, and stops once idle, when its lock
-file is gone or replaced, its endpoint is replaced or cannot be restored, or
-an update replaced its install's files. SIGTERM (not on Windows) and hello
-``stop`` stop it at once.
+file is gone or replaced, or its endpoint is replaced or cannot be restored.
+When an update replaced its install's files, it stops taking clients and
+stops once idle, but keeps its endpoint until then: it still answers hello
+``status`` and ``stop``, so that ``vibe status`` lists the sessions it still
+runs. SIGTERM (not on Windows) and hello ``stop`` stop it at once.
+While it serves, a watchdog thread ends the process when its event loop stays
+blocked (``_shared_watchdog``), and the server sends the exit reports such
+servers left.
 Soon after it serves, a background thread imports the modules its sessions
 would import later (``_eager_imports``): after an update, they would come from
 the new version.
@@ -62,7 +67,7 @@ from vibe.app_server._cut_sessions import CutSessions
 from vibe.app_server._eager_imports import importing_eagerly
 from vibe.app_server._peer_process import move_to_own_cgroup
 from vibe.app_server._process_services import ProcessServices, StartupTiming
-from vibe.app_server._released_session_gc import runs_a_turn
+from vibe.app_server._released_session_gc import ForcedCollection, runs_a_turn
 from vibe.app_server._run_dir import RunDirRejected, boot_id, machine_id
 from vibe.app_server._shared_access import (
     AccessChecks,
@@ -73,8 +78,12 @@ from vibe.app_server._shared_access import (
 from vibe.app_server._shared_exit_report import (
     EXIT_REPORT_NEEDS_S,
     ExitReason,
+    ReportSender,
     SessionLoad,
+    SharedExitReport,
     SharedExitTelemetry,
+    may_send_reports,
+    report_sender,
 )
 from vibe.app_server._shared_hello import (
     HELLO_TIMEOUT_S,
@@ -92,6 +101,12 @@ from vibe.app_server._shared_server import (
     remove_private_variables,
 )
 from vibe.app_server._shared_sessions import read_open_sessions
+from vibe.app_server._shared_watchdog import (
+    LoopWatchdog,
+    end_stuck_server,
+    release_stuck_reports,
+    stuck_reports_dir,
+)
 from vibe.app_server._socket_transport import MAX_LINE_BYTES, SocketJsonRpcTransport
 from vibe.app_server._termination import (
     TERMINATED_EXIT_CODE,
@@ -101,6 +116,7 @@ from vibe.app_server._termination import (
 from vibe.app_server._turns_in_flight_peers import SharedRegistration
 from vibe.app_server.protocol import SERVER_CLOSING, ServerClosingParams
 from vibe.app_server.transport import JsonRpcTransport
+from vibe.core.paths import VIBE_HOME
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import process_keyring_reads
 
@@ -109,6 +125,11 @@ _IDLE_POLL_S = 0.5
 # How long the idle exit waits for a connection the loop accepted but has not
 # handed over yet.
 _ACCEPTED_SETTLE_S = 0.05
+# When a server without a telemetry sender at start tries again, besides
+# each config or sign-in change: a sign-in refresh may outlast the first try.
+_STUCK_REPORTS_RETRY_S = (10.0, 30.0, 120.0, 600.0)
+# The least time between two tries, however often the config changes.
+_STUCK_REPORTS_MIN_RETRY_S = 5.0
 
 
 class ChannelServing(Protocol):
@@ -177,6 +198,9 @@ class SharedListenerServer:
         self._channels = 0
         self._peak_clients = 0
         self._accepting = True
+        # Until its listener closes: after an update, it no longer takes
+        # clients but still answers hellos.
+        self._hears_hellos = True
         # Why it stopped taking connections, then why it stopped.
         self._drain_reason: ExitReason | None = None
         self._exit_reason: ExitReason | None = None
@@ -188,6 +212,7 @@ class SharedListenerServer:
             clients=lambda: len(self._connections),
             stop=self.stop,
             accepting=lambda: self._accepting,
+            draining=self._draining,
             checks=peer_checks,
             timeout_s=hello_timeout_s,
         )
@@ -206,6 +231,14 @@ class SharedListenerServer:
     def exit_reason(self) -> ExitReason:
         """Why it stopped; ``stop`` until it did."""
         return self._exit_reason or "stop"
+
+    def _draining(self) -> ExitReason | None:
+        """Why it drains until idle; None while it takes connections, and
+        once it stops.
+        """
+        if self._accepting or self._exit_reason is not None:
+            return None
+        return self._drain_reason
 
     def stop(self, reason: ExitReason = "stop") -> None:
         """Stop taking connections now, and wind down."""
@@ -247,7 +280,7 @@ class SharedListenerServer:
             )
             writer.close()
             return
-        if not self._accepting:
+        if not self._hears_hellos:
             writer.close()
             return
         task = asyncio.current_task()
@@ -400,8 +433,8 @@ class SharedListenerServer:
     async def _hellos_heard(self) -> None:
         """Until no connection is in its hello, for at most the longest a
         hello may take until its ``connect`` is answered (both access checks,
-        their wait for a check thread, and the hello read): the timeouts of
-        each hello end it before that.
+        their wait for a check thread, and the hello read, each with the grace
+        it gives a late answer): the timeouts of each hello end it before that.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._hello.longest_s + _ACCEPTED_SETTLE_S
@@ -438,31 +471,32 @@ class SharedListenerServer:
         each check, the server touches its endpoint, lock file and run
         directory, so that a cleaner keeps them. An endpoint that is gone (the
         socket file, or the published pipe name), while the lock is still
-        this server's, is restored. Otherwise, as
-        when an update replaced the install's files, the next client must
-        start a new server: stop taking connections, and stop once idle.
+        this server's, is restored. Otherwise, the next client must start a
+        new server: stop taking connections, and stop once idle. When an
+        update replaced the install's files, stop taking clients only, and
+        stop once idle; the checks go on until then, so that ``status`` and
+        ``stop`` still reach it.
         """
-        while self._accepting:
+        while self._hears_hellos:
             await asyncio.sleep(self._self_check_interval_s)
             async with self._endpoint_lock:
                 if not await self._check_endpoint():
                     return
 
     async def _check_endpoint(self) -> bool:
-        """One self-check. Returns whether the server still takes
-        connections.
-        """
-        if not self._accepting:
+        """One self-check. Returns whether the server still hears hellos."""
+        if not self._hears_hellos or self._stopped.is_set():
             return False
         setup = self._setup
         reason: ExitReason
         if not setup.lock_is_ours():
             lost, reason = "its lock file is gone or replaced", "lock_lost"
-        elif self._install_changed():
-            # Clients of the updated build use another key: the lock, and so
-            # the endpoint, are still this server's to remove.
-            self._remove_endpoint()
-            lost, reason = "an update replaced its install's files", "install_changed"
+        elif self._accepting and self._install_changed():
+            # Clients of the updated build use another key: the endpoint
+            # stays this server's until it stops, for ``status`` and ``stop``,
+            # and the checks go on keeping it.
+            self._stop_taking_clients()
+            return True
         elif setup.endpoint_is_ours():
             self._refresh_timestamps()
             return True
@@ -492,11 +526,24 @@ class SharedListenerServer:
         self._drain_reason = reason
         self._stop_taking_connections()
 
+    def _stop_taking_clients(self) -> None:
+        """After an update: close each ``connect`` unanswered from now on, but
+        keep the listener, so ``status`` and ``stop`` still reach the server.
+        """
+        logger.warning(
+            "The shared app server stops taking clients: "
+            "an update replaced its install's files"
+        )
+        self._drain_reason = "install_changed"
+        self._accepting = False
+        self._connections_changed.set()
+
     def _stop_taking_connections(self) -> None:
         """Closing the listener resets the connections still queued on it:
         every stop but the idle exit's leaves them unserved.
         """
         self._accepting = False
+        self._hears_hellos = False
         if self._server is not None:
             self._server.close()
         self._connections_changed.set()
@@ -554,13 +601,16 @@ def _registration(setup: SharedServerEndpoint) -> SharedRegistration:
 
 def _start_services(
     services: ProcessServices, setup: SharedServerEndpoint, *, tune_gc: bool
-) -> None:
+) -> _StuckReports:
     # The loopback registry is a way around the access checks.
     services.turns_in_flight_peers.refuse_writes()
     services.worktrees.schedule_startup_sweep()
     if tune_gc:
-        # The tuned collector leaves closed sessions' cycles for a long while.
-        services.released_session_gc.start(services.open_sessions)
+        # The tuned collector leaves closed sessions' cycles for a long while,
+        # and with several terminals some turn almost always runs.
+        services.released_session_gc.start(
+            services.open_sessions, forced=ForcedCollection()
+        )
     # How `vibe status` and `vibe stop` find it, from its registration.
     services.turns_in_flight_peers.register_as_shared(_registration(setup))
     # Only a session's holder connection writes to it.
@@ -568,6 +618,8 @@ def _start_services(
     # No keyring read stalls every connection; stopped as it winds down.
     process_keyring_reads().keep_off_loop(on_read=services.config_changes.publish)
     services.otel.start_configure()
+    services.loop_health.start()
+    return _StuckReports(services, setup)
 
 
 def _exit_past_deadline() -> threading.Timer:
@@ -582,6 +634,149 @@ def _exit_past_deadline() -> threading.Timer:
     timer.daemon = True
     timer.start()
     return timer
+
+
+class _StuckReports:
+    """This server's part in the reports of stuck servers (``_shared_watchdog``):
+    where it leaves its own should its loop block, known once it has a
+    telemetry sender (its config allows telemetry and its account is known),
+    and the sending of those that servers of its build and account left.
+    Nothing either way unless every telemetry source allows it (D14).
+
+    Without a sender at start (signed out, a slow sign-in refresh, telemetry
+    off in the config), it tries again when the config or sign-in changes,
+    and after each of ``retry_delays_s`` that passes with no change (a change
+    restarts the current one); then only on changes.
+    """
+
+    def __init__(
+        self,
+        services: ProcessServices,
+        setup: SharedServerEndpoint,
+        *,
+        retry_delays_s: Sequence[float] = _STUCK_REPORTS_RETRY_S,
+        min_retry_s: float = _STUCK_REPORTS_MIN_RETRY_S,
+    ) -> None:
+        self.directory: Path | None = None
+        self._retry_delays_s = retry_delays_s
+        self._min_retry_s = min_retry_s
+        self._task = asyncio.create_task(self._start(services, setup))
+
+    def cancel(self) -> None:
+        self._task.cancel()
+
+    async def _start(
+        self, services: ProcessServices, setup: SharedServerEndpoint
+    ) -> None:
+        if not may_send_reports(allowed_at_start=setup.telemetry_allowed):
+            logger.info(
+                "This shared app server leaves no report should its event loop "
+                "block: telemetry was off when it started"
+            )
+            return
+        # The sender first: a report is claimed only once it can be sent.
+        sender = await self._sender(services)
+        self.directory = stuck_reports_dir(VIBE_HOME.path, setup.build, sender.account)
+        sent: list[SharedExitReport] = []
+
+        def send(report: SharedExitReport) -> None:
+            sender.send(report)
+            sent.append(report)
+
+        release_stuck_reports(self.directory, send)
+        if sent:
+            logger.warning(
+                "%d shared app server(s) ended with their event loop blocked", len(sent)
+            )
+        await sender.close()
+
+    async def _sender(self, services: ProcessServices) -> ReportSender:
+        loop = asyncio.get_running_loop()
+        changed = asyncio.Event()
+
+        def wake() -> None:
+            # Told from any thread: a keyring read happens off the loop.
+            loop.call_soon_threadsafe(changed.set)
+
+        stop_following = services.config_changes.subscribe(wake)
+        try:
+            delays = iter(self._retry_delays_s)
+            # Only a wait that timed out moves to the next delay: a change
+            # that came first would use one up, and a credential that comes
+            # without a change (an API key in ``$VIBE_HOME/.env``) needs them.
+            delay = next(delays, None)
+            attempts = 0
+            while True:
+                changed.clear()
+                sender = await report_sender(services, allowed_at_start=True)
+                if sender is not None:
+                    if attempts:
+                        logger.info(
+                            "This shared app server now leaves a report should "
+                            "its event loop block"
+                        )
+                    return sender
+                attempts += 1
+                if attempts == 1:
+                    logger.info(
+                        "This shared app server leaves no report should its "
+                        "event loop block until its telemetry config and "
+                        "account are known; it tries again on changes"
+                    )
+                await asyncio.sleep(self._min_retry_s)
+                try:
+                    async with asyncio.timeout(delay):
+                        await changed.wait()
+                except TimeoutError:
+                    delay = next(delays, None)
+        finally:
+            stop_following()
+
+
+@contextlib.contextmanager
+def _watching_the_loop(
+    stuck_after_s: float, report: Callable[[], SharedExitReport], reports: _StuckReports
+) -> Iterator[None]:
+    """End the process when the loop stays blocked for ``stuck_after_s``
+    meanwhile, leaving its report where ``reports`` says; never with 0.
+    """
+    if stuck_after_s <= 0:
+        yield
+        return
+
+    loop_thread_id = threading.get_ident()
+
+    def end(stuck_s: float) -> None:
+        end_stuck_server(
+            stuck_s,
+            report=report,
+            report_dir=reports.directory,
+            loop_thread_id=loop_thread_id,
+        )
+
+    watchdog = LoopWatchdog(stuck_after_s, end)
+    heartbeat = asyncio.create_task(watchdog.heartbeat())
+    watchdog.start()
+    try:
+        yield
+    finally:
+        watchdog.stop()
+        heartbeat.cancel()
+
+
+def _stuck_report(
+    exit_telemetry: SharedExitTelemetry,
+    listener: SharedListenerServer,
+    services: ProcessServices,
+) -> SharedExitReport:
+    """The exit report of this server, from the watchdog's thread."""
+    return exit_telemetry.report_blocking(
+        "loop_stuck",
+        peak_clients=listener.peak_clients,
+        sessions_created=services.open_sessions.sessions_opened,
+        # Takes no lock, and the blocked loop records no lag meanwhile.
+        loop_health=services.loop_health.snapshot(),
+    )
 
 
 def _require_runtime(setup: SharedServerEndpoint) -> None:
@@ -613,6 +808,7 @@ async def _report_exit(
         listener.exit_reason,
         peak_clients=listener.peak_clients,
         sessions_created=services.open_sessions.sessions_opened,
+        loop_health=services.loop_health.snapshot(),
     )
     logger.info("Shared app server exit: %s", report)
     if not _time_left_to_report(deadline_armed_at):
@@ -718,8 +914,9 @@ async def serve_shared(
         remove_private_variables()
         services = ProcessServices.create(startup_timing=startup_timing)
         sampling: asyncio.Task[None] | None = None
+        stuck_reports: _StuckReports | None = None
         try:
-            _start_services(services, setup, tune_gc=tune_gc)
+            stuck_reports = _start_services(services, setup, tune_gc=tune_gc)
             async with ChannelHost(
                 services,
                 additional_builtin_plugin_roots=additional_builtin_plugin_roots,
@@ -760,6 +957,13 @@ async def serve_shared(
 
                 try:
                     with (
+                        _watching_the_loop(
+                            setup.timings.loop_stuck_s,
+                            functools.partial(
+                                _stuck_report, exit_telemetry, listener, services
+                            ),
+                            stuck_reports,
+                        ),
                         _handling_sigterm(loop, on_sigterm),
                         importing_eagerly(
                             InstallWatch.of_running_install(setup.build).changed
@@ -784,8 +988,8 @@ async def serve_shared(
             process_keyring_reads().stop_keeping_off_loop(
                 on_read=services.config_changes.publish
             )
-            if sampling is not None:
-                sampling.cancel()
+            for task in filter(None, (sampling, stuck_reports)):
+                task.cancel()
             await services.close()
     finally:
         setup.release_lock()

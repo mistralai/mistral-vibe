@@ -12,7 +12,8 @@ import os
 import random
 import tempfile
 import time
-from typing import Any, Final, Self, cast
+from types import TracebackType
+from typing import Any, Final, Protocol, Self, cast
 from urllib.parse import urlsplit
 
 import anyio
@@ -21,16 +22,20 @@ from mcp import ClientSession
 from mcp.client.auth import OAuthFlowError
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
+    CONNECTION_CLOSED,
     Implementation,
     PaginatedRequestParams,
     ReadResourceRequest,
     ReadResourceRequestParams,
     ReadResourceResult,
+    ToolListChangedNotification,
 )
 from pydantic import JsonValue, TypeAdapter
 
 from mistralai_vibe_local_harness.vibe._http_transport import (
+    egress_proxy_transport,
     env_proxy_transport,
     keepalive_socket_options,
     proxy_settings,
@@ -317,12 +322,14 @@ class _HttpSessionContext:
                         client_certificate=(
                             self._http_transport_policy.client_certificate
                         ),
+                        egress_proxy_url=self._http_transport_policy.egress_proxy_url,
                     )
                 )
                 client = await self._stack.enter_async_context(
                     _build_http_client(
                         authorized_url=cast(str, server.url),
-                        follow_redirects=True,
+                        # The MCP SDK follows same-origin redirects itself and refuses others.
+                        follow_redirects=False,
                         headers=dict(self._authorization.headers),
                         timeout=httpx2.Timeout(
                             server.startup_timeout_s, read=server.tool_timeout_s
@@ -336,7 +343,8 @@ class _HttpSessionContext:
                 client = await self._stack.enter_async_context(
                     await _build_http_client_off_loop(
                         authorized_url=cast(str, server.url),
-                        follow_redirects=True,
+                        # The MCP SDK follows same-origin redirects itself and refuses others.
+                        follow_redirects=False,
                         headers=dict(self._authorization.headers),
                         timeout=httpx2.Timeout(
                             server.startup_timeout_s, read=server.tool_timeout_s
@@ -425,13 +433,125 @@ def _http_session(
     )
 
 
+class _StdioWatch:
+    """What a stdio session reports on its own: that it stopped reading from
+    the server, and that the server said its tools changed.
+
+    The session stops reading when the server process exits, which closes its
+    output, or when its read loop fails. Either ends the connection: the MCP
+    SDK fails every request of the session from then on. Until ``observe``
+    names the callbacks, both are kept for them.
+    """
+
+    def __init__(self) -> None:
+        self.ended = False
+        self.closing = False
+        self._tools_changed = False
+        self._on_lost: Callable[[], None] | None = None
+        self._on_tools_changed: Callable[[], None] | None = None
+
+    def observe(
+        self, *, on_lost: Callable[[], None], on_tools_changed: Callable[[], None]
+    ) -> None:
+        self._on_lost = on_lost
+        self._on_tools_changed = on_tools_changed
+        if self._tools_changed:
+            self._tools_changed = False
+            _notify(on_tools_changed)
+        if self.ended and not self.closing:
+            _notify(on_lost)
+
+    def end(self) -> None:
+        if self.ended:
+            return
+        self.ended = True
+        if not self.closing and self._on_lost is not None:
+            _notify(self._on_lost)
+
+    async def receive(self, message: object) -> None:
+        """The session's ``message_handler``: server notifications and the
+        transport errors the session does not raise.
+        """
+        if not isinstance(message, ToolListChangedNotification):
+            return
+        if self._on_tools_changed is None:
+            self._tools_changed = True
+            return
+        _notify(self._on_tools_changed)
+
+
+def _notify(callback: Callable[[], None]) -> None:
+    try:
+        callback()
+    except Exception:
+        logger.warning("An MCP stdio connection observer failed", exc_info=True)
+
+
+class _ReceiveStream[T](Protocol):
+    async def receive(self) -> T: ...
+
+    async def aclose(self) -> None: ...
+
+
+class _WatchedReadStream[T]:
+    """The stream a session reads the server from, telling ``watch`` when the
+    session stops reading it: at its end, or when the session closes it.
+    """
+
+    def __init__(self, stream: _ReceiveStream[T], watch: _StdioWatch) -> None:
+        self._stream = stream
+        self._watch = watch
+
+    @property
+    def last_context(self) -> object:
+        # The session reads it, when present, with each message.
+        return getattr(self._stream, "last_context", None)
+
+    async def receive(self) -> T:
+        try:
+            return await self._stream.receive()
+        except (anyio.EndOfStream, anyio.ClosedResourceError):
+            self._watch.end()
+            raise
+
+    async def aclose(self) -> None:
+        self._watch.end()
+        await self._stream.aclose()
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> T:
+        try:
+            return await self.receive()
+        except anyio.EndOfStream:
+            raise StopAsyncIteration from None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        await self.aclose()
+        return None
+
+
 class _StdioConnection(MCPClientConnection):
     def __init__(
-        self, stack: AsyncExitStack, session: ClientSession, stderr: Any
+        self,
+        stack: AsyncExitStack,
+        session: ClientSession,
+        stderr: Any,
+        watch: _StdioWatch,
     ) -> None:
         self._stack = stack
         self._session = session
         self._stderr = stderr
+        self._watch = watch
         self._closed = False
 
     @classmethod
@@ -460,6 +580,7 @@ class _StdioConnection(MCPClientConnection):
             )
         stack = AsyncExitStack()
         stderr = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+        watch = _StdioWatch()
         try:
             read, write = await stack.enter_async_context(
                 stdio_client(
@@ -474,10 +595,11 @@ class _StdioConnection(MCPClientConnection):
             )
             session = await stack.enter_async_context(
                 ClientSession(
-                    read,
+                    _WatchedReadStream(read, watch),
                     write,
                     read_timeout_seconds=server.startup_timeout_s,
                     sampling_callback=cast(Any, sampling_callback),
+                    message_handler=watch.receive,
                     client_info=_resolve_client_info(client_info),
                 )
             )
@@ -491,7 +613,16 @@ class _StdioConnection(MCPClientConnection):
             _log_stderr(stderr)
             stderr.close()
             raise _translate_failure(exc, operation="stdio startup") from exc
-        return cls(stack, session, stderr)
+        return cls(stack, session, stderr, watch)
+
+    @property
+    def lost(self) -> bool:
+        return self._watch.ended and not self._watch.closing
+
+    def observe(
+        self, *, on_lost: Callable[[], None], on_tools_changed: Callable[[], None]
+    ) -> None:
+        self._watch.observe(on_lost=on_lost, on_tools_changed=on_tools_changed)
 
     async def list_tools(self) -> tuple[MCPRemoteToolDescriptor, ...]:
         try:
@@ -499,7 +630,7 @@ class _StdioConnection(MCPClientConnection):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            raise _translate_failure(exc, operation="discovery") from exc
+            raise self._failure(exc, operation="discovery") from exc
 
     async def call_tool(
         self, name: str, arguments: JsonObject, *, timeout_s: float
@@ -512,7 +643,7 @@ class _StdioConnection(MCPClientConnection):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            raise _translate_failure(exc, operation="call") from exc
+            raise self._failure(exc, operation="call") from exc
 
     async def read_resource(self, uri: str, *, timeout_s: float) -> JsonObject:
         try:
@@ -520,12 +651,28 @@ class _StdioConnection(MCPClientConnection):
         except asyncio.CancelledError:
             raise
         except BaseException as exc:
-            raise _translate_failure(exc, operation="resource read") from exc
+            raise self._failure(exc, operation="resource read") from exc
+
+    def _failure(self, exc: BaseException, *, operation: str) -> MCPRuntimeFailure:
+        # Once the session stopped reading, the MCP SDK fails each request with
+        # CONNECTION_CLOSED. A server may send that code too, for an error of
+        # its own: only the ended session tells the two apart.
+        if self._watch.ended and any(
+            isinstance(nested, MCPError) and nested.code == CONNECTION_CLOSED
+            for nested in _flatten_exceptions(exc)
+        ):
+            # The request may have reached the server before the session
+            # ended, so the tool may have run.
+            return MCPTransportDisconnected(
+                f"MCP {operation} transport disconnected", retryable=False
+            )
+        return _translate_failure(exc, operation=operation)
 
     async def aclose(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._watch.closing = True
         try:
             await self._stack.aclose()
         finally:
@@ -769,16 +916,7 @@ def _build_http_client(
     if not any(k.lower() == "user-agent" for k in headers):
         headers["User-Agent"] = policy.user_agent or _VIBE_CLI_USER_AGENT
     resolved_transport: httpx2.AsyncBaseTransport = (
-        transport
-        if transport is not None
-        else env_proxy_transport(
-            proxies=proxy_settings(),
-            verify=build_ssl_context(
-                use_system_trust_store=policy.enable_system_trust_store,
-                client_certificate=policy.client_certificate,
-            ),
-            socket_options=keepalive_socket_options(),
-        )
+        transport if transport is not None else _unpooled_transport(policy)
     )
     if allow_retry is not None and policy.pre_call_max_retries > 0:
         resolved_transport = _PreCallRetryTransport(
@@ -792,6 +930,24 @@ def _build_http_client(
         timeout=timeout,
         trust_env=False,
         transport=resolved_transport,
+    )
+
+
+def _unpooled_transport(policy: MCPHTTPTransportPolicy) -> httpx2.AsyncBaseTransport:
+    verify = build_ssl_context(
+        use_system_trust_store=policy.enable_system_trust_store,
+        client_certificate=policy.client_certificate,
+    )
+    if policy.egress_proxy_url is not None:
+        return egress_proxy_transport(
+            proxy_url=policy.egress_proxy_url,
+            verify=verify,
+            socket_options=keepalive_socket_options(),
+        )
+    return env_proxy_transport(
+        proxies=proxy_settings(),
+        verify=verify,
+        socket_options=keepalive_socket_options(),
     )
 
 

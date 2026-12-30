@@ -11,9 +11,11 @@ import functools
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -47,18 +49,35 @@ from vibe.app_server import _shared_server, _shared_serving
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._peer_process import FileId
 from vibe.app_server._released_session_gc import runs_a_turn
-from vibe.app_server._run_dir import SharedEndpoint, boot_id, machine_id
+from vibe.app_server._run_dir import (
+    RunDirRejected,
+    SharedEndpoint,
+    boot_id,
+    current_rendezvous_key,
+    machine_id,
+)
 from vibe.app_server._shared_access import (
     AccessChecks,
     CheckThreads,
     SharedPeerChecks,
     check_wait_s,
 )
-from vibe.app_server._shared_hello import HelloGreeter, HelloIntent, NotAllowedReason
+from vibe.app_server._shared_exit_report import SharedExitReport
+from vibe.app_server._shared_hello import (
+    HelloGreeter,
+    HelloIntent,
+    HelloPeer,
+    NotAllowedReason,
+)
 from vibe.app_server._shared_server import (
     EXIT_LOST_ELECTION,
     EXIT_REFUSED,
+    MISSED_SELF_CHECKS,
+    REPLACE_STUCK_ENV,
+    SELF_CHECK_ENV,
+    SELF_CHECK_INTERVAL_S,
     InstallWatch,
+    SharedListener,
     SharedServerRefused,
     SharedServerSetup,
     SharedServerTimings,
@@ -68,12 +87,20 @@ from vibe.app_server._shared_server import (
     take_lifetime_lock,
 )
 from vibe.app_server._shared_serving import SharedListenerServer
+from vibe.app_server._shared_watchdog import (
+    EXIT_LOOP_STUCK,
+    leave_stuck_report,
+    stuck_reports_dir,
+)
 from vibe.app_server._termination import TERMINATION_DEADLINE_S
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS
 from vibe.app_server.stdio import parse_arguments
 from vibe.app_server.transport import JsonRpcTransport
 from vibe.core import build_id
 from vibe.core.build_id import current_build_id, release_build_id
+from vibe.core.platform_auth._api_key import api_key_principal
+from vibe.core.session.session_lease import held_session_ids
+from vibe.observability import held_reports
 
 pytestmark = [
     pytest.mark.skipif(sys.platform == "win32", reason="POSIX shared server"),
@@ -669,6 +696,36 @@ def test_the_shared_flags_go_together() -> None:
     assert args.build == "1"
 
 
+def _rust_const(path: Path, pattern: str) -> str:
+    match = re.search(pattern, path.read_text(encoding="utf-8"))
+    assert match, f"{pattern!r} not found in {path}"
+    return match.group(1)
+
+
+def test_the_self_check_and_replace_stuck_constants_match_the_rust_heartbeat() -> None:
+    root = (
+        Path(__file__).resolve().parents[2]
+        / "vibe"
+        / "cli-rust"
+        / "src"
+        / "shared_server"
+    )
+    heartbeat = root / "heartbeat.rs"
+    spawn = root / "spawn.rs"
+
+    interval_s = _rust_const(
+        heartbeat, r"SELF_CHECK_INTERVAL:\s*Duration\s*=\s*Duration::from_secs\((\d+)\)"
+    )
+    missed = _rust_const(heartbeat, r"MISSED_SELF_CHECKS:\s*u32\s*=\s*(\d+)")
+    self_check_env = _rust_const(heartbeat, r'SELF_CHECK_ENV:\s*&str\s*=\s*"([^"]+)"')
+    replace_stuck_env = _rust_const(spawn, r'REPLACE_STUCK_ENV:\s*&str\s*=\s*"([^"]+)"')
+
+    assert float(interval_s) == SELF_CHECK_INTERVAL_S
+    assert int(missed) == MISSED_SELF_CHECKS
+    assert self_check_env == SELF_CHECK_ENV
+    assert replace_stuck_env == REPLACE_STUCK_ENV
+
+
 @pytest.fixture
 def in_process_setup(vibe_home: Path) -> Iterator[SharedServerSetup]:
     with listening_setup(vibe_home, IN_PROCESS_BUILD) as setup:
@@ -890,7 +947,7 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     in_process_setup: SharedServerSetup,
 ) -> None:
     """A check that does not end within the hello timeout refuses its peer
-    with its own reason; while it holds every check thread, the next peer
+    as ``check_timed_out``; while it holds every check thread, the next peer
     waits for one, then is refused as ``overloaded``, which says nothing
     about who it is. Once the read ends, peers are checked again.
     """
@@ -918,7 +975,7 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
     try:
         hung = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
         busy = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "connect"))
-        assert hung == _REFUSED_AS_STARTED_BY_A_SESSION
+        assert hung == {"vibeHello": 1, "ok": False, "error": "check_timed_out"}
         assert busy == {"vibeHello": 1, "ok": False, "error": "overloaded"}
         assert host.channel_ids == []
     finally:
@@ -936,8 +993,8 @@ async def test_a_hung_check_refuses_its_peer_and_holds_its_thread_only(
 def test_checks_that_wait_past_the_hello_timeout_are_rejected(
     in_process_setup: SharedServerSetup,
 ) -> None:
-    """A peer that waited that long would be refused with the check's own
-    reason rather than ``overloaded``.
+    """A peer that waited that long would be refused as ``check_timed_out``
+    rather than ``overloaded``.
     """
     access = AccessChecks(server_pid=_exited_pid(), cli=FileId.of(this_program()))
 
@@ -1071,6 +1128,108 @@ def test_an_idle_server_exits_once_its_linger_is_over(servers: SharedServers) ->
     assert lock_is_free(servers.endpoint.lock)
 
 
+# Loaded by the server through ``PYTHONPATH``: SIGUSR2 blocks its main
+# thread, so its event loop, as a stuck read or a deadlock would.
+_BLOCK_ON_SIGUSR2 = """
+import signal, time
+signal.signal(signal.SIGUSR2, lambda *_: time.sleep(3600))
+"""
+
+
+def _until(condition: Callable[[], bool], what: str, *, timeout_s: float) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting until {what}"
+        time.sleep(0.1)
+
+
+def test_a_server_with_a_blocked_loop_ends_itself_and_frees_its_sessions(
+    servers: SharedServers,
+) -> None:
+    site = servers.vibe_home / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_BLOCK_ON_SIGUSR2)
+    python_path = os.pathsep.join(
+        filter(None, (str(site), os.environ.get("PYTHONPATH")))
+    )
+    # The account a server leaves its report under, and sends those under.
+    api_key = "watchdog-test-key"
+    (servers.vibe_home / ".env").write_text(f"MISTRAL_API_KEY={api_key}\n")
+    reports = stuck_reports_dir(
+        servers.vibe_home, servers.build, api_key_principal(api_key)
+    )
+    leave_stuck_report(reports, _stuck_report())
+    [earlier] = held_reports.held_files(reports)
+    stuck = servers.start(
+        env={
+            "PYTHONPATH": python_path,
+            # Each check credits two 1 s beats at most: a loaded host must
+            # starve the loop through four checks in a row to end it early.
+            "VIBE_SHARED_APP_SERVER_WATCHDOG_MS": "8000",
+            "MISTRAL_API_KEY": api_key,
+        }
+    )
+    _assert_serves(servers.endpoint.socket)
+    # Released once the server knows its account: it then knows where to
+    # leave its own report.
+    _until(lambda: not _files(reports), "the earlier report is sent", timeout_s=30)
+    work = servers.vibe_home / "work"
+    work.mkdir()
+    holder = _Client(servers.endpoint.socket)
+    session_id = holder.start(work)
+    holder.call("session/shellCommand", {"sessionId": session_id, "command": "true"})
+    sessions = servers.vibe_home / "logs" / "session"
+    assert session_id in held_session_ids(sessions)
+
+    stuck.send_signal(signal.SIGUSR2)
+
+    assert stuck.wait(timeout=30) == EXIT_LOOP_STUCK
+    holder.close()
+    log = servers.stderr_log(stuck)
+    assert "event loop has been blocked" in log
+    assert "sitecustomize.py" in log
+    assert lock_is_free(servers.endpoint.lock)
+    assert session_id not in held_session_ids(sessions)
+    [left] = held_reports.held_files(reports)
+    assert left != earlier
+    assert json.loads(left.read_text())["reason"] == "loop_stuck"
+
+    servers.start(env={"MISTRAL_API_KEY": api_key})
+    _assert_serves(servers.endpoint.socket)
+    resumer = _Client(servers.endpoint.socket)
+    try:
+        resumed = resumer.call("session/resume", {"sessionId": session_id})
+    finally:
+        resumer.close()
+    assert resumed["state"]["session"]["id"] == session_id
+    _until(lambda: not _files(reports), "the report is sent", timeout_s=30)
+
+
+def _stuck_report() -> SharedExitReport:
+    return SharedExitReport(
+        reason="loop_stuck",
+        uptime_s=1,
+        peak_clients=1,
+        peak_sessions=1,
+        peak_working_sessions=0,
+        sessions_created=1,
+        rss_mib_at_exit=1,
+        footprint_mib_at_exit=1,
+        loop_lag_p50_ms=0.0,
+        loop_lag_p99_ms=0.0,
+        loop_lag_max_ms=0.0,
+        slow_callback_count=0,
+        peak_rss_mib=None,
+        loop_lag_sample_count=0,
+        loop_lag_histogram_ms={},
+    )
+
+
+def _files(directory: Path) -> list[Path]:
+    """Held, being sent or being written."""
+    return list(directory.iterdir())
+
+
 def test_the_registration_names_the_shared_server(servers: SharedServers) -> None:
     servers.start()
     _assert_serves(servers.endpoint.socket)
@@ -1085,6 +1244,23 @@ def test_the_registration_names_the_shared_server(servers: SharedServers) -> Non
     assert entry["bootId"] == boot_id()
     assert entry["host"] == socket.gethostname()
     assert abs(entry["startedAt"] - time.time() * 1000) < 120_000
+
+
+def test_only_its_user_may_read_the_shared_servers_token(
+    servers: SharedServers,
+) -> None:
+    """Another local user who read it could use the 127.0.0.1 port it guards."""
+    registry = servers.vibe_home / APP_SERVERS
+    # As a build before this one left it: a plain mkdir under a 022 umask.
+    registry.mkdir(parents=True)
+    registry.chmod(0o755)
+    servers.start()
+    _assert_serves(servers.endpoint.socket)
+
+    [registration] = registry.glob("*.json")
+
+    assert stat.S_IMODE(registration.stat().st_mode) == 0o600
+    assert stat.S_IMODE(registry.stat().st_mode) == 0o700
 
 
 @pytest.mark.asyncio
@@ -1657,27 +1833,74 @@ def test_a_turn_on_a_channel_keeps_the_server_up() -> None:
     assert runs_a_turn(cast(OpenSessions, working))
 
 
+async def _status_answer(path: Path) -> dict[str, Any] | None:
+    """The ``status`` answer; None when nothing listens at ``path``."""
+    try:
+        return await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "status"))
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+
+
+async def _draining_status(path: Path) -> dict[str, Any]:
+    """The first ``status`` answer that says the server drains."""
+    async with asyncio.timeout(10):
+        while True:
+            status = await _status_answer(path)
+            if status is not None and "draining" in status:
+                return status
+            await asyncio.sleep(0.05)
+
+
+class _CountedChecks:
+    """Lets every peer through, and records the intents it checked."""
+
+    def __init__(self) -> None:
+        self.intents: list[HelloIntent] = []
+
+    async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
+        return None
+
+    async def for_intent(
+        self, peer: HelloPeer, intent: HelloIntent
+    ) -> NotAllowedReason | None:
+        self.intents.append(intent)
+        return None
+
+
 @pytest.mark.asyncio
-async def test_an_install_change_removes_the_socket_and_stops_once_idle(
+async def test_an_install_change_stops_taking_clients_and_stops_once_idle(
     in_process_setup: SharedServerSetup,
 ) -> None:
     path = in_process_setup.endpoint.socket
     changed = [False]
+    host = EchoHost()
+    checks = _CountedChecks()
     listener = SharedListenerServer(
-        EchoHost(),
+        host,
         in_process_setup,
         self_check_interval_s=0.05,
         install_changed=lambda: changed[0],
         sessions=no_sessions,
+        peer_checks=checks,
     )
     serving = asyncio.create_task(listener.serve())
     reader, writer = await asyncio.open_unix_connection(os.fspath(path))
     try:
         await _say_hello(reader, writer)
+        status = await _status_answer(path)
+        assert status is not None
+        assert "draining" not in status
         changed[0] = True
-        while path.exists():
-            await asyncio.sleep(0.05)
 
+        # It still answers ``status``, which says why it drains.
+        status = await _draining_status(path)
+        assert status["ok"] is True
+        assert status["draining"] == "install_changed"
+        assert status["clients"] == 1
+        # A new ``connect`` is closed unanswered, without an intent check.
+        checks.intents.clear()
+        assert await _ask(path, {"n": 2}) is None
+        assert checks.intents == []
         # Its connected client is still served.
         writer.write(b'{"n": 1}\n')
         await writer.drain()
@@ -1689,48 +1912,123 @@ async def test_an_install_change_removes_the_socket_and_stops_once_idle(
 
     await asyncio.wait_for(serving, 10)
     assert listener.exit_reason == "install_changed"
+    assert host.channel_ids == ["1"]
+    assert not path.exists()
 
 
 @pytest.mark.asyncio
-async def test_a_client_queued_when_an_install_change_drains_is_left_unserved(
+async def test_a_server_draining_after_an_install_change_takes_a_stop(
     in_process_setup: SharedServerSetup,
 ) -> None:
     path = in_process_setup.endpoint.socket
-    queued: list[socket.socket] = []
-
-    def queue_a_client_then_change() -> bool:
-        # Asked at the self-check: the client connects while the loop cannot
-        # accept it, so it waits in the socket's queue.
-        if not queued:
-            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            client.connect(os.fspath(path))
-            queued.append(client)
-        return True
-
     host = EchoHost()
+    changed = asyncio.Event()
     listener = SharedListenerServer(
         host,
         in_process_setup,
         self_check_interval_s=0.05,
-        linger_s=600,
-        install_changed=queue_a_client_then_change,
+        install_changed=changed.is_set,
         sessions=no_sessions,
     )
+    serving = asyncio.create_task(listener.serve())
+    reader, writer = await asyncio.open_unix_connection(os.fspath(path))
+    try:
+        await _say_hello(reader, writer)
+        changed.set()
+        await _draining_status(path)
 
-    await asyncio.wait_for(listener.serve(), 10)
+        stopped = await _hello_answer(path, hello_line(IN_PROCESS_BUILD, "stop"))
 
-    [client] = queued
-    with client:
-        client.settimeout(5)
-        try:
-            client.sendall(b'{"n": 1}\n')
-            answer = client.recv(1024)
-        except (ConnectionResetError, BrokenPipeError):
-            answer = b""
-    assert answer == b""
-    assert host.channel_ids == []
-    assert listener.exit_reason == "install_changed"
+        assert stopped == {"vibeHello": 1, "ok": True, "stopping": True, "sessions": []}
+        await asyncio.wait_for(serving, 10)
+    finally:
+        writer.close()
+    assert host.ended == ["1"]
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_server_draining_after_an_install_change_keeps_its_endpoint(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """The self-checks go on while it drains: they touch its files so that a
+    cleaner keeps them, restore a removed socket, and close the listener once
+    the lock file is gone.
+    """
+    endpoint = in_process_setup.endpoint
+    path = endpoint.socket
+    changed = asyncio.Event()
+    listener = SharedListenerServer(
+        EchoHost(),
+        in_process_setup,
+        self_check_interval_s=0.05,
+        install_changed=changed.is_set,
+        sessions=no_sessions,
+    )
+    serving = asyncio.create_task(listener.serve())
+    reader, writer = await asyncio.open_unix_connection(os.fspath(path))
+    try:
+        await _say_hello(reader, writer)
+        changed.set()
+        await _draining_status(path)
+        paths = (path, endpoint.lock, endpoint.run_dir)
+        for touched in paths:
+            os.utime(touched, (1, 1), follow_symlinks=False)
+        async with asyncio.timeout(10):
+            while any(
+                min(os.lstat(p).st_atime, os.lstat(p).st_mtime) < 2 for p in paths
+            ):
+                await asyncio.sleep(0.05)
+
+        path.unlink()
+        assert (await _draining_status(path))["draining"] == "install_changed"
+
+        endpoint.lock.unlink()
+        async with asyncio.timeout(10):
+            while await _status_answer(path) is not None:
+                await asyncio.sleep(0.05)
+        assert not serving.done()
+    finally:
+        writer.close()
+    await asyncio.wait_for(serving, 10)
+    assert listener.exit_reason == "lock_lost"
+
+
+@pytest.mark.asyncio
+async def test_hellos_during_a_drain_after_an_install_change_let_it_stop(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    # As a tmux status line asking ``vibe status`` while the last client leaves.
+    path = in_process_setup.endpoint.socket
+    changed = asyncio.Event()
+    listener = SharedListenerServer(
+        EchoHost(),
+        in_process_setup,
+        self_check_interval_s=0.05,
+        install_changed=changed.is_set,
+        sessions=no_sessions,
+    )
+    serving = asyncio.create_task(listener.serve())
+    reader, writer = await asyncio.open_unix_connection(os.fspath(path))
+    await _say_hello(reader, writer)
+    changed.set()
+    await _draining_status(path)
+
+    async def keep_asking() -> None:
+        while True:
+            await _status_answer(path)
+            await _ask(path, {"n": 1})
+            await asyncio.sleep(0.02)
+
+    asking = asyncio.create_task(keep_asking())
+    try:
+        writer.close()
+        await asyncio.wait_for(serving, 5)
+    finally:
+        asking.cancel()
+        with contextlib.suppress(asyncio.CancelledError, OSError):
+            await asking
+    assert listener.exit_reason == "install_changed"
 
 
 @pytest.mark.asyncio
@@ -1901,3 +2199,260 @@ def test_the_exit_report_is_skipped_near_the_wind_down_deadline() -> None:
     assert _shared_serving._time_left_to_report([])
     assert _shared_serving._time_left_to_report([now])
     assert not _shared_serving._time_left_to_report([now - 8.0])
+
+
+def _wait_for_a_new_socket(path: Path, old_inode: int) -> None:
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        with contextlib.suppress(FileNotFoundError):
+            if path.stat().st_ino != old_inode:
+                return
+        time.sleep(0.05)
+    raise AssertionError("no new server bound the socket")
+
+
+def test_a_server_whose_lock_stays_keeps_serving_through_its_self_checks(
+    servers: SharedServers,
+) -> None:
+    serving = servers.start(env={"VIBE_SHARED_APP_SERVER_SELF_CHECK_MS": "200"})
+    _assert_serves(servers.endpoint.socket)
+    inode = servers.endpoint.socket.stat().st_ino
+
+    time.sleep(1.5)
+
+    assert serving.poll() is None
+    assert servers.endpoint.socket.stat().st_ino == inode
+    _assert_serves(servers.endpoint.socket)
+
+
+def test_a_retired_server_keeps_its_session_and_its_replacement_refuses_it(
+    servers: SharedServers,
+) -> None:
+    retired = servers.start(env={"VIBE_SHARED_APP_SERVER_SELF_CHECK_MS": "200"})
+    _assert_serves(servers.endpoint.socket)
+    work = servers.vibe_home / "work"
+    work.mkdir()
+    holder = _Client(servers.endpoint.socket)
+    try:
+        session_id = holder.start(work)
+        holder.call(
+            "session/shellCommand", {"sessionId": session_id, "command": "true"}
+        )
+        old_socket = servers.endpoint.socket.stat().st_ino
+        stuck_lock = servers.endpoint.lock.stat().st_ino
+        retired.send_signal(signal.SIGSTOP)
+        try:
+            _age(servers.endpoint.socket)
+            replacement = servers.start(env=_REPLACE_STUCK)
+            _wait_for_a_new_socket(servers.endpoint.socket, old_socket)
+            assert servers.endpoint.lock.stat().st_ino != stuck_lock
+            while_stuck = _resume_elsewhere(servers.endpoint.socket, session_id)
+        finally:
+            retired.send_signal(signal.SIGCONT)
+
+        _assert_held_by(while_stuck, retired.pid)
+        holder.call(
+            "session/shellCommand", {"sessionId": session_id, "command": "true"}
+        )
+        after_resume = _resume_elsewhere(servers.endpoint.socket, session_id)
+        _assert_held_by(after_resume, retired.pid)
+        assert retired.poll() is None
+    finally:
+        holder.close()
+
+    assert retired.wait(timeout=30) == 0
+    resumed = _resume_elsewhere(servers.endpoint.socket, session_id)
+    assert "error" not in resumed, resumed
+    assert replacement.poll() is None
+
+
+def _resume_elsewhere(path: Path, session_id: str) -> dict[str, Any]:
+    client = _Client(path)
+    try:
+        return client.answer("session/resume", {"sessionId": session_id})
+    finally:
+        client.close()
+
+
+def _assert_held_by(refused: dict[str, Any], pid: int) -> None:
+    assert refused["error"]["code"] == "conflict", refused
+    assert refused["error"]["data"]["harnessCode"] == "session_busy", refused
+    assert refused["error"]["data"]["details"]["process_id"] == pid, refused
+
+
+_REPLACE_STUCK = {_shared_server.REPLACE_STUCK_ENV: "120000"}
+
+
+def _age(path: Path) -> None:
+    old = time.time() - 600
+    os.utime(path, (old, old), follow_symlinks=False)
+
+
+def test_a_replacement_its_checks_refuse_leaves_the_stuck_server_its_lock(
+    servers: SharedServers,
+) -> None:
+    stuck = servers.start()
+    _assert_serves(servers.endpoint.socket)
+    lock = servers.endpoint.lock.stat().st_ino
+    stuck.send_signal(signal.SIGSTOP)
+    try:
+        _age(servers.endpoint.socket)
+        servers.run_dir.chmod(0o755)
+        refused = servers.start(env=_REPLACE_STUCK)
+        assert refused.wait(timeout=READY_TIMEOUT_S) == EXIT_REFUSED
+        assert "has mode 755" in servers.stderr_log(refused)
+        assert servers.endpoint.lock.stat().st_ino == lock
+    finally:
+        servers.run_dir.chmod(0o700)
+        stuck.send_signal(signal.SIGCONT)
+    _assert_serves(servers.endpoint.socket)
+    assert stuck.poll() is None
+
+
+def test_a_bind_failure_once_the_stuck_server_was_retired_is_retried_not_refused(
+    servers: SharedServers,
+) -> None:
+    """The sibling of the test above: here the check that fails (binding the
+    socket) only runs once the replacement already retired the stuck
+    server's lock, so the key is unlocked exactly as after a lost election.
+    The CLI must retry, not show a reason and fall back to a private server
+    while nothing heals the key.
+    """
+    stuck = servers.start()
+    _assert_serves(servers.endpoint.socket)
+    lock = servers.endpoint.lock.stat().st_ino
+    stuck.send_signal(signal.SIGSTOP)
+    try:
+        servers.endpoint.socket.unlink()
+        servers.endpoint.socket.mkdir()
+        _age(servers.endpoint.socket)
+        refused = servers.start(env=_REPLACE_STUCK)
+        assert refused.wait(timeout=READY_TIMEOUT_S) == EXIT_LOST_ELECTION
+        # Unlike a plain lock race, this one already retired a holder: its
+        # reason stays in its log instead of vanishing with the rest of it.
+        assert "is a directory" in servers.stderr_log(refused)
+        assert servers.endpoint.lock.stat().st_ino != lock
+        assert lock_is_free(servers.endpoint.lock)
+    finally:
+        servers.endpoint.socket.rmdir()
+        stuck.send_signal(signal.SIGCONT)
+    assert stuck.poll() is None
+
+
+@pytest.mark.parametrize("failure_point", ["cwd", "bind"])
+@pytest.mark.parametrize("retired", [True, False])
+def test_a_post_lock_failure_is_retryable_only_once_a_stuck_server_was_retired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retired: bool, failure_point: str
+) -> None:
+    """``_prepare_detached`` takes the lock before it changes its working
+    directory and binds its socket (the module's docstring, steps 5-7): a
+    failure there leaves the key unlocked exactly as a lost election does,
+    but only once a retirement already freed that key should the CLI treat
+    it that way instead of a plain refusal.
+    """
+    monkeypatch.setattr(_shared_server, "detach_from_terminal", lambda: None)
+    monkeypatch.setattr(_shared_server, "retire_stuck_server", lambda *a, **k: retired)
+    if failure_point == "cwd":
+
+        def _cwd_refuses(endpoint: SharedEndpoint) -> Path:
+            raise RunDirRejected("refused for the test")
+
+        monkeypatch.setattr(_shared_server, "prepare_server_cwd", _cwd_refuses)
+    else:
+
+        def _bind_refuses(endpoint: SharedEndpoint) -> SharedListener:
+            raise SharedServerRefused(f"Could not bind {endpoint.socket}: refused")
+
+        monkeypatch.setattr(_shared_server, "bind_listener", _bind_refuses)
+
+    build = _this_build()
+    run_dir = tmp_path / "run"
+    original_cwd = os.getcwd()
+    try:
+        with pytest.raises(SharedServerRefused) as excinfo:
+            _shared_server._prepare_detached(  # pyright: ignore[reportPrivateUsage]
+                build=build,
+                run_dir=run_dir,
+                vibe_home=tmp_path,
+                timings=SharedServerTimings(replace_stuck_after_s=0.0),
+            )
+    finally:
+        os.chdir(original_cwd)
+
+    assert excinfo.value.exit_code == (EXIT_LOST_ELECTION if retired else EXIT_REFUSED)
+    # Either way the reason stays worth keeping: only a plain lock race, which
+    # never reaches this point, leaves no log behind.
+    assert excinfo.value.keep_log is True
+    lock_path = run_dir / f"{current_rendezvous_key(build, tmp_path)}.lock"
+    assert lock_is_free(lock_path)
+
+
+def test_a_stuck_holder_is_retired_only_when_its_socket_is_old_and_its_lock_held(
+    vibe_home: Path,
+) -> None:
+    run_dir = vibe_home / "run"
+    run_dir.mkdir(mode=0o700)
+    endpoint = SharedEndpoint(run_dir, "k")
+    assert len(os.fsencode(endpoint.socket)) < _SUN_PATH_MAX
+    holder = take_lifetime_lock(endpoint.lock, wait_s=0)
+    try:
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(os.fspath(endpoint.socket))
+        stale.close()
+        retire = functools.partial(
+            _shared_server.retire_stuck_server, endpoint, stuck_after_s=120
+        )
+
+        assert not retire()
+        _age(endpoint.socket)
+        os.close(holder)
+        holder = -1
+        assert not retire()
+        assert endpoint.lock.exists()
+        holder = take_lifetime_lock(endpoint.lock, wait_s=0)
+        assert retire()
+        assert not endpoint.lock.exists()
+        endpoint.socket.unlink()
+        assert not retire()
+    finally:
+        if holder >= 0:
+            os.close(holder)
+
+
+_SUN_PATH_MAX = 104
+
+
+def test_socket_paths_under_the_short_vibe_home_fit_the_macos_sun_path_limit(
+    vibe_home: Path, build: str
+) -> None:
+    for key in ("k", current_rendezvous_key(build, vibe_home)):
+        socket_path = SharedEndpoint(vibe_home / "run", key).socket
+        assert len(os.fsencode(socket_path)) < _SUN_PATH_MAX, socket_path
+
+
+def test_a_lock_waiter_takes_a_new_lock_file_once_its_holder_is_retired(
+    tmp_path: Path,
+) -> None:
+    lock = tmp_path / "k.lock"
+    holder = take_lifetime_lock(lock, wait_s=0)
+    retired = os.fstat(holder).st_ino
+    taken: list[int] = []
+    waiter = threading.Thread(
+        target=lambda: taken.append(take_lifetime_lock(lock, wait_s=20))
+    )
+    try:
+        waiter.start()
+        time.sleep(0.3)
+        assert not taken
+        started = time.monotonic()
+        lock.unlink()
+        waiter.join(timeout=5)
+
+        assert taken, "the waiter still waits on the retired file"
+        assert time.monotonic() - started < 2
+        assert os.fstat(taken[0]).st_ino == lock.stat().st_ino != retired
+    finally:
+        os.close(holder)
+        waiter.join(timeout=25)
+        for fd in taken:
+            os.close(fd)

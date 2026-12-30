@@ -130,6 +130,7 @@ async def _serve(
                 else nullcontext()
             ):
                 services.otel.start_configure()
+                services.loop_health.start()
             services.worktrees.schedule_startup_sweep()
             if tune_gc:
                 # The tuned collector leaves closed sessions' cycles for a long while.
@@ -241,6 +242,18 @@ def _set_process_title() -> None:
         pass
 
 
+def _configure_process_limits() -> None:
+    from vibe._open_files import raise_open_file_limit
+    from vibe._thread_stack import configure_thread_stack
+
+    try:
+        configure_thread_stack()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    raise_open_file_limit()
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     started_at = time.monotonic()
     _scrub_internal_malloc_env()
@@ -253,13 +266,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         exit_code = restart_out_of_launcher_job()
         if exit_code is not None:
             sys.exit(exit_code)
-    from vibe._thread_stack import configure_thread_stack
-
-    try:
-        configure_thread_stack()
-    except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+    _configure_process_limits()
 
     from vibe.core.config._external_monitoring import (
         external_monitoring_disabled_by_env,
@@ -283,10 +290,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     from vibe.core.config.harness_files import init_harness_files_manager
     from vibe.core.paths import LOG_FILE
     from vibe.observability.logging import init_file_logging
-    from vibe.observability.sentry import claim_cli_crash_report_dsn
+    from vibe.observability.sentry import (
+        claim_app_server_mode,
+        claim_cli_crash_report_dsn,
+    )
 
     _set_process_title()
     claim_cli_crash_report_dsn()
+    claim_app_server_mode(shared=args.shared)
     from vibe.core.config import load_dotenv_values
     from vibe.core.utils.windows_asyncio import (
         silence_proactor_transport_teardown_warnings,

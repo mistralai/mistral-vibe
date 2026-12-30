@@ -80,10 +80,10 @@ impl<'a> CutOffAt<'a> {
                 AssistantPart::Semantic(AssistantSemanticPart::ToolCall { name, .. }) => {
                     last_tool = Some(name.as_str());
                 }
-                AssistantPart::Content(ContentBlock::Text(text)) => {
-                    has_text |= !text.text.trim().is_empty();
-                }
-                AssistantPart::Content(_) => has_text = true,
+                AssistantPart::Content(block) => match block.block().as_text() {
+                    Some(text) => has_text |= !text.text.trim().is_empty(),
+                    None => has_text = true,
+                },
                 AssistantPart::Semantic(AssistantSemanticPart::Reasoning { .. }) => {}
             }
         }

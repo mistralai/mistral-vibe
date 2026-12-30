@@ -7,6 +7,8 @@ from pathlib import Path
 import time
 from typing import Any
 
+from acp.schema import SessionInfoUpdate
+
 from vibe.acp.commands.registry import AcpCommandRegistry
 from vibe.acp.exceptions import TurnAlreadyRunningError, is_disk_full, is_disk_read_only
 from vibe.app_server.client import AppServerConnectionClosed
@@ -16,6 +18,15 @@ from vibe.observability.logging import logger
 
 _TURN_RECHECK_SECONDS = 1.0
 _ENDED_EVENTS_TURN_WAIT_SECONDS = 30.0
+
+
+def resolve_app_server_cwd(app_server: AppServerSession) -> Path | None:
+    state = getattr(app_server, "state", None)
+    session = getattr(state, "session", None)
+    cwd = getattr(session, "cwd", None)
+    if isinstance(cwd, str) and cwd:
+        return Path(cwd).expanduser().resolve()
+    return None
 
 
 class AcpSession:
@@ -29,9 +40,11 @@ class AcpSession:
     ) -> None:
         self.id = session_id
         self.app_server = app_server
-        self.cwd = cwd
+        self._cwd = cwd
         self.commands = commands
         self.last_update_at = time.monotonic()
+        # The last title update sent to the client; None until one is sent.
+        self.last_title: SessionInfoUpdate | None = None
         self._accepting_tasks = True
         self.closing = False
         self._closed = False
@@ -42,6 +55,11 @@ class AcpSession:
         self._cancels_before_prompt = 0
         self._session_changed = asyncio.Event()
         self._unsolicited_events_ended = False
+        self.last_unauthenticated: tuple[str | None, str | None] | None = None
+
+    @property
+    def cwd(self) -> Path:
+        return resolve_app_server_cwd(self.app_server) or self._cwd
 
     @property
     def cancel_count(self) -> int:

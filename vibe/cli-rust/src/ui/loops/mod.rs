@@ -11,7 +11,7 @@ use super::browser_box::{self, SIDE_BY_SIDE};
 use super::{hint_line, theme};
 use crate::app::App;
 use crate::hints::{self, action, key, Hint};
-use crate::loops::{rows, FormField};
+use crate::loops::{rows, selected, FormField};
 use crate::utils::text::ellipsize;
 
 /// Borders, the title and its blank row, the blank row above the footer, and the footer.
@@ -195,13 +195,16 @@ fn footer(app: &App) -> Vec<Hint> {
 
 fn list_hints(app: &App) -> Vec<Hint> {
     let mut hints = Vec::new();
-    if !rows(app).is_empty() {
-        hints.extend([
-            hints::NAVIGATE,
-            (key::ENTER_E, action::EDIT),
-            ("r", action::RUN_NOW),
-            ("d", action::DELETE),
-        ]);
+    if let Some(scheduled) = selected(app) {
+        hints.extend([hints::NAVIGATE, (key::ENTER_E, action::EDIT)]);
+        if !scheduled.paused {
+            hints.push(("r", action::RUN_NOW));
+        }
+        let pause = match scheduled.paused {
+            true => action::RESUME,
+            false => action::PAUSE,
+        };
+        hints.extend([("p", pause), ("d", action::DELETE)]);
     }
     hints.extend([("n", action::NEW), hints::CLOSE]);
     hints::with_expand(hints, app.rail.expanded)

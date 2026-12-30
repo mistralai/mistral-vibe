@@ -39,7 +39,7 @@ from .common import (
     TurnId,
     UnknownValue,
 )
-from .configuration import AgentConfig, ToolAnnotations
+from .configuration import AgentHarnessState, ToolAnnotations
 from .content import UNSUPPORTED_CONTENT_ERROR, ContentBlock, refuse_unsupported_blocks
 
 type CallbackKind = Literal[
@@ -287,7 +287,7 @@ class ExecuteCodeCallback(BaseSessionCallback):
 
 class StartSubagentCallback(BaseSessionCallback):
     kind: Literal["start_subagent"] = "start_subagent"
-    agent_config: AgentConfig
+    agent_config: AgentHarnessState
 
 
 class EncryptedCallback(BaseSessionCallback):

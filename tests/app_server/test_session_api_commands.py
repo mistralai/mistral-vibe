@@ -31,7 +31,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolGroupDefinition,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
     ToolDefinition,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
@@ -848,6 +848,8 @@ _KNOWN_LOCAL_FIELDS = frozenset({
     "classifier_model",
     "classifier_pricing",
     "classifier_provider",
+    "classifier_reasoning",
+    "classifier_timeout_s",
     "client_certificate",
     "command_environment",
     "compaction_max_tokens",
@@ -928,8 +930,9 @@ _KNOWN_CORE_FIELDS = {
         "catalogs",
         "compaction",
         "compaction_model_input_modalities",
-        # The app server never writes it, so a model switch keeps it unset and
-        # the compaction model takes the image limit in `model_facts`.
+        # Set only for a separate compaction model, from that model's own image
+        # limit. It is not popped from the model-switch comparison, so a switch
+        # that changes it is pushed and refreshes it.
         "compaction_model_max_images",
         "compaction_model_window",
         # The bound on live instructions, relative to the compaction threshold,
@@ -1896,7 +1899,7 @@ async def test_write_tools_rejection_is_caught_by_tool_bridge_sync(
         raised by ``write_tools``, excludes ``"bad"``, and writes the remaining tools.
     """
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-        AgentConfig,
+        AgentHarnessState,
     )
     from mistralai_vibe_local_harness.vibe import HarnessConfigurationRejectedError
     from vibe.app_server._tool_bridge import SessionToolBridge
@@ -1917,7 +1920,7 @@ async def test_write_tools_rejection_is_caught_by_tool_bridge_sync(
     written_namespaces: list[list[str | None]] = []
 
     async def fake_update(transform: Any, **_kwargs: Any) -> None:
-        updated = transform(AgentConfig(tools=[]))
+        updated = transform(AgentHarnessState(tools=[]))
         namespaces = [t.namespace for t in (updated.tools or ())]
         if "bad" in namespaces:
             raise HarnessConfigurationRejectedError("unsupported tool group: bad")
@@ -1957,7 +1960,7 @@ async def test_write_connectors_coerces_and_forces_non_none_only(
     from mistralai.vibe.harness.app_server import session as s
 
     class _Cfg(_FakeTargetTransport):
-        config = AgentConfig()
+        config = AgentHarnessState()
 
         async def request(
             self, method: str, params: Any, result_type: Any, **_: Any

@@ -4,6 +4,7 @@ mod descriptor;
 mod execution;
 mod model;
 mod prompt;
+mod round_clock;
 mod round_deadline;
 mod settings;
 mod state;
@@ -18,19 +19,24 @@ pub(crate) use execution::{
     AcceptedProgramResult, ProgramAdvance, ProgramInput, ProgramTransition,
     interrupted_program_content, running_program_calls,
 };
+pub(crate) use model::ToolFunction;
 pub(crate) use prompt::{Prompts, direct_tools_prompt, tool_group_inventory_prompt};
+#[cfg(test)]
+pub(crate) use round_clock::ManualClock;
+pub(crate) use round_clock::RoundClock;
+use round_clock::Signal;
 pub(crate) use round_deadline::{ApplyClock, HostStepClock};
 use round_deadline::{RoundCut, RoundDeadline};
 pub(crate) use settings::Settings;
 pub(crate) use state::{
-    PendingProgramOperation, ProgramCapture, ProgramExecution, ProgramFunctionRecord,
+    PendingProgramOperation, ProgramCapture, ProgramExecution, ProgramOperation,
     ProgramOperationRecord,
 };
 pub(crate) use time_budget::ProgramClock;
 pub(crate) use tools::{RUN_TYPESCRIPT_NAME, direct_names, direct_tools, dispatch};
 
 pub(crate) enum ProgramOutcome {
-    Pending(ProgramExecution),
+    Pending(Box<ProgramExecution>),
     Completed(Box<CompletedProgramResult>),
 }
 
@@ -41,4 +47,6 @@ pub(crate) struct CompletedProgramResult {
 }
 
 #[cfg(test)]
-pub(crate) use execution::typescript_execution_id;
+pub(crate) use code_mode::isolates_created_on_this_thread;
+#[cfg(test)]
+pub(crate) use execution::{settle_rounds_by_replay, typescript_execution_id};

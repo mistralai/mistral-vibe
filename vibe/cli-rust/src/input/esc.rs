@@ -62,10 +62,7 @@ pub fn step(app: &App) -> Step {
         (app.side_question.open, Step::LeaveSideChat),
         // The server is opening a session: it lands whatever is pressed, so Esc waits for it.
         (crate::sessions_page::switching(app), Step::AwaitSwitch),
-        (
-            app.session.shell_operation_id.is_some(),
-            Step::InterruptShell,
-        ),
+        (shell::interruptible(app), Step::InterruptShell),
         // Only a docked panel owns Esc; a dropped column must not swallow the interrupt.
         (app.todo_sidebar.docked(), Step::CloseTodo),
         // A deferred slash command goes before the turn it waits for: Esc cancels it, the next Esc interrupts.

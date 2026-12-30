@@ -1,4 +1,4 @@
-"""A prompt typed while a manual `!` command runs is queued behind it; another `!` is refused."""
+"""A prompt typed while a manual `!` command runs is queued behind it; another `!` runs beside it."""
 
 from __future__ import annotations
 
@@ -20,11 +20,5 @@ timeline: Timeline = [
     "\r",
 ]
 
-screen_contains = (
-    "sleep 10",
-    "what did it print?",
-    "Queued",
-    "Shell commands cannot be queued",
-    "! echo again",
-)
-screen_excludes = ("Input cannot be queued",)
+screen_contains = ("sleep 10", "what did it print?", "Queued")
+screen_excludes = ("Input cannot be queued", "Shell commands cannot be queued")

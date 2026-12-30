@@ -135,7 +135,22 @@ async fn ready_sends_one_startup_event_with_agent_ready_after_the_first_frame() 
     assert_eq!(properties["is_cold_start"], true);
     assert_eq!(properties["mouse_capture"], true);
     assert_eq!(properties["vim_keybindings"], false);
+    assert_eq!(properties["app_server_mode"], "private");
+    assert_eq!(properties["app_server_reason"], Value::Null);
     assert!(properties["environment"].is_object());
+}
+
+#[tokio::test]
+async fn a_fallback_launch_reports_its_mode_and_reason() {
+    let mut startup = Startup::painted();
+    startup.app.session.server_mode =
+        vibe_rs::shared_server::ServerMode::PrivateFallback("not_responding".into());
+    startup.ready(true);
+    flush_startup_telemetry(&mut startup.app);
+
+    let properties = &startup.startup_events()[0];
+    assert_eq!(properties["app_server_mode"], "private_fallback");
+    assert_eq!(properties["app_server_reason"], "not_responding");
 }
 
 #[tokio::test]

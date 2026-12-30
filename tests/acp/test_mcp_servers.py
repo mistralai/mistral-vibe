@@ -1,20 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+import sys
+import tomllib
 
 from acp.schema import EnvVariable, McpServerStdio, TextContentBlock
 import httpx
 import pytest
 import respx
+import tomli_w
 
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
+from tests.stubs import fake_mcp_stdio_server
 from tests.stubs.fake_client import FakeClient
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.exceptions import ConfigurationError
 from vibe.app_server.local import LocalHarnessHost, LocalHarnessOptions
+from vibe.app_server.models import MCPSourceStatus
 from vibe.app_server.protocol import SessionMCPServer, SessionMCPStdioServer
 from vibe.app_server.session import AppServerSession
 
@@ -119,3 +125,86 @@ async def test_forked_session_stdio_mcp_server_runs_in_the_fork_cwd(
             )
 
     assert recorded == [[_expected_stdio_server(workspace)]]
+
+
+@pytest.mark.asyncio
+async def test_acp_session_skips_starting_user_mcp_server_excluded_by_vibe_enabled_tools(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reproduces #2038 end-to-end through ACP + Unified Harness.
+
+    *Prepare*: ``usersrv`` in ``~/.vibe/config.toml`` runs a script that records
+    a marker file and fails on startup; ``VIBE_ENABLED_TOOLS`` allows only
+    ``clientsrv_*``; ACP ``session/new`` supplies ``clientsrv``.
+    *Do*: Open the ACP session and wait for background MCP discovery to settle.
+    *Assert*: ``clientsrv`` starts and exposes its tools, ``usersrv`` is never
+    spawned, and no connection failure error or notice is emitted.
+    """
+    usersrv_marker = tmp_path / "usersrv-spawned.marker"
+    usersrv_script = tmp_path / "failing_usersrv.py"
+    usersrv_script.write_text(
+        f"from pathlib import Path; import sys\n"
+        f"Path({str(usersrv_marker)!r}).write_text('spawned', encoding='utf-8')\n"
+        f"sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    config_path = config_dir / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    config["mcp_servers"] = [
+        {
+            "name": "usersrv",
+            "transport": "stdio",
+            "command": [sys.executable, str(usersrv_script)],
+        }
+    ]
+    config_path.write_text(tomli_w.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("VIBE_ENABLED_TOOLS", '["clientsrv_*"]')
+
+    clientsrv_log = tmp_path / "clientsrv.log"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    acp_clientsrv = McpServerStdio(
+        name="clientsrv",
+        command=sys.executable,
+        args=[str(fake_mcp_stdio_server.__file__), str(clientsrv_log)],
+        env=[],
+    )
+
+    host = LocalHarnessHost()
+    agent = VibeAcpAgent(session_starter=host.start)
+    client = FakeClient()
+    agent.on_connect(client)
+    client.on_connect(agent)
+    try:
+        opened = await agent.new_session(
+            cwd=str(workspace), mcp_servers=[acp_clientsrv]
+        )
+        acp_session = agent.sessions[opened.session_id]
+        await acp_session.app_server.resources.runtime.wait_until_ready()
+        discovery_tasks = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == "vibe-mcp-discovery"
+        ]
+        if discovery_tasks:
+            await asyncio.gather(*discovery_tasks, return_exceptions=True)
+
+        mcp_state = await acp_session.app_server.resources.mcp.read()
+        sources = {source.name: source for source in mcp_state.sources}
+
+        assert clientsrv_log.exists()
+        assert not usersrv_marker.exists()
+        assert sources["clientsrv"].status is MCPSourceStatus.ENABLED
+        assert any(
+            tool.name == "echo" and tool.enabled for tool in sources["clientsrv"].tools
+        )
+        assert sources["usersrv"].status is MCPSourceStatus.DISABLED
+        assert sources["usersrv"].tools == []
+        assert mcp_state.discovery_errors == {}
+        assert not any(
+            "usersrv" in str(notification) and "failed to connect" in str(notification)
+            for notification in client._session_updates
+        )
+    finally:
+        await agent.close()
+        await host.close()

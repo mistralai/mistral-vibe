@@ -1,10 +1,11 @@
-"""A queued skill and its queued follow-up run as separate turns; a busy shell command is refused."""
+"""A queued skill and its queued follow-up run as separate turns; a shell command during a turn runs beside it."""
 
 from __future__ import annotations
 
 from e2e.app_server.events import (
     assistant_msg,
     loaded_skill,
+    manual_shell,
     queued_turn,
     turn_completed,
     turn_queue_updated,
@@ -27,18 +28,24 @@ _SKILLS = [
     }
 ]
 
-handshake = {"runtime/read": {"runtime": {"skills": _SKILLS}}}
+handshake = {
+    "runtime/read": {"runtime": {"skills": _SKILLS}},
+    "session/shellCommand": {"accepted": True, "lastEventId": 0},
+}
+on_request = {
+    "session/shellCommand": [manual_shell("echo queued", entry_id="$operationId")]
+}
 screen_contains = (
     _SKILL_PROMPT,
     _FOLLOW_UP,
     f"Loaded skill: {_NAME}",
     "Review complete.",
     "Follow-up done.",
-    "! echo queued",
+    "Ran echo queued",
 )
-screen_excludes = ("Queued", "Ran echo")
+screen_excludes = ("Queued", "cannot be queued")
 
-# Turn one holds its completion until the skill and its follow-up are queued and the shell refused.
+# Turn one holds its completion until the skill and its follow-up are queued; the shell runs at once.
 timeline: Timeline = [
     "first\r",
     turn_started(),

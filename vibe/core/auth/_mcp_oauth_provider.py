@@ -224,6 +224,21 @@ class RefreshAwareOAuthClientProvider(OAuthClientProvider):
         except httpx2.HTTPError:
             return
 
+    async def refresh_stored_tokens(self, client: httpx2.AsyncClient) -> None:
+        """Refresh the stored token without sending a request to the MCP server."""
+        # The SDK only refreshes on the way to a request, and a streamable-HTTP
+        # server may answer that request with an event stream that never ends.
+        request = client.build_request("GET", self.context.server_url)
+        flow = self.async_auth_flow(request)
+        try:
+            outgoing = await flow.__anext__()
+            while outgoing is not request:
+                outgoing = await flow.asend(await client.send(outgoing, auth=None))
+        finally:
+            await flow.aclose()
+        if not self.context.is_token_valid():
+            raise OAuthFlowError("Interactive MCP OAuth login is required")
+
     async def _discover_protected_resource(
         self, client: httpx2.AsyncClient
     ) -> ProtectedResourceMetadata | None:

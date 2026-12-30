@@ -92,10 +92,14 @@ mod setup_exit_teardown;
 #[cfg(unix)]
 mod shared_server;
 #[cfg(unix)]
+mod shared_server_env;
+#[cfg(unix)]
 mod shared_server_fake;
 mod shared_server_force;
 #[cfg(unix)]
 mod shared_server_private_paths;
+#[cfg(unix)]
+mod shared_server_reconnect;
 #[cfg(unix)]
 mod shared_server_reparent;
 #[cfg(unix)]
@@ -108,6 +112,7 @@ mod startup_fence;
 mod startup_home_warning;
 mod startup_telemetry;
 mod startup_telemetry_ready;
+mod startup_unready_config;
 mod suspend_lifecycle;
 mod terminal_disconnect;
 mod terminal_init;

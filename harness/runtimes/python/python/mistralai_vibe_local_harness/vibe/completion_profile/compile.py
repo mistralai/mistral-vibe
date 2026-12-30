@@ -173,6 +173,9 @@ def compile_profile(
     # TODO: read this from the model's /v1/models entry, as `reasoning` is, once the
     # API publishes it, so a new model needs no client release.
     picks_own_sampling = adapter.wire is WireFormat.MISTRAL and known.picks_own_sampling
+    signed_thinking_blocks = (
+        adapter.wire is WireFormat.MISTRAL and known.signed_thinking_blocks
+    )
     if picks_own_sampling and explicit.sampling:
         warnings.append(
             CompletionWarning(
@@ -201,6 +204,7 @@ def compile_profile(
         wire_max_tokens=wire_max_tokens,
         structured_output=adapter.structured_output,
         picks_own_sampling=picks_own_sampling,
+        signed_thinking_blocks=signed_thinking_blocks,
     )
     bundle = instruction_bundle(entry.name) if entry.name else None
     if bundle is None:

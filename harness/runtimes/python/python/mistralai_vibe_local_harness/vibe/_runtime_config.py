@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
+import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -164,6 +167,70 @@ class ToolOutputDelta:
 # runs; best effort: a failing sink must not fail the tool call.
 type ToolOutputSink = Callable[[ToolOutputDelta], Awaitable[None]]
 
+
+@dataclass(frozen=True, slots=True)
+class ImageLimitRefusal:
+    """A route refused an agent request for holding more images than it takes.
+
+    ``limit`` is the route's limit: the one the provider named, or the fallback
+    limit when its refusal named none. The route is the model at ``base_url``.
+    """
+
+    base_url: str
+    model: str
+    limit: int
+
+
+# Host sink for an image limit refusal, called from the completion executor
+# before the failed call returns to Core. Synchronous and best effort: it only
+# records the limit, and the Host lowers the Session's limit between Turns.
+type ImageLimitRefusalSink = Callable[[ImageLimitRefusal], None]
+
+
+@dataclass(frozen=True, slots=True)
+class RequestImages:
+    """How a model call treats its images.
+
+    ``limit`` is the image limit of the Core configuration the call was built under;
+    the request keeps that many of the most recent images (8 without a limit).
+    ``refusal_sink`` hears the route's limit when the provider refuses the call for
+    holding more images than the route takes.
+    """
+
+    limit: int | None = None
+    refusal_sink: ImageLimitRefusalSink | None = None
+
+
+_NO_IMAGE_RULES = RequestImages()
+# A one-item list, emptied when the call ends: a task or timer started during the
+# call copies the context and can outlive it, and the copy must not keep the
+# refusal sink, and through it the Session, alive.
+_REQUEST_IMAGES: ContextVar[list[RequestImages] | None] = ContextVar(
+    "request_images", default=None
+)
+
+
+def current_request_images() -> RequestImages:
+    """The images of the model call running now (``request_images``)."""
+    held = _REQUEST_IMAGES.get()
+    return held[0] if held else _NO_IMAGE_RULES
+
+
+@contextmanager
+def request_images(images: RequestImages) -> Iterator[None]:
+    """Run the model calls made inside with ``images``.
+
+    One call's value, not the Session's: the executor sets it around each call.
+    """
+    held = [images]
+    token = _REQUEST_IMAGES.set(held)
+    try:
+        yield
+    finally:
+        held.clear()
+        _REQUEST_IMAGES.reset(token)
+
+
 # Host sink for the provider request-correlation id, called once per completion.
 type CorrelationIdSink = Callable[[str | None], None]
 
@@ -216,14 +283,23 @@ class ModelRequest:
     mutate them.
     ``turn_id`` is the turn the call serves, which tells a Session's own calls
     from its subagents' when they share one sink.
+    ``refusal`` is set on a call the provider refused as over the context
+    window, reported too so a Host can tell what filled it and what the
+    provider said; such a call pairs with no usage. A refused in-turn
+    compaction call is reported as well, with its ``purpose``: its model's
+    window is the one the provider measured.
     """
 
     turn_id: str
     messages: tuple[RustMessage, ...]
     tools: tuple[RustToolDefinition, ...]
+    refusal: str | None = None
+    purpose: CompletionPurpose = "agent"
 
 
-# Host sink for each agent completion's model input, called once per agent call.
+# Host sink for each agent completion's model input, called once per agent
+# call, and for each in-turn compaction call the provider refused as too long,
+# which its ``purpose`` and ``refusal`` mark.
 type ModelRequestSink = Callable[[ModelRequest], None]
 
 # The ways a provider response can break the tool call contract Core enforces,
@@ -281,6 +357,8 @@ class LocalModelRoute:
     reasoning: ReasoningSupport | None = None
     # The model picks its own temperature and top_p, so a request sends neither.
     picks_own_sampling: bool = False
+    # Whether this Mistral-wire route accepts signed thinking blocks on replay.
+    signed_thinking_blocks: bool = False
     # One request's own setting, such as the lowest for a summary; None keeps
     # ``thinking``.
     request_thinking: RequestReasoning | None = None
@@ -483,6 +561,14 @@ class LocalRuntimeAdapterConfig:
     # its own sampling settings, while pricing follows this selected model.
     classifier_model: str = ""
     classifier_pricing: CompletionPricing | None = None
+    # The levels the embedder's config lists for ``classifier_model``. Used only
+    # when the known-model table has no row for it, so the classifier can still
+    # turn its reasoning off.
+    classifier_reasoning: ReasoningSupport | None = None
+    # Per-call classify budget. The gate blocks the tool on this completion and
+    # calls are serialized, so a turn with N classified tools pays up to N of
+    # these back to back. A timeout asks the user, never a silent allow.
+    classifier_timeout_s: float = 10.0
     completion_budget: SharedCompletionBudget | None = None
     max_tokens: int | None = None
     # Caps sent as ``max_tokens`` on every agent or compaction request whatever
@@ -573,7 +659,7 @@ class LocalRuntimeAdapterConfig:
     # them all. Per-tool decisions come from ``permission_resolver`` instead, and a
     # Host can override the mode per group via ``configure_provided_tool_executor``.
     provided_tool_mode: ToolApprovalMode = "allow"
-    # The bar of the tools a Session API client declares in ``AgentConfig.tools``.
+    # The bar of the tools a Session API client declares in ``AgentHarnessState.tools``.
     # The Host's own modes never apply to them, since the client chooses the names.
     # It acts as ``provided_tool_mode`` does: ``ask`` asks the permission resolver,
     # then the user; ``classify`` gates through the risk classifier after the
@@ -644,6 +730,10 @@ class LocalRuntimeAdapterConfig:
             raise ValueError("compaction_reasoning_limit_tokens must be positive")
         if self.credential_wait_s < 0:
             raise ValueError("credential_wait_s must not be negative")
+        if isinstance(self.classifier_timeout_s, bool) or not (
+            self.classifier_timeout_s > 0 and math.isfinite(self.classifier_timeout_s)
+        ):
+            raise ValueError("classifier_timeout_s must be a positive finite number")
         if self.retry_max_time_with_sleep_s < 0:
             raise ValueError("retry_max_time_with_sleep_s must not be negative")
         if self.subagent_max_children is not None and self.subagent_max_children < 1:
@@ -817,6 +907,8 @@ _LOCAL_RUNTIME_ADAPTER_BEHAVIOR_FIELDS = frozenset({
     "compaction_model",
     "classifier_model",
     "classifier_pricing",
+    "classifier_reasoning",
+    "classifier_timeout_s",
     "completion_budget",
     "max_tokens",
     "agent_max_tokens",
@@ -1017,6 +1109,8 @@ __all__ = [
     "CompletionMetadataSource",
     "CompletionPurpose",
     "CorrelationIdSink",
+    "ImageLimitRefusal",
+    "ImageLimitRefusalSink",
     "LocalModelRoute",
     "LocalProviderRoute",
     "LocalRuntimeAdapterConfig",
@@ -1030,6 +1124,7 @@ __all__ = [
     "ProcessAuthority",
     "ProviderDeltaObserver",
     "ProviderStreamDelta",
+    "RequestImages",
     "RequestSentSink",
     "RequestSentTelemetry",
     "SessionConfig",
@@ -1038,5 +1133,7 @@ __all__ = [
     "ToolApprovalMode",
     "ToolOutputDelta",
     "ToolOutputSink",
+    "current_request_images",
+    "request_images",
     "this_process_environment",
 ]

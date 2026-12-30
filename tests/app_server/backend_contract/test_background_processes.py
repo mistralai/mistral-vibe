@@ -61,16 +61,25 @@ def started_by() -> str:
     return "agent"
 
 
+@pytest.fixture
+def description() -> str | None:
+    return None
+
+
 @pytest_asyncio.fixture
 async def started(
     command: str,
     started_by: str,
+    description: str | None,
     backend_contract_mistral_api: respx.Route,
     backend_contract_mistral_response: Callable[..., httpx.Response],
     tmp_path: Path,
     process_services: ProcessServices,
 ) -> AsyncIterator[Started]:
     """A process left running by a finished Turn: the Session it is in, and the process."""
+    start = {"command": command}
+    if description is not None:
+        start["description"] = description
 
     def respond(request: httpx.Request) -> httpx.Response:
         messages = json.dumps(json.loads(request.content).get("messages", []))
@@ -84,7 +93,7 @@ async def started(
             )
         return _run_typescript(
             backend_contract_mistral_response,
-            f"tools.process.start({{command: {json.dumps(command)}}})",
+            f"tools.process.start({json.dumps(start)})",
         )
 
     backend_contract_mistral_api.mock(side_effect=respond)
@@ -197,7 +206,11 @@ async def test_a_client_lists_follows_and_stops_a_process(started: Started) -> N
             await asyncio.sleep(0.05)
 
     # Assert
-    assert (listed.command, listed.status) == (_COMMAND, "running")
+    assert (listed.command, listed.description, listed.status) == (
+        _COMMAND,
+        None,
+        "running",
+    )
     # As the runtime writes it, on both paths.
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", listed.created_at)
     assert output.startswith(b"ready")
@@ -206,6 +219,15 @@ async def test_a_client_lists_follows_and_stops_a_process(started: Started) -> N
         (process.process_id, process.status, process.created_at)
         for process in processes
     ] == [(listed.process_id, "stopped", listed.created_at)]
+
+
+@pytest.mark.parametrize("description", ["Run the build"])
+async def test_a_described_process_is_listed_with_its_description(
+    started: Started,
+) -> None:
+    _, _, listed = started
+
+    assert (listed.command, listed.description) == (_COMMAND, "Run the build")
 
 
 @pytest.mark.parametrize(

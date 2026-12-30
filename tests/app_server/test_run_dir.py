@@ -14,6 +14,7 @@ from vibe.app_server import _run_dir
 from vibe.app_server._run_dir import (
     RunDirRejected,
     SharedEndpoint,
+    check_private_dir,
     check_vibe_home_owner,
     machine_id,
     prepare_run_dir,
@@ -125,6 +126,43 @@ def test_a_run_dir_of_another_user_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(RunDirRejected, match="belongs to uid"):
         prepare_run_dir(run_dir, euid=os.geteuid() + 1)
+
+
+def test_a_private_dir_of_the_user_may_be_set_owner_only_instead(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "registry"
+    directory.mkdir()
+    directory.chmod(0o755)
+
+    had = check_private_dir(directory, euid=os.geteuid(), fix_mode=True)
+
+    assert had == 0o755
+    assert _mode(directory) == 0o700
+    assert check_private_dir(directory, euid=os.geteuid(), fix_mode=True) is None
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777])
+def test_a_private_dir_others_may_write_in_is_refused_even_with_fix_mode(
+    tmp_path: Path, mode: int
+) -> None:
+    directory = tmp_path / "registry"
+    directory.mkdir()
+    directory.chmod(mode)
+
+    with pytest.raises(RunDirRejected, match="others may have written in it"):
+        check_private_dir(directory, euid=os.geteuid(), fix_mode=True)
+    assert _mode(directory) == mode
+
+
+def test_a_private_dir_is_refused_before_its_mode_is_set(tmp_path: Path) -> None:
+    directory = tmp_path / "registry"
+    directory.mkdir()
+    directory.chmod(0o755)
+
+    with pytest.raises(RunDirRejected, match="belongs to uid"):
+        check_private_dir(directory, euid=os.geteuid() + 1, fix_mode=True)
+    assert _mode(directory) == 0o755
 
 
 def test_a_vibe_home_of_another_user_is_refused(tmp_path: Path) -> None:

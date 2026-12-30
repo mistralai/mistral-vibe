@@ -1253,8 +1253,10 @@ fn process_notification(id: &str) -> HarnessCommand {
     };
     HarnessCommand::Notification {
         notification: Notification {
+            unknown: Default::default(),
             id: id.to_string(),
             source: NotificationSource::BackgroundProcess {
+                unknown: Default::default(),
                 process_id: "process".to_string(),
                 status: ProcessTerminalStatus::Completed,
                 exit_code: None,
@@ -1341,11 +1343,13 @@ fn pending_model_input_matches_commit_order_and_drains_on_commit_and_finish() {
         pending,
         vec![
             Message::User {
+                unknown: Default::default(),
                 content: vec![ContentBlock::text("alone")],
                 context: true,
             },
             Message::user_text("only the README"),
             Message::User {
+                unknown: Default::default(),
                 content: vec![ContentBlock::text("after the steer")],
                 context: true,
             },
@@ -1372,8 +1376,8 @@ fn pending_model_input_matches_commit_order_and_drains_on_commit_and_finish() {
     assert!(matches!(
         &messages[3],
         Message::User { content, .. } if content.iter().any(|block| matches!(
-            block,
-            ContentBlock::Text(text) if text.text.contains("process")
+            block.block(),
+            rmcp::model::ContentBlock::Text(text) if text.text.contains("process")
         ))
     ));
     assert_eq!(messages[4], pending[2]);
@@ -1387,6 +1391,7 @@ fn pending_model_input_matches_commit_order_and_drains_on_commit_and_finish() {
     assert_eq!(
         session.pending_model_input(),
         vec![Message::User {
+            unknown: Default::default(),
             content: vec![ContentBlock::text("late context")],
             context: true,
         }]
@@ -1486,6 +1491,7 @@ fn pending_model_input_tracks_context_buffered_during_pre_agent_hook_and_drains_
         "{accepted:?}"
     );
     let expected_context = Message::User {
+        unknown: Default::default(),
         content: vec![ContentBlock::text("hook context")],
         context: true,
     };
@@ -1511,5 +1517,343 @@ fn pending_model_input_tracks_context_buffered_during_pre_agent_hook_and_drains_
     assert_eq!(
         &messages[messages.len() - 2..],
         &[expected_context, Message::user_text("tidy the docs")]
+    );
+}
+
+/// A checkpoint of `session` whose turn object holds a field a newer build wrote.
+fn with_a_newer_field_on_its_turn(session: &HarnessSession) -> Checkpoint {
+    let mut saved = serde_json::to_value(session.checkpoint().unwrap()).unwrap();
+    saved["turn"]["saved_by_newer_build"] = json!(1);
+    Checkpoint::load(&saved.to_string()).expect("a newer field on an idle turn loads")
+}
+
+fn turn_field_saved_by_newer_build(session: &HarnessSession) -> serde_json::Value {
+    serde_json::to_value(session.checkpoint().unwrap()).unwrap()["turn"]["saved_by_newer_build"]
+        .clone()
+}
+
+/// *Prepare*: An idle Session restored from a checkpoint whose turn holds a field a newer build
+/// wrote.
+/// *Do*: Give it context, which leaves it idle.
+/// *Assert*: The next checkpoint still holds the field (ADR 0044).
+#[test]
+fn an_idle_session_given_context_keeps_the_fields_a_newer_build_wrote_on_its_turn() {
+    // Prepare
+    let config = crate::core::testing::config();
+    let saved = with_a_newer_field_on_its_turn(&HarnessSession::create(config.clone()).unwrap());
+    let mut restored = HarnessSession::restore(config, saved, 0).unwrap();
+
+    // Do
+    let result = restored.apply(input(1, context_message("background")));
+
+    // Assert
+    assert!(matches!(result, HarnessApplyResult::Accepted { .. }));
+    assert_eq!(turn_field_saved_by_newer_build(&restored), json!(1));
+}
+
+/// *Prepare*: An idle Session with context, restored from a checkpoint whose turn holds a field
+/// a newer build wrote.
+/// *Do*: Rewind its conversation to the start.
+/// *Assert*: The next checkpoint still holds the field (ADR 0044).
+#[test]
+fn an_idle_session_rewound_keeps_the_fields_a_newer_build_wrote_on_its_turn() {
+    // Prepare
+    let config = crate::core::testing::config();
+    let mut session = HarnessSession::create(config.clone()).unwrap();
+    session.apply(input(1, context_message("background")));
+    let mut restored =
+        HarnessSession::restore(config, with_a_newer_field_on_its_turn(&session), 1).unwrap();
+
+    // Do
+    restored
+        .rewind_conversation(
+            serde_json::from_value(json!({"user_messages": 0, "context_messages": 0})).unwrap(),
+        )
+        .expect("an idle conversation rewinds");
+
+    // Assert
+    assert_eq!(turn_field_saved_by_newer_build(&restored), json!(1));
+}
+
+/// *Prepare*: An idle Session on a 32,000-token model whose provider counted its requests at
+/// eight times their estimate, so no compaction request fits, restored from a checkpoint whose
+/// turn holds a field a newer build wrote.
+/// *Do*: Ask for a compaction, which cannot start and leaves the Session idle.
+/// *Assert*: The next checkpoint still holds the field (ADR 0044).
+#[test]
+fn an_idle_session_whose_compaction_cannot_start_keeps_the_fields_a_newer_build_wrote_on_its_turn()
+{
+    // Prepare
+    let config = small_model_config();
+    let mut session = HarnessSession::create(config.clone()).unwrap();
+    session.state.estimate_correction = crate::core::testing::correction(8.0);
+    let saved = with_a_newer_field_on_its_turn(&session);
+    let mut restored = HarnessSession::restore(config, saved, 0).unwrap();
+
+    // Do
+    let result = restored.apply(input(
+        1,
+        HarnessCommand::Compact {
+            extra_instructions: String::new(),
+        },
+    ));
+
+    // Assert
+    assert!(
+        matches!(result, HarnessApplyResult::Accepted { .. }),
+        "{result:?}"
+    );
+    assert!(matches!(restored.state.turn, TurnState::Idle { .. }));
+    assert_eq!(turn_field_saved_by_newer_build(&restored), json!(1));
+}
+
+/// *Prepare*: A Session whose turn, asked for a typed answer, waits on its pre-agent hook,
+/// restored from a checkpoint whose turn, queued-turn and output-type objects each hold a field a
+/// newer build wrote.
+/// *Do*: The hook lets the turn go on.
+/// *Assert*: The next checkpoint still holds each field: the turn past its hook is the same turn,
+/// with the same queued-turn and output-type objects (ADR 0044).
+#[test]
+fn a_turn_past_its_pre_agent_hook_keeps_the_fields_a_newer_build_wrote_on_it() {
+    use crate::core::hooks::{HookPoint, HookResult, PreAgentTurnOutput, hook_action_id};
+
+    // Prepare
+    let mut config = crate::core::testing::config();
+    crate::core::testing::add_always_hook(&mut config, HookPoint::PreAgentTurn);
+    let mut session = HarnessSession::create(config.clone()).unwrap();
+    session.apply(input(
+        1,
+        HarnessCommand::UserMessage {
+            turn_id: "turn-1".to_string(),
+            content: vec![ContentBlock::text("tidy the docs")],
+            mode: UserMessageMode::Queue,
+            output_type: Some(crate::core::wire::user_message::OutputType {
+                name: "Summary".to_string(),
+                schema: json!({"type": "object"}),
+            }),
+        },
+    ));
+    let mut saved = serde_json::to_value(session.checkpoint().unwrap()).unwrap();
+    for object in ["/turn", "/turn/queued", "/turn/output_type"] {
+        saved.pointer_mut(object).unwrap()["saved_by_newer_build"] = json!(1);
+    }
+    let saved = Checkpoint::load(&saved.to_string()).expect("the newer fields load");
+    let mut restored = HarnessSession::restore(config, saved, 1).unwrap();
+
+    // Do
+    let result = restored.apply(input(
+        2,
+        HarnessCommand::HookCompleted {
+            action_id: hook_action_id("turn-1", HookPoint::PreAgentTurn),
+            result: HookResult::PreAgentTurn(PreAgentTurnOutput::Continue {
+                user_content: vec![ContentBlock::text("tidy the docs")],
+            }),
+        },
+    ));
+
+    // Assert
+    assert!(
+        matches!(result, HarnessApplyResult::Accepted { .. }),
+        "{result:?}"
+    );
+    assert!(matches!(restored.state.turn, TurnState::Active(_)));
+    let next = serde_json::to_value(restored.checkpoint().unwrap()).unwrap();
+    for object in ["/turn", "/turn/queued", "/turn/output_type"] {
+        assert_eq!(
+            next.pointer(object).unwrap()["saved_by_newer_build"],
+            json!(1),
+            "{object}"
+        );
+    }
+}
+
+/// *Prepare*: A pending compaction whose removal-fitted request keeps the newest image but not
+/// the older exchange. Save its fitted request as the projection messages, as an older checkpoint
+/// did, and restore it over the full conversation.
+/// *Do*: Omit older images while keeping the newest one.
+/// *Assert*: History, the projection and its rendered request keep the same newest image; the
+/// shifted legacy projection does not mistake that image for an image the conversation dropped.
+#[test]
+fn a_legacy_fitted_projection_keeps_the_same_newest_image_as_history() {
+    fn image_data(messages: &[StoredMessage]) -> std::collections::BTreeSet<String> {
+        fn collect(value: &serde_json::Value, images: &mut std::collections::BTreeSet<String>) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if object.get("type") == Some(&json!("image"))
+                        && let Some(data) = object.get("data").and_then(|data| data.as_str())
+                    {
+                        images.insert(data.to_string());
+                    }
+                    for value in object.values() {
+                        collect(value, images);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        collect(value, images);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut images = std::collections::BTreeSet::new();
+        collect(&serde_json::to_value(messages).unwrap(), &mut images);
+        images
+    }
+
+    // Prepare
+    let red = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+    let blue = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let image = |data: &str| {
+        serde_json::from_value::<ContentBlock>(json!({
+            "type": "image",
+            "data": data,
+            "mimeType": "image/png",
+        }))
+        .expect("the image decodes")
+    };
+    let mut config = automatic_compaction_config();
+    config.settings.context.compaction_model_window =
+        Some(crate::core::config::CompactionModelWindow {
+            context_window: 131_072,
+            summary_budget: 65_536,
+        });
+    let mut session = HarnessSession::create_with_history(
+        config.clone(),
+        vec![
+            Message::user(vec![ContentBlock::text(large_text()), image(red)]),
+            crate::core::testing::assistant_text("The old answer."),
+            Message::user(vec![ContentBlock::text("Compare the newest."), image(blue)]),
+            crate::core::testing::assistant_text("The newest answer."),
+        ],
+    )
+    .unwrap();
+    let started = session.apply(input(
+        1,
+        HarnessCommand::Compact {
+            extra_instructions: String::new(),
+        },
+    ));
+    assert!(
+        matches!(started, HarnessApplyResult::Accepted { .. }),
+        "{started:?}"
+    );
+    let projection = session.state.pending_compaction().unwrap().projection();
+    assert!(
+        projection.model_messages().len() < projection.messages().len(),
+        "the request must genuinely be removal-fitted"
+    );
+    assert_eq!(
+        image_data(projection.model_messages()),
+        [blue.to_string()].into()
+    );
+
+    let mut saved = serde_json::to_value(session.checkpoint().unwrap()).unwrap();
+    let checkpoint_messages = saved
+        .pointer("/turn/projection/messages")
+        .and_then(|messages| messages.as_array())
+        .unwrap()
+        .clone();
+    let canonical = projection.messages();
+    let mut canonical_from = 0;
+    let mut legacy_messages = Vec::new();
+    for fitted in projection
+        .model_messages()
+        .iter()
+        .filter(|message| !message.is_generated_system())
+    {
+        let offset = canonical[canonical_from..]
+            .iter()
+            .position(|candidate| candidate == fitted)
+            .expect("removal fitting keeps canonical messages unchanged");
+        let canonical_index = canonical_from + offset;
+        legacy_messages.push(checkpoint_messages[canonical_index - 1].clone());
+        canonical_from = canonical_index + 1;
+    }
+    saved["turn"]["projection"]["messages"] = json!(legacy_messages);
+    let checkpoint = Checkpoint::load(&saved.to_string()).expect("the legacy checkpoint loads");
+    let mut restored = HarnessSession::restore(config, checkpoint, 0).unwrap();
+    assert_eq!(restored.held_image_count(), 2);
+
+    // Do
+    let omitted = restored.omit_older_images(1).unwrap();
+
+    // Assert
+    let expected = [blue.to_string()].into();
+    assert_eq!(omitted, 1, "only history's older image is replaced");
+    assert_eq!(restored.held_image_count(), 1);
+    assert_eq!(image_data(restored.state.context.messages()), expected);
+    let projection = restored.state.pending_compaction().unwrap().projection();
+    assert_eq!(image_data(projection.messages()), expected);
+    assert_eq!(image_data(projection.model_messages()), expected);
+}
+
+/// *Prepare*: A pending compaction over one user message holding two images. Its request
+/// budget temporarily shrinks so far that the refitted request cannot fit.
+/// *Do*: Ask to omit older images while keeping the newest one, then restore the budget and
+/// repeat the same request, as the Runtime's size-reduction ladder does.
+/// *Assert*: The un-fittable attempt changes neither history nor projection. The later attempt
+/// omits the oldest image from both and keeps the newest image in both.
+#[test]
+fn an_unfitted_image_omission_leaves_history_and_projection_atomic() {
+    // Prepare
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let image = || {
+        serde_json::from_value::<ContentBlock>(json!({
+            "type": "image",
+            "data": png,
+            "mimeType": "image/png",
+        }))
+        .expect("the image decodes")
+    };
+    let mut session = HarnessSession::create_with_history(
+        automatic_compaction_config(),
+        vec![
+            Message::user(vec![image(), image(), ContentBlock::text("compare these")]),
+            crate::core::testing::assistant_text("They differ."),
+        ],
+    )
+    .unwrap();
+    let started = session.apply(input(
+        1,
+        HarnessCommand::Compact {
+            extra_instructions: String::new(),
+        },
+    ));
+    assert!(
+        matches!(started, HarnessApplyResult::Accepted { .. }),
+        "{started:?}"
+    );
+    assert!(session.state.pending_compaction().is_some());
+    session.state.estimate_correction = crate::core::testing::correction(1_000_000_000.0);
+    let before = serde_json::to_value(session.checkpoint().unwrap()).unwrap();
+
+    // Do
+    let unfitted = session.omit_older_images(1).unwrap();
+    let after_unfitted = serde_json::to_value(session.checkpoint().unwrap()).unwrap();
+
+    // Assert
+    assert_eq!(unfitted, 0, "an un-fittable projection is a no-op");
+    assert_eq!(after_unfitted, before, "neither copy changes");
+    assert_eq!(session.held_image_count(), 2);
+
+    // Do: the next ladder step retries with the original budget.
+    session.state.estimate_correction = crate::core::features::compaction::EstimateCorrection::NONE;
+    let omitted = session.omit_older_images(1).unwrap();
+    let checkpoint = serde_json::to_value(session.checkpoint().unwrap())
+        .unwrap()
+        .to_string();
+
+    // Assert
+    assert_eq!(omitted, 2, "one image is replaced in each copy");
+    assert_eq!(
+        session.held_image_count(),
+        1,
+        "only canonical history is counted"
+    );
+    assert_eq!(
+        checkpoint.matches(png).count(),
+        2,
+        "history and projection both keep the newest image"
     );
 }

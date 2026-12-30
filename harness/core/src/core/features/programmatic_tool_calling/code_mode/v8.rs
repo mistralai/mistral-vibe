@@ -1,18 +1,17 @@
 use std::alloc::Layout;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
+use std::sync::LazyLock;
 use std::sync::MutexGuard;
 use std::sync::Once;
-use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+#[cfg(test)]
 use std::time::Instant;
 
 use deno_ast::EmitOptions;
@@ -34,6 +33,7 @@ use deno_ast::swc::ast::MemberProp;
 use deno_ast::swc::ast::Stmt;
 use deno_ast::swc::ast::UnaryOp;
 use deno_core::v8;
+use deno_core::v8::MapFnTo;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -41,27 +41,41 @@ use serde_json::json;
 use super::CodeResult;
 use super::EvaluationOutcome as TypeScriptRunResult;
 use super::EvaluationRequest;
+use super::NextRound;
+use super::RoundSettlement;
+use super::RoundStart;
 #[cfg(test)]
 use crate::core::features::programmatic_tool_calling::ProgrammaticName;
 use crate::core::features::programmatic_tool_calling::RoundCut;
+use crate::core::features::programmatic_tool_calling::RoundDeadline;
+use crate::core::features::programmatic_tool_calling::Signal;
 use crate::core::features::programmatic_tool_calling::TypeScriptTool;
-use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
-use crate::core::features::programmatic_tool_calling::model::ToolState;
 #[cfg(test)]
-use crate::core::features::programmatic_tool_calling::model::{ToolFunction, ToolKind};
+use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
+#[cfg(test)]
+use crate::core::features::programmatic_tool_calling::model::ToolKind;
+use crate::core::features::programmatic_tool_calling::model::{
+    ToolFunction, ToolState, ToolStateItem,
+};
+use crate::core::helpers::json_len;
 #[cfg(test)]
 use crate::core::step_protocol::DeterminismContext;
 use crate::core::tools::arguments::{ArgumentsRejection, validate_arguments};
 
 static INITIALIZE_V8: Once = Once::new();
-#[cfg(test)]
-const DEFAULT_TIMEOUT: Duration = super::super::settings::DEFAULT_ROUND_DEADLINE;
 const INITIAL_HEAP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HEAP_BYTES: usize = 16 * 1024 * 1024;
 /// Largest program source that is evaluated, measured in V8's string
 /// representation. The source embeds every replayed tool result. A larger
 /// source cannot fit in the heap, so it fails before an isolate is created.
 pub(crate) const MAX_SOURCE_BYTES: usize = MAX_HEAP_BYTES;
+/// Largest source of a round the program settles while it runs. The running
+/// program holds other copies of its records in the heap than a replay of
+/// the round does, so near the source or heap limit the two could stop at
+/// different rounds. A round whose replay would build a source past an
+/// eighth of the source limit runs as a replay, and stops where a replay
+/// stops.
+const MAX_SETTLED_SOURCE_BYTES: usize = MAX_SOURCE_BYTES / 8;
 /// Size of the largest object V8 allocates in one step on a 64-bit host: a
 /// fixed array at its maximum capacity of 2^27 elements, or a two-byte string
 /// at `v8::String::MAX_LENGTH`.
@@ -100,18 +114,45 @@ const ARRAY_BUFFER_ALIGNMENT: usize = 16;
 /// an isolate exists.
 ///
 /// Evaluations wait for each other instead of running in parallel. Most finish
-/// in milliseconds; one that runs until its round deadline delays the others by
-/// at most that long.
+/// in milliseconds. The rounds Core runs back to back for one program under
+/// one shared deadline keep one permit (`Evaluator`), so together they delay
+/// the others by about that deadline, as one round that runs until it does,
+/// plus Core's own bounded work between and after those rounds. A waiting
+/// evaluation keeps its host thread until its round deadline, which bounds
+/// the wait.
 const MAX_LIVE_ISOLATES: usize = 1;
-/// Longest time an evaluation waits for an isolate permit. Each permit is held
-/// for at most one execution deadline plus isolate setup and disposal, so a
-/// wait this long means several programs ahead of it each ran until their
-/// deadline. A waiting evaluation keeps its host thread, so the wait is
-/// bounded too.
-const ISOLATE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 
-static ISOLATE_PERMITS: IsolatePermits =
-    IsolatePermits::new(MAX_LIVE_ISOLATES, ISOLATE_PERMIT_WAIT);
+static ISOLATE_PERMITS: LazyLock<IsolatePermits> =
+    LazyLock::new(|| IsolatePermits::new(MAX_LIVE_ISOLATES));
+
+#[cfg(test)]
+thread_local! {
+    /// Isolate permits taken on this thread, from any pool.
+    static PERMITS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Isolates created on this thread.
+    static ISOLATES_CREATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many isolate permits this thread has taken, so Core's tests can count
+/// the waits one apply makes.
+#[cfg(test)]
+pub(crate) fn isolate_permits_taken_on_this_thread() -> usize {
+    PERMITS_TAKEN.with(std::cell::Cell::get)
+}
+
+/// How many isolates this thread has created, so Core's tests can count the
+/// times one apply runs a program.
+#[cfg(test)]
+pub(crate) fn isolates_created_on_this_thread() -> usize {
+    ISOLATES_CREATED.with(std::cell::Cell::get)
+}
+
+/// Blocks until a program runs under a deadline on `clock`: its watchdog
+/// waits for the deadline to pass.
+#[cfg(test)]
+pub(crate) fn wait_for_a_running_program(clock: &super::super::ManualClock) {
+    clock.wait_for_waiter_on::<WatchdogState>();
+}
 
 /// Counting semaphore that limits how many isolates exist at once.
 ///
@@ -119,9 +160,8 @@ static ISOLATE_PERMITS: IsolatePermits =
 /// cannot starve an earlier one.
 struct IsolatePermits {
     limit: usize,
-    wait_timeout: Duration,
-    state: Mutex<PermitState>,
-    released: Condvar,
+    /// Notified when a permit is released or a waiter leaves the queue.
+    state: Arc<Signal<PermitState>>,
 }
 
 struct PermitState {
@@ -137,30 +177,23 @@ struct IsolatePermit<'p> {
 }
 
 impl IsolatePermits {
-    const fn new(limit: usize, wait_timeout: Duration) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             limit,
-            wait_timeout,
-            state: Mutex::new(PermitState {
+            state: Signal::new(PermitState {
                 live: 0,
                 next_ticket: 0,
                 waiting: VecDeque::new(),
             }),
-            released: Condvar::new(),
         }
     }
 
-    /// Waits for a permit until `round_end` or for `wait_timeout`, whichever
-    /// comes first. `None` when the round's deadline passes first: the
-    /// program stops with the round's execution-limit error, as if it had
-    /// run that long.
-    fn acquire_before(&self, round_end: Instant) -> Result<Option<IsolatePermit<'_>>, String> {
-        let now = Instant::now();
-        if now >= round_end {
-            return Ok(None);
+    /// Waits for a permit until `deadline` passes. `None` when it passes
+    /// first: the program stops with the round's execution-limit error.
+    fn acquire_before(&self, deadline: &RoundDeadline) -> Option<IsolatePermit<'_>> {
+        if deadline.passed() {
+            return None;
         }
-        let wait_end = now + self.wait_timeout;
-        let deadline = wait_end.min(round_end);
         let mut state = self.state();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
@@ -169,36 +202,30 @@ impl IsolatePermits {
             if state.waiting.front() == Some(&ticket) && state.live < self.limit {
                 state.waiting.pop_front();
                 state.live += 1;
+                #[cfg(test)]
+                PERMITS_TAKEN.with(|taken| taken.set(taken.get() + 1));
                 // The next waiter may also fit under the limit.
-                self.released.notify_all();
-                return Ok(Some(IsolatePermit { permits: self }));
+                self.state.notify_all();
+                return Some(IsolatePermit { permits: self });
             }
-            let now = Instant::now();
-            if now >= deadline {
+            if deadline.passed() {
                 state.waiting.retain(|waiting| *waiting != ticket);
                 // This waiter may have been first in line.
-                self.released.notify_all();
-                if deadline < wait_end {
-                    return Ok(None);
-                }
-                return Err(format!(
-                    "TypeScript execution waited {:?} for an isolate; the process runs at most {} at once",
-                    self.wait_timeout, self.limit
-                ));
+                self.state.notify_all();
+                return None;
             }
-            state = self
-                .released
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            state = deadline.wait_until_passed(&self.state, state).0;
         }
     }
 
+    /// A permit for a test, waiting for it up to a minute.
     #[cfg(test)]
-    fn acquire(&self) -> Result<IsolatePermit<'_>, String> {
-        let no_round_end = Instant::now() + self.wait_timeout + Duration::from_secs(1);
-        self.acquire_before(no_round_end)
-            .map(|permit| permit.expect("the wait ends before the round"))
+    fn acquire(&self) -> Option<IsolatePermit<'_>> {
+        self.acquire_before(&RoundDeadline::new(
+            super::super::RoundClock::real(),
+            Instant::now(),
+            Duration::from_secs(60),
+        ))
     }
 
     #[cfg(test)]
@@ -207,16 +234,85 @@ impl IsolatePermits {
     }
 
     fn state(&self) -> MutexGuard<'_, PermitState> {
-        // Every update leaves the state consistent before code that could
-        // panic runs, so a poisoned lock is still safe to use.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
+    }
+}
+
+/// Evaluates the rounds Core runs back to back for one program. The process
+/// runs a bounded number of evaluations at once (`IsolatePermits`), and each
+/// one waits for its turn. One `Evaluator` keeps its permit across the
+/// evaluations that share one deadline: a program's settled rounds under a
+/// Host round limit, and their validation replays. Asking again for each of
+/// them would put the program at the back of the queue each time and charge
+/// every wait to the deadline they share. An evaluation with another deadline
+/// gives the permit back and queues again, so an `Evaluator` holds the isolate
+/// for at most one deadline at a time, plus Core's own bounded work between
+/// and after its rounds. Each evaluation disposes its isolate before the next
+/// one starts, so it never has more than one live isolate.
+pub(crate) struct Evaluator<'p> {
+    permits: &'p IsolatePermits,
+    held: Option<HeldPermit<'p>>,
+}
+
+struct HeldPermit<'p> {
+    deadline: RoundDeadline,
+    _permit: IsolatePermit<'p>,
+}
+
+impl Evaluator<'static> {
+    /// An evaluator on the process's isolate permits.
+    pub(crate) fn new() -> Self {
+        Evaluator::using(&ISOLATE_PERMITS)
+    }
+}
+
+impl<'p> Evaluator<'p> {
+    fn using(permits: &'p IsolatePermits) -> Self {
+        Self {
+            permits,
+            held: None,
+        }
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        request: EvaluationRequest<'_>,
+    ) -> Result<TypeScriptRunResult, String> {
+        run_typescript(request, self)
+    }
+
+    /// Holds the permit for an evaluation under `deadline`, waiting for it
+    /// until the deadline passes if it is not held for that deadline yet.
+    /// `false` once the deadline has passed, so a late round never creates an
+    /// isolate.
+    fn hold_before(&mut self, deadline: &RoundDeadline) -> bool {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| !held.deadline.is_same_as(deadline))
+        {
+            self.held = None;
+        }
+        if deadline.passed() {
+            return false;
+        }
+        if self.held.is_none() {
+            self.held = self
+                .permits
+                .acquire_before(deadline)
+                .map(|permit| HeldPermit {
+                    deadline: deadline.clone(),
+                    _permit: permit,
+                });
+        }
+        self.held.is_some()
     }
 }
 
 impl Drop for IsolatePermit<'_> {
     fn drop(&mut self) {
         self.permits.state().live -= 1;
-        self.permits.released.notify_all();
+        self.permits.state.notify_all();
     }
 }
 
@@ -398,8 +494,16 @@ unsafe extern "C" fn refuse_wasm_code_generation(
     false
 }
 
+/// Whether the watchdog's evaluation ended, so it must not stop the isolate.
+#[derive(Default)]
+struct WatchdogState {
+    stopped: bool,
+}
+
+/// Stops a running isolate when its round deadline passes, unless the
+/// evaluation ends first.
 struct ExecutionWatchdog {
-    stop_tx: mpsc::Sender<()>,
+    state: Arc<Signal<WatchdogState>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -418,16 +522,140 @@ fn stop_program_at_budget<'s, 'i>(
     scope.thread_safe_handle().terminate_execution();
 }
 
+/// The bridge a settlement binding was built with.
+///
+/// # Safety
+///
+/// Only for the arguments of a binding `execute` installed: their data holds
+/// a pointer to a bridge that lives, unaliased, while the script runs.
+///
+/// The lifetimes are not checked. The pointer comes from the
+/// `&mut SettlementBridge` that `execute` holds for the whole script run, so
+/// the bridge and the references in it outlive every binding call. The
+/// caller uses the returned reference only within its binding call, and the
+/// bridge's methods never store a reference into it, so naming lifetimes
+/// shorter than the bridge's own cannot let a reference outlive its data.
+unsafe fn settlement_bridge<'a>(
+    args: &v8::FunctionCallbackArguments<'_>,
+) -> Option<&'a mut SettlementBridge<'a, 'a>> {
+    let bridge = v8::Local::<v8::External>::try_from(args.data()).ok()?;
+    // SAFETY: see the function's contract.
+    unsafe { bridge.value().cast::<SettlementBridge<'a, 'a>>().as_mut() }
+}
+
+/// The JSON value a binding received as its first argument, read like the
+/// program's result.
+fn binding_argument<'s, T: serde::de::DeserializeOwned>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+) -> Option<T> {
+    let text = strict_v8_string(scope, args.get(0)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn return_json<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    mut return_value: v8::ReturnValue<'s>,
+    json: &str,
+) {
+    if let Some(text) = v8::String::new(scope, json) {
+        return_value.set(text.into());
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SettledCallQuery {
+    id: String,
+    function: ToolFunction,
+}
+
+/// The records of a round that ended, from the first one Core may hold
+/// otherwise.
+#[derive(serde::Deserialize)]
+struct EndedRoundQuery {
+    from: usize,
+    tool_state: Vec<ToolState>,
+}
+
+/// `__harnessSettleCall(call)`: the rejection of a new call Core settles
+/// itself, as JSON, or `undefined`.
+fn settle_call_binding<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    args: v8::FunctionCallbackArguments<'s>,
+    return_value: v8::ReturnValue<'s>,
+) {
+    // SAFETY: `execute` installs this binding with a bridge.
+    let Some(bridge) = (unsafe { settlement_bridge(&args) }) else {
+        return;
+    };
+    let Some(query) = binding_argument::<SettledCallQuery>(scope, &args) else {
+        return;
+    };
+    if let Some(rejection) = bridge
+        .settle_call(&query.id, &query.function)
+        .and_then(|rejection| serde_json::to_string(&rejection).ok())
+    {
+        return_json(scope, return_value, &rejection);
+    }
+}
+
+/// `__harnessSettleRound(round)`: the next round as JSON when Core settled
+/// the round that ended with `round.tool_state` from `round.from` on, or
+/// `undefined`.
+fn settle_round_binding<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    args: v8::FunctionCallbackArguments<'s>,
+    return_value: v8::ReturnValue<'s>,
+) {
+    // SAFETY: `execute` installs this binding with a bridge.
+    let Some(bridge) = (unsafe { settlement_bridge(&args) }) else {
+        return;
+    };
+    let Some(ended) = binding_argument::<EndedRoundQuery>(scope, &args) else {
+        return;
+    };
+    match bridge.settle_round(ended.from, ended.tool_state) {
+        Some(next) => return_json(scope, return_value, &next),
+        None if bridge.abandoned => {
+            scope.thread_safe_handle().terminate_execution();
+        }
+        None => {}
+    }
+}
+
+/// `__harnessAbandonSettlement(undoLastRound)`: stops the isolate, so the
+/// round runs again as a replay.
+fn abandon_settlement_binding<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    args: v8::FunctionCallbackArguments<'s>,
+    _return_value: v8::ReturnValue<'s>,
+) {
+    // SAFETY: `execute` installs this binding with a bridge.
+    if let Some(bridge) = unsafe { settlement_bridge(&args) } {
+        bridge.abandon(args.get(0).is_true());
+    }
+    scope.thread_safe_handle().terminate_execution();
+}
+
 impl ExecutionWatchdog {
-    fn start(isolate_handle: v8::IsolateHandle, timeout: Duration) -> Self {
-        let (stop_tx, stop_rx) = mpsc::channel();
-        let thread = thread::spawn(move || {
-            if stop_rx.recv_timeout(timeout).is_err() {
-                isolate_handle.terminate_execution();
+    fn start(isolate_handle: v8::IsolateHandle, deadline: RoundDeadline) -> Self {
+        let state = Signal::new(WatchdogState::default());
+        let thread = thread::spawn({
+            let state = state.clone();
+            move || {
+                let mut watched = state.lock();
+                while !watched.stopped {
+                    let (next, passed) = deadline.wait_until_passed(&state, watched);
+                    watched = next;
+                    if passed && !watched.stopped {
+                        isolate_handle.terminate_execution();
+                        return;
+                    }
+                }
             }
         });
         Self {
-            stop_tx,
+            state,
             thread: Some(thread),
         }
     }
@@ -435,7 +663,8 @@ impl ExecutionWatchdog {
 
 impl Drop for ExecutionWatchdog {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send(());
+        self.state.lock().stopped = true;
+        self.state.notify_all();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -457,56 +686,131 @@ macro_rules! v8_exception_result {
     }};
 }
 
-pub(super) fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
-    run_typescript_with_permits(request, &ISOLATE_PERMITS)
+/// Runs a program in fresh isolates, one per validation replay, each on the
+/// permit `evaluator` holds. `request.deadline` bounds all the replays together,
+/// including the wait for the permit and the time spent building their
+/// sources, creating and disposing their isolates and validating tool
+/// arguments: each isolate runs only for what is left.
+///
+/// With `request.settlement`, the rounds Core settles itself go on in the
+/// same isolate. When the program gives them up, the round it gave up runs
+/// again in a fresh isolate without settlement, as a replay, under the
+/// deadline Core gives that replay.
+fn run_typescript(
+    request: EvaluationRequest<'_>,
+    evaluator: &mut Evaluator<'_>,
+) -> Result<TypeScriptRunResult, String> {
+    let saved = request.partial_evaluation;
+    let mut result = run_in_isolates(request, evaluator)?;
+    result.keep_replayed_operations(&saved.tool_state);
+    Ok(result)
 }
 
-/// Runs a program in fresh isolates, one per validation replay. Each isolate
-/// holds a permit from `permits` from before it is created until it is
-/// disposed. `request.deadline` bounds all the replays together, including
-/// the waits for a permit and the time spent building their sources,
-/// creating and disposing their isolates and validating tool arguments: each
-/// isolate runs only for what is left.
-fn run_typescript_with_permits(
-    request: EvaluationRequest<'_>,
-    permits: &IsolatePermits,
+impl TypeScriptRunResult {
+    /// The isolate receives and returns only each operation's state, as
+    /// JavaScript values, so the fields a newer build saved on an operation do
+    /// not come back. An operation the program replayed unchanged is the saved
+    /// operation, with all its fields (ADR 0044); one it called anew is what
+    /// the isolate returned.
+    fn keep_replayed_operations(&mut self, saved: &[ToolStateItem]) {
+        let returned = match self {
+            Self::PartialEvaluation {
+                partial_evaluation, ..
+            } => &mut partial_evaluation.tool_state,
+            Self::CodeResult { tool_state, .. } => tool_state,
+            Self::Error { .. } => return,
+        };
+        let saved: HashMap<&str, &ToolStateItem> =
+            saved.iter().map(|item| (item.state.id(), item)).collect();
+        for item in returned {
+            if let Some(&saved) = saved.get(item.state.id())
+                && same_javascript_value(&saved.state, &item.state)
+            {
+                item.clone_from(saved);
+            }
+        }
+    }
+}
+
+/// Whether two operation states are the same value once in the isolate, where
+/// every number is a double.
+fn same_javascript_value(left: &ToolState, right: &ToolState) -> bool {
+    match (serde_json::to_value(left), serde_json::to_value(right)) {
+        (Ok(left), Ok(right)) => same_json_as_javascript(&left, &right),
+        _ => false,
+    }
+}
+
+fn same_json_as_javascript(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => left.as_f64() == right.as_f64(),
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_json_as_javascript(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, left)| {
+                    right
+                        .get(key)
+                        .is_some_and(|right| same_json_as_javascript(left, right))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+fn run_in_isolates(
+    mut request: EvaluationRequest<'_>,
+    evaluator: &mut Evaluator<'_>,
 ) -> Result<TypeScriptRunResult, String> {
-    let deadline = request.deadline;
+    let mut deadline = request.deadline.clone();
     let transpiled = match transpile(&request.partial_evaluation.code) {
         Ok(code) => code,
         Err(error) => return Ok(error_result("SyntaxError", error)),
     };
-    let mut evaluation = request.partial_evaluation.clone();
+    // The start of the round the program runs, after those settled before it.
+    let mut round = RoundStart::of(&request);
+    let mut settlement = request.settlement.take();
     // Whether the program ran in this round. A deadline that passes before it
     // does was spent by other work, not by the program.
     let mut ran = false;
-    let out_of_time = |tool_state, ran| {
+    let out_of_time = |tool_state, ran, limit| {
         if ran {
-            deadline_result(tool_state, deadline.limit())
+            deadline_result(tool_state, limit)
         } else {
-            no_time_left_result(tool_state, deadline.limit())
+            no_time_left_result(tool_state, limit)
         }
     };
     for _ in 0..=request.max_program_operations {
-        let source = match build_source(&evaluation, &request, &transpiled) {
+        let source = match build_source(&round, &request, &transpiled) {
             Ok(source) => source,
             Err(error) => return Ok(error_result("SerializationError", error)),
         };
         if v8_string_bytes(&source) > MAX_SOURCE_BYTES {
-            return Ok(memory_limit_result(evaluation.tool_state));
+            return Ok(memory_limit_result(round.evaluation.tool_state));
         }
 
         initialize_v8();
-        // Declared before the isolate so that it is dropped after the isolate
-        // is disposed.
-        let Some(_permit) = permits.acquire_before(deadline.at())? else {
-            return Ok(out_of_time(evaluation.tool_state, ran));
-        };
+        // The evaluator outlives every isolate created here, so the permit is
+        // released only after the isolate is disposed.
+        if !evaluator.hold_before(&deadline) {
+            return Ok(out_of_time(
+                round.evaluation.tool_state,
+                ran,
+                deadline.limit(),
+            ));
+        }
         let array_buffer_budget = ArrayBufferBudget::new();
         let params = v8::CreateParams::default()
             .heap_limits(INITIAL_HEAP_BYTES, MAX_HEAP_BYTES)
             .array_buffer_allocator(array_buffer_budget.allocator());
         let mut isolate = v8::Isolate::new(params);
+        #[cfg(test)]
+        ISOLATES_CREATED.with(|created| created.set(created.get() + 1));
         isolate.set_allow_wasm_code_generation_callback(refuse_wasm_code_generation);
         let isolate_handle = isolate.thread_safe_handle();
         let heap_limit_monitor = HeapLimitMonitor {
@@ -514,24 +818,49 @@ fn run_typescript_with_permits(
             isolate_handle: isolate_handle.clone(),
         };
         let mut isolate = HeapLimitedIsolate::new(isolate, &heap_limit_monitor);
-        let remaining = deadline.time_left();
-        if remaining.is_zero() {
-            return Ok(out_of_time(evaluation.tool_state, ran));
+        if deadline.passed() {
+            return Ok(out_of_time(
+                round.evaluation.tool_state,
+                ran,
+                deadline.limit(),
+            ));
         }
-        let _watchdog = ExecutionWatchdog::start(isolate_handle, remaining);
+        let _watchdog = ExecutionWatchdog::start(isolate_handle, deadline.clone());
         ran = true;
-        let result = execute(isolate.isolate_mut(), &source);
+        let mut bridge = settlement.as_deref_mut().map(|core| {
+            SettlementBridge::new(core, &request, source.len(), &round.evaluation.tool_state)
+        });
+        let result = execute(isolate.isolate_mut(), &source, bridge.as_mut());
+        let (settled, abandoned) = bridge.map_or((false, false), |bridge| {
+            (bridge.settled_any, bridge.abandoned)
+        });
         let stopped = isolate.isolate_mut().remove_slot::<StoppedProgram>();
         let memory_limit_reached = isolate.limit_reached();
+        if (settled || abandoned)
+            && let Some(core) = settlement.as_deref()
+        {
+            round = core.current_round();
+        }
+        if abandoned {
+            // The round runs again as Core would run its replay.
+            if let Some(core) = settlement.take() {
+                deadline = core.replay_deadline();
+                ran = false;
+            }
+            continue;
+        }
         if let Some(StoppedProgram(result)) = stopped {
             return Ok(result);
         }
         if memory_limit_reached {
-            return Ok(memory_limit_result(evaluation.tool_state));
+            return Ok(memory_limit_result(round.evaluation.tool_state));
         }
         // The process safety deadline is the only error `execute` returns.
         let Ok(result) = result else {
-            return Ok(deadline_result(evaluation.tool_state, deadline.limit()));
+            return Ok(deadline_result(
+                round.evaluation.tool_state,
+                deadline.limit(),
+            ));
         };
         let TypeScriptRunResult::PartialEvaluation {
             mut partial_evaluation,
@@ -551,12 +880,128 @@ fn run_typescript_with_permits(
                 logs,
             });
         }
-        evaluation = partial_evaluation;
+        round.evaluation = partial_evaluation;
     }
     Ok(error_result(
         "ExecutionError",
         "run_typescript exceeded the validation replay limit",
     ))
+}
+
+/// What the template's settlement bindings reach while one isolate runs:
+/// Core's decisions, and the size of the records of the round the program
+/// runs.
+struct SettlementBridge<'b, 'r> {
+    core: &'b mut (dyn RoundSettlement + 'r),
+    request: &'b EvaluationRequest<'r>,
+    /// Length of the source the isolate runs.
+    source_len: usize,
+    /// Serialized length of each record of the round the program runs.
+    record_lengths: Vec<usize>,
+    /// Whether Core settled a round in this isolate.
+    settled_any: bool,
+    /// Set once the program gave up settling rounds: its round runs again
+    /// as a replay.
+    abandoned: bool,
+}
+
+impl<'b, 'r> SettlementBridge<'b, 'r> {
+    fn new(
+        core: &'b mut (dyn RoundSettlement + 'r),
+        request: &'b EvaluationRequest<'r>,
+        source_len: usize,
+        tool_state: &[ToolStateItem],
+    ) -> Self {
+        Self {
+            core,
+            request,
+            source_len,
+            record_lengths: tool_state
+                .iter()
+                .map(|item| record_length(&item.state))
+                .collect(),
+            settled_any: false,
+            abandoned: false,
+        }
+    }
+
+    /// The rejection for a new call Core settles itself. A call with invalid
+    /// arguments, or for a tool the program does not have, ends the round as
+    /// before, where the validation replay handles it.
+    fn settle_call(&mut self, id: &str, function: &ToolFunction) -> Option<Value> {
+        if self.abandoned {
+            return None;
+        }
+        let tool = self
+            .request
+            .tools
+            .iter()
+            .find(|tool| tool.name == function.name)?;
+        if validate_tool_arguments(tool, &function.arguments, self.request.agent_types).is_some() {
+            return None;
+        }
+        self.core.settle_call(id, function)
+    }
+
+    /// The next round, as JSON the template continues it from, when Core
+    /// settled the round that ended with `operations` from `from` on.
+    fn settle_round(&mut self, from: usize, operations: Vec<ToolState>) -> Option<String> {
+        if self.abandoned || from > self.record_lengths.len() {
+            return None;
+        }
+        let NextRound {
+            from,
+            tool_state,
+            execution_id,
+            round,
+            budget_error,
+        } = self.core.next_round(from, operations)?;
+        let mut record_lengths = self.record_lengths[..from].to_vec();
+        record_lengths.extend(tool_state.iter().map(record_length));
+        let records_len = record_lengths
+            .iter()
+            .fold(0_usize, |total, length| total.saturating_add(*length));
+        if !self.far_from_the_source_limit(records_len) {
+            self.abandon(true);
+            return None;
+        }
+        self.record_lengths = record_lengths;
+        self.settled_any = true;
+        serde_json::to_string(&json!({
+            "from": from,
+            "tool_state": tool_state,
+            "execution_id": execution_id,
+            "round": round,
+            "budget_error": budget_error,
+        }))
+        .ok()
+    }
+
+    /// Whether a replay of the next round, whose records serialize to
+    /// `records_len` bytes, would build a source of at most
+    /// `MAX_SETTLED_SOURCE_BYTES`. That source holds what the one this
+    /// isolate runs holds, with those records, and V8 stores a string in at
+    /// most two bytes for each UTF-8 byte.
+    fn far_from_the_source_limit(&self, records_len: usize) -> bool {
+        self.source_len
+            .saturating_add(records_len)
+            .saturating_mul(2)
+            <= MAX_SETTLED_SOURCE_BYTES
+    }
+
+    fn abandon(&mut self, undo_last_round: bool) {
+        if self.abandoned {
+            return;
+        }
+        self.abandoned = true;
+        self.core.abandon(undo_last_round);
+    }
+}
+
+/// Length of one record in the JSON a replay's source embeds. A record that
+/// does not serialize counts as past the limit, so its round replays.
+fn record_length(operation: &ToolState) -> usize {
+    json_len(operation).unwrap_or(MAX_SETTLED_SOURCE_BYTES)
 }
 
 #[derive(Default)]
@@ -566,13 +1011,13 @@ struct PendingValidation {
 }
 
 fn reject_invalid_pending_tools(
-    tool_state: &mut [ToolState],
+    tool_state: &mut [ToolStateItem],
     tools: &[TypeScriptTool],
     agent_types: &[String],
 ) -> PendingValidation {
     let mut result = PendingValidation::default();
-    for state in tool_state {
-        let ToolState::Pending { kind, id, function } = state else {
+    for item in tool_state {
+        let ToolState::Pending { kind, id, function } = &item.state else {
             continue;
         };
         let Some(tool) = tools.iter().find(|tool| tool.name == function.name) else {
@@ -583,12 +1028,13 @@ fn reject_invalid_pending_tools(
             result.has_valid_pending = true;
             continue;
         };
-        *state = ToolState::Rejected {
+        item.state = ToolState::Rejected {
             kind: kind.clone(),
             id: id.clone(),
             function: function.clone(),
             error,
             content: Vec::new(),
+            unknown: Default::default(),
         };
         result.rejected_any = true;
     }
@@ -866,10 +1312,11 @@ fn calls_main(expression: &Expr) -> bool {
 }
 
 fn build_source(
-    partial_evaluation: &PartialEvaluation,
+    round: &RoundStart,
     request: &EvaluationRequest<'_>,
     transpiled: &str,
 ) -> Result<String, String> {
+    let partial_evaluation = &round.evaluation;
     let previous =
         serde_json::to_string(&partial_evaluation.tool_state).map_err(|error| error.to_string())?;
     let input =
@@ -887,14 +1334,14 @@ fn build_source(
     let original_code =
         serde_json::to_string(&partial_evaluation.code).map_err(|error| error.to_string())?;
     let execution_id =
-        serde_json::to_string(request.execution_id).map_err(|error| error.to_string())?;
+        serde_json::to_string(&round.execution_id).map_err(|error| error.to_string())?;
     let transpiled = serde_json::to_string(transpiled).map_err(|error| error.to_string())?;
     let time_unix_ms = request.determinism.time_unix_ms.to_string();
     let random_seed = request.determinism.random_seed.to_string();
-    let round = request.round.to_string();
+    let round_number = round.round.to_string();
     let max_program_effects = request.max_program_effects.to_string();
     let max_program_operations = request.max_program_operations.to_string();
-    let budget_error = match &request.budget_error {
+    let budget_error = match &round.budget_error {
         Some(error) => serde_json::to_string(error).map_err(|error| error.to_string())?,
         None => "null".to_string(),
     };
@@ -904,7 +1351,7 @@ fn build_source(
         ("__INPUT__", &input),
         ("__TOOL_BINDINGS__", &tool_bindings),
         ("__EXECUTION_ID__", &execution_id),
-        ("__ROUND__", &round),
+        ("__ROUND__", &round_number),
         ("__ORIGINAL_CODE__", &original_code),
         ("__TIME_UNIX_MS__", &time_unix_ms),
         ("__RANDOM_SEED__", &random_seed),
@@ -961,7 +1408,11 @@ fn render_template(replacements: &[(&str, &str)]) -> Result<String, String> {
     Ok(rendered)
 }
 
-fn execute(isolate: &mut v8::OwnedIsolate, source: &str) -> Result<TypeScriptRunResult, String> {
+fn execute(
+    isolate: &mut v8::OwnedIsolate,
+    source: &str,
+    settlement: Option<&mut SettlementBridge<'_, '_>>,
+) -> Result<TypeScriptRunResult, String> {
     v8::scope!(let handle_scope, isolate);
     let context = v8::Context::new(handle_scope, Default::default());
     let scope = &mut v8::ContextScope::new(handle_scope, context);
@@ -1000,6 +1451,42 @@ fn execute(isolate: &mut v8::OwnedIsolate, source: &str) -> Result<TypeScriptRun
             "V8Error",
             "could not install the budget-stop binding",
         ));
+    }
+    if let Some(settlement) = settlement {
+        // The bindings reach the bridge through this pointer only while the
+        // script below runs, on this thread; the bridge outlives that run.
+        let bridge = v8::External::new(try_catch, std::ptr::from_mut(settlement).cast::<c_void>());
+        let bindings: [(&str, v8::FunctionCallback); 3] = [
+            ("__harnessSettleCall", settle_call_binding.map_fn_to()),
+            ("__harnessSettleRound", settle_round_binding.map_fn_to()),
+            (
+                "__harnessAbandonSettlement",
+                abandon_settlement_binding.map_fn_to(),
+            ),
+        ];
+        for (name, callback) in bindings {
+            let Some(name) = v8::String::new(try_catch, name) else {
+                return Ok(error_result(
+                    "V8Error",
+                    "could not allocate a settlement binding name",
+                ));
+            };
+            let Some(function) = v8::Function::builder_raw(callback)
+                .data(bridge.into())
+                .build(try_catch)
+            else {
+                return Ok(error_result(
+                    "V8Error",
+                    "could not construct a settlement binding",
+                ));
+            };
+            if global.set(try_catch, name.into(), function.into()) != Some(true) {
+                return Ok(error_result(
+                    "V8Error",
+                    "could not install a settlement binding",
+                ));
+            }
+        }
     }
 
     let Some(source) = v8::String::new(try_catch, source) else {
@@ -1054,7 +1541,7 @@ fn execute(isolate: &mut v8::OwnedIsolate, source: &str) -> Result<TypeScriptRun
                     ));
                 }
             };
-            let mut value = match serde_json::from_str::<Value>(&serialized) {
+            let value = match serde_json::from_str::<Value>(&serialized) {
                 Ok(value) => value,
                 Err(_) => {
                     return Ok(error_result(
@@ -1063,7 +1550,6 @@ fn execute(isolate: &mut v8::OwnedIsolate, source: &str) -> Result<TypeScriptRun
                     ));
                 }
             };
-            restore_v8_number_representations(&mut value);
             Ok(
                 serde_json::from_value::<TypeScriptRunResult>(value).unwrap_or_else(|error| {
                     error_result(
@@ -1085,48 +1571,13 @@ fn strict_v8_string<'s>(
     String::from_utf16(&utf16).map_err(|_| "serialized result contains invalid Unicode".to_string())
 }
 
-fn restore_v8_number_representations(value: &mut Value) {
-    match value {
-        Value::Number(number) => {
-            // serde_v8 classifies integer-valued JavaScript numbers as u32 or i32
-            // when possible and as f64 otherwise. Preserve that representation so
-            // strict JSON parsing does not change valid evaluator results.
-            let is_v8_integer = number
-                .as_u64()
-                .is_some_and(|value| u32::try_from(value).is_ok())
-                || number
-                    .as_i64()
-                    .is_some_and(|value| i32::try_from(value).is_ok());
-            if !is_v8_integer {
-                *number = serde_json::Number::from_f64(
-                    number
-                        .as_f64()
-                        .expect("a parsed JSON number is representable as f64"),
-                )
-                .expect("a finite JSON number remains finite as f64");
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                restore_v8_number_representations(value);
-            }
-        }
-        Value::Object(fields) => {
-            for value in fields.values_mut() {
-                restore_v8_number_representations(value);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::String(_) => {}
-    }
-}
-
 fn error_result(name: &str, message: impl Into<String>) -> TypeScriptRunResult {
     TypeScriptRunResult::Error {
         error: json!({"name": name, "message": message.into()}),
     }
 }
 
-fn memory_limit_result(tool_state: Vec<ToolState>) -> TypeScriptRunResult {
+fn memory_limit_result(tool_state: Vec<ToolStateItem>) -> TypeScriptRunResult {
     let memory_limit_mib = MAX_HEAP_BYTES / (1024 * 1024);
     let operation_count = tool_state.len();
     TypeScriptRunResult::CodeResult {
@@ -1152,7 +1603,7 @@ fn memory_limit_result(tool_state: Vec<ToolState>) -> TypeScriptRunResult {
 /// The program ran past its execution limit. Like the memory limit, it
 /// ends with a result that keeps the tool calls that ran, so the model does
 /// not repeat them.
-fn deadline_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptRunResult {
+fn deadline_result(tool_state: Vec<ToolStateItem>, timeout: Duration) -> TypeScriptRunResult {
     let timeout_s = timeout.as_secs_f64();
     TypeScriptRunResult::CodeResult {
         stdout: None,
@@ -1175,7 +1626,7 @@ fn deadline_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptR
 /// programs of the same Host step, or the wait for a free isolate, used it.
 /// The same error name as [`deadline_result`] and a cut round of its own
 /// kind, with a message that does not send the model to rewrite working code.
-fn no_time_left_result(tool_state: Vec<ToolState>, timeout: Duration) -> TypeScriptRunResult {
+fn no_time_left_result(tool_state: Vec<ToolStateItem>, timeout: Duration) -> TypeScriptRunResult {
     let timeout_s = timeout.as_secs_f64();
     TypeScriptRunResult::CodeResult {
         stdout: None,
@@ -1198,32 +1649,58 @@ const RUNTIME_TEMPLATE: &str = r#"
 "use strict";
 
 (async function () {
-  const __previous = __PREVIOUS_OPERATIONS__;
+  let __previous = __PREVIOUS_OPERATIONS__;
   const __input = __INPUT__;
   const __toolBindings = __TOOL_BINDINGS__;
-  const __executionId = __EXECUTION_ID__;
-  const __round = __ROUND__;
+  let __executionId = __EXECUTION_ID__;
+  let __round = __ROUND__;
   const __originalCode = __ORIGINAL_CODE__;
   const __timeUnixMs = __TIME_UNIX_MS__;
   const __randomSeed = __RANDOM_SEED__;
   const __maxProgramEffects = __MAX_PROGRAM_EFFECTS__;
   const __maxProgramOperations = __MAX_PROGRAM_OPERATIONS__;
-  const __budgetError = __BUDGET_ERROR__;
+  let __budgetError = __BUDGET_ERROR__;
   const __stopAtBudget = globalThis.__harnessStopAtBudget;
   delete globalThis.__harnessStopAtBudget;
+  // Core's settlement of rounds while the program runs, when Core offers it.
+  const __settleCall = globalThis.__harnessSettleCall;
+  const __settleRound = globalThis.__harnessSettleRound;
+  const __abandonSettlement = globalThis.__harnessAbandonSettlement;
+  delete globalThis.__harnessSettleCall;
+  delete globalThis.__harnessSettleRound;
+  delete globalThis.__harnessAbandonSettlement;
   const __output = [];
   const __stdout = [];
   const __stdoutPositions = [];
   const __stderr = [];
   let __index = 0;
   let __replayed = 0;
-  const __lastRoundStart = __firstOperationOfLastRound();
+  let __lastRoundStart = __firstOperationOfLastRound();
   let __diverged = false;
   let __stepDepth = 0;
   let __stepRandomState = 0;
   let __externalEffectCount = 0;
   let __pendingBatchClosing = false;
   let __pendingBatchClosed = false;
+  // A round whose new calls Core all settles goes on in this isolate as the
+  // next round, with the records a replay would have. These track the calls
+  // of the open batch: rejected at once when Core settled them, as a replay
+  // rejects them, or left to the Host.
+  let __settledInBatch = 0;
+  let __unsettledInBatch = 0;
+  // A fresh step() callback runs on other microtask turns than its replay,
+  // and may change state its replay leaves alone, so the rounds after it
+  // end as before.
+  let __ranFreshStep = false;
+  // After a round settled here, until the next new tool call: a replay could
+  // reuse an operation the ended round recorded after its batch of calls,
+  // so a new operation in this span gives up and evaluates the round again.
+  let __settledRoundUnconfirmed = false;
+  // The records from this index on may differ from those Core holds for the
+  // round: Core settled them, and the program holds them as it parsed them.
+  // The next round Core settles gets them again from here, so Core keeps
+  // them as a replay records them.
+  let __sendFrom = 0;
   const __OriginalPromise = Promise;
   const __OriginalPromiseResolve = Promise.resolve.bind(Promise);
   const __OriginalPromiseReject = Promise.reject.bind(Promise);
@@ -1551,6 +2028,8 @@ const RUNTIME_TEMPLATE: &str = r#"
     // A call rejected above never reads replay state, so every round rejects it
     // the same way. From here on, a call either replays the recorded operation
     // at its index or records a new one at that index.
+    let rejection;
+    let replayedRejection = false;
     if (!__diverged) {
       const lookup = __lookup(name, args);
       if (lookup.type === "replay") {
@@ -1559,36 +2038,117 @@ const RUNTIME_TEMPLATE: &str = r#"
         __index += 1;
         __replayed += 1;
         if (lookup.state.type === "resolved_tool") return __OriginalPromiseResolve(lookup.state.result);
-        return __OriginalPromiseReject(__toolError(lookup.state.error, displayName));
+        rejection = lookup.state.error;
+        replayedRejection = true;
+      } else if (lookup.type === "mismatch") {
+        __diverged = true;
       }
-      if (lookup.type === "mismatch") __diverged = true;
     }
 
-    // Keep a pending batch to operations reached before the scheduled close.
-    // Later microtask branches are speculative until replay has real results.
-    if (__pendingBatchClosed) {
-      __consumeExternalEffectBudget();
-      return new __OriginalPromise(() => {});
-    }
+    if (!replayedRejection) {
+      // Keep a pending batch to operations reached before the scheduled close.
+      // Later microtask branches are speculative until replay has real results.
+      if (__pendingBatchClosed) {
+        __consumeExternalEffectBudget();
+        return new __OriginalPromise(() => {});
+      }
 
-    __checkReplayProgress();
-    const operationIndex = __index;
-    __consumeNewExternalEffectBudget();
-    __index += 1;
-    __output.push({
-      kind: "external",
-      type: "pending_tool",
-      id: __operationId("tool", operationIndex),
-      function: { name, arguments: args },
-    });
-    if (!__pendingBatchClosing) {
-      __pendingBatchClosing = true;
-      __OriginalPromiseThen.call(__OriginalPromiseResolve(), () => {
-        __pendingBatchClosed = true;
-        __resolvePendingToolBarrier();
+      __settledRoundUnconfirmed = false;
+      __checkReplayProgress();
+      const operationIndex = __index;
+      __consumeNewExternalEffectBudget();
+      __index += 1;
+      const id = __operationId("tool", operationIndex);
+      __output.push({
+        kind: "external",
+        type: "pending_tool",
+        id,
+        function: { name, arguments: args },
       });
+      if (!__pendingBatchClosing) {
+        __pendingBatchClosing = true;
+        __OriginalPromiseThen.call(__OriginalPromiseResolve(), __closePendingBatch);
+      }
+      const settled = __settledCallRejection(id, name, args);
+      if (!settled.settled) {
+        __unsettledInBatch += 1;
+        return new __OriginalPromise(() => {});
+      }
+      __settledInBatch += 1;
+      rejection = settled.rejection;
     }
-    return new __OriginalPromise(() => {});
+    // One place for every rejection, so its ToolError has the same stack
+    // whether the call replays or Core settled it in this round.
+    return __OriginalPromiseReject(__toolError(rejection, displayName));
+  }
+
+  // The rejection Core records for a new call when it settles the call
+  // itself, without the Host. A batch that already waits for the Host ends
+  // its round anyway, so its calls stay pending for the replay to settle.
+  function __settledCallRejection(id, name, args) {
+    if (__settleCall === undefined || __ranFreshStep || __unsettledInBatch > 0) {
+      return { settled: false };
+    }
+    const answer = __settleCall(__serializeEvaluatorResult({ id, function: { name, arguments: args } }));
+    if (typeof answer !== "string") return { settled: false };
+    return { settled: true, rejection: __OriginalJSONParse(answer) };
+  }
+
+  // The batch of new calls is complete. When Core settled all of them, the
+  // next round starts here; otherwise the round ends.
+  function __closePendingBatch() {
+    if (__settledInBatch > 0) {
+      if (__unsettledInBatch === 0 && !__ranFreshStep) {
+        const answer = __settleRound(__serializeEvaluatorResult({
+          from: __sendFrom,
+          tool_state: __operationsFrom(__sendFrom),
+        }));
+        if (typeof answer === "string") {
+          __startSettledRound(__OriginalJSONParse(answer));
+          return;
+        }
+      }
+      // The program saw calls rejected that the round does not settle.
+      __abandonSettlement(false);
+      return;
+    }
+    __pendingBatchClosed = true;
+    __resolvePendingToolBarrier();
+  }
+
+  // The operations recorded from `start` on, as the round ends.
+  function __operationsFrom(start) {
+    const operations = [];
+    __OriginalObjectSetPrototypeOf(operations, null);
+    for (let index = start; index < __output.length; index += 1) {
+      operations[operations.length] = __output[index];
+    }
+    return operations;
+  }
+
+  // Continues as the next round: the records and the counters a replay of
+  // the program would have at this point. Core sends the records from
+  // `next.from` on; those before it are the program's own.
+  function __startSettledRound(next) {
+    let settledFrom = -1;
+    for (let offset = 0; offset < next.tool_state.length; offset += 1) {
+      const index = next.from + offset;
+      if (settledFrom < 0 && __output[index].type === "pending_tool") settledFrom = index;
+      __output[index] = next.tool_state[offset];
+    }
+    __sendFrom = settledFrom;
+    // The program has replayed every record, so lookups past them find none.
+    __previous = __output;
+    __executionId = next.execution_id;
+    __round = next.round;
+    __budgetError = next.budget_error;
+    __lastRoundStart = __firstOperationOfLastRound();
+    __replayed = __index;
+    __diverged = false;
+    __pendingBatchClosing = false;
+    __settledInBatch = 0;
+    __unsettledInBatch = 0;
+    __settledRoundUnconfirmed = true;
   }
 
   function __beginStep(suspendAfterPending) {
@@ -1596,8 +2156,12 @@ const RUNTIME_TEMPLATE: &str = r#"
     const name = "__internal__.step";
     __checkProgramOperationBudget();
     if (suspendAfterPending && __output.some((operation) => operation && operation.type === "pending_tool")) {
+      // A replay runs this step once the calls before it are settled, and
+      // the round Core settles here would leave it suspended.
+      if (__settledInBatch > 0) __abandonSettlement(false);
       return { type: "suspend" };
     }
+    if (__settledRoundUnconfirmed) __abandonSettlement(true);
 
     if (!__diverged) {
       const lookup = __lookup(name, args);
@@ -1647,6 +2211,7 @@ const RUNTIME_TEMPLATE: &str = r#"
     if (instruction.type === "reject") throw __deserializeError(instruction.value);
     if (instruction.type === "suspend") return await new __OriginalPromise(() => {});
 
+    __ranFreshStep = true;
     __stepDepth += 1;
     try {
       const value = __serialize(await callback());
@@ -2260,28 +2825,41 @@ const RUNTIME_TEMPLATE: &str = r#"
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::features::programmatic_tool_calling::RoundDeadline;
+    use crate::core::features::programmatic_tool_calling::{
+        ManualClock, RoundClock, RoundDeadline,
+    };
     use crate::core::tools::external::RuntimeBuiltinToolName;
 
-    /// Execution limit for tests whose claim is about memory, not time. Their
-    /// programs allocate up to the memory limit, and the garbage collections
-    /// this takes can pass `DEFAULT_TIMEOUT` on a loaded machine.
-    const MEMORY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
-    /// Execution limit of test requests that do not set their own. Tests
-    /// evaluate on concurrent threads and share the process's isolate
-    /// permits, and the wait for one counts toward the limit, so it matches
-    /// the longest permit wait rather than the default round deadline.
-    const TEST_TIMEOUT: Duration = ISOLATE_PERMIT_WAIT;
+    fn items(states: Vec<ToolState>) -> Vec<ToolStateItem> {
+        states.into_iter().map(ToolStateItem::from).collect()
+    }
+
+    trait ToolStates {
+        fn states(&self) -> Vec<&ToolState>;
+    }
+
+    impl ToolStates for Vec<ToolStateItem> {
+        fn states(&self) -> Vec<&ToolState> {
+            self.iter().map(|item| &item.state).collect()
+        }
+    }
+
+    /// Execution limit of test requests that do not set their own deadline.
+    /// Their deadline is on the tests' default clock, a manual clock that no
+    /// one advances, so it never passes, whatever the load: a test whose
+    /// claim is not about the deadline is never cut by it. The limit only
+    /// names it.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Isolate permits of the evaluator's own tests. Core's tests evaluate
     /// programs through the process's permits, and the wait for one counts
     /// toward a round's deadline, so these tests neither wait behind them nor
     /// make them wait. The tests still run one isolate at a time.
-    static TEST_ISOLATE_PERMITS: IsolatePermits =
-        IsolatePermits::new(MAX_LIVE_ISOLATES, ISOLATE_PERMIT_WAIT);
+    static TEST_ISOLATE_PERMITS: LazyLock<IsolatePermits> =
+        LazyLock::new(|| IsolatePermits::new(MAX_LIVE_ISOLATES));
 
     fn evaluate(request: EvaluationRequest<'_>) -> Result<TypeScriptRunResult, String> {
-        run_typescript_with_permits(request, &TEST_ISOLATE_PERMITS)
+        Evaluator::using(&TEST_ISOLATE_PERMITS).evaluate(request)
     }
 
     fn run_typescript_with_timeout(
@@ -2309,12 +2887,31 @@ mod tests {
             max_program_effects: 128,
             max_program_operations: 1024,
             budget_error: None,
-            deadline: deadline_from_now(TEST_TIMEOUT),
+            deadline: deadline_that_never_passes(),
+            settlement: None,
         }
     }
 
+    /// Evaluates `program` under `deadline` on the calling thread. A test
+    /// that evaluates on a thread of its own builds the request there: the
+    /// Core settlement a request can carry is not `Send`.
+    fn evaluate_on_this_thread(
+        permits: &IsolatePermits,
+        program: &PartialEvaluation,
+        deadline: RoundDeadline,
+    ) -> Result<TypeScriptRunResult, String> {
+        Evaluator::using(permits).evaluate(EvaluationRequest {
+            deadline,
+            ..build_request(program, &[], "run")
+        })
+    }
+
+    fn deadline_that_never_passes() -> RoundDeadline {
+        RoundDeadline::from_now(TEST_TIMEOUT)
+    }
+
     fn deadline_from_now(limit: Duration) -> RoundDeadline {
-        RoundDeadline::new(Instant::now(), limit)
+        RoundDeadline::new(RoundClock::real(), Instant::now(), limit)
     }
 
     fn run_typescript(
@@ -2394,20 +2991,151 @@ mod tests {
         }
     }
 
+    /// Core's side of rounds settled while the program runs, for evaluator
+    /// tests: it rejects every call, and gives the replay after a round it
+    /// gives up `replay_deadline`.
+    struct RejectingSettlement {
+        current: RoundStart,
+        undo: Option<RoundStart>,
+        replay_deadline: RoundDeadline,
+    }
+
+    impl RejectingSettlement {
+        fn new(request: &EvaluationRequest<'_>, replay_deadline: RoundDeadline) -> Self {
+            Self {
+                current: RoundStart::of(request),
+                undo: None,
+                replay_deadline,
+            }
+        }
+    }
+
+    impl RoundSettlement for RejectingSettlement {
+        fn settle_call(&mut self, _id: &str, _function: &ToolFunction) -> Option<Value> {
+            Some(json!({ "code": "permission_denied", "message": "denied" }))
+        }
+
+        fn next_round(&mut self, from: usize, operations: Vec<ToolState>) -> Option<NextRound> {
+            let mut tool_state = self.current.evaluation.tool_state[..from].to_vec();
+            tool_state.extend(operations.into_iter().map(|operation| {
+                ToolStateItem::from(match operation {
+                    ToolState::Pending { kind, id, function } => ToolState::Rejected {
+                        kind,
+                        id,
+                        function,
+                        error: json!({ "code": "permission_denied", "message": "denied" }),
+                        content: Vec::new(),
+                        unknown: Default::default(),
+                    },
+                    settled => settled,
+                })
+            }));
+            let round = self.current.round + 1;
+            let next = RoundStart {
+                evaluation: PartialEvaluation {
+                    tool_state,
+                    ..self.current.evaluation.clone()
+                },
+                execution_id: format!("settle-{round}"),
+                round,
+                budget_error: None,
+            };
+            self.undo = Some(std::mem::replace(&mut self.current, next));
+            Some(NextRound {
+                from,
+                tool_state: self.current.evaluation.tool_state[from..]
+                    .iter()
+                    .map(|item| item.state.clone())
+                    .collect(),
+                execution_id: self.current.execution_id.clone(),
+                round,
+                budget_error: None,
+            })
+        }
+
+        fn abandon(&mut self, undo_last_round: bool) {
+            if undo_last_round && let Some(ended) = self.undo.take() {
+                self.current = ended;
+            }
+        }
+
+        fn current_round(&self) -> RoundStart {
+            self.current.clone()
+        }
+
+        fn replay_deadline(&self) -> RoundDeadline {
+            self.replay_deadline.clone()
+        }
+    }
+
+    /// *Prepare*: A program that makes a call Core rejects while it runs,
+    /// then reads `Math.random()`, which a replay of the next round could
+    /// take from the ended round's records; a request deadline that never
+    /// passes; a Core that gives the replay a deadline of its own, 0.7 s long,
+    /// on a manual clock the test advances past it.
+    /// *Do*: Evaluate the program.
+    /// *Assert*: The program gives the round up and its replay stops with
+    /// the no-time-left error of the replay's 0.7 s limit: the replay runs
+    /// under the deadline Core gave it, not the request's. Both deadlines are
+    /// on manual clocks: the request's never moves, and the test advances the
+    /// replay's past its deadline, so the result does not depend on how fast
+    /// the machine is.
+    #[test]
+    fn a_round_given_up_runs_again_under_the_replay_deadline() {
+        // Prepare
+        let tools = [tool("fetch")];
+        let program = partial(
+            "async function main() { try { await tools.test.fetch({}); } catch (error) {} return Math.random() >= 0; }",
+        );
+        let request = build_request(&program, &tools, "settle");
+        let manual = ManualClock::new();
+        let replay_limit = Duration::from_millis(700);
+        let replay_deadline = RoundDeadline::new(manual.clock(), manual.now(), replay_limit);
+        manual.advance(replay_limit);
+        let mut core = RejectingSettlement::new(&request, replay_deadline);
+
+        // Do
+        let result = evaluate(EvaluationRequest {
+            settlement: Some(&mut core),
+            ..request
+        })
+        .expect("the evaluation ends");
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::RoundCut { error, cut },
+            ..
+        } = result
+        else {
+            panic!("expected the replay's round cut, got {result:?}");
+        };
+        assert_eq!(cut, RoundCut::NoTimeLeft);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("its 0.7 s execution limit"),
+            "{error}"
+        );
+    }
+
     fn resolve_all(mut partial: PartialEvaluation, values: &[Value]) -> PartialEvaluation {
         let mut values = values.iter();
         partial.tool_state = partial
             .tool_state
             .into_iter()
-            .map(|state| match state {
-                ToolState::Pending { kind, id, function } => ToolState::Resolved {
-                    kind,
-                    id,
-                    function,
-                    result: values.next().cloned().expect("missing resolved value"),
-                    content: Vec::new(),
-                },
-                state => state,
+            .map(|item| {
+                ToolStateItem::from(match item.state {
+                    ToolState::Pending { kind, id, function } => ToolState::Resolved {
+                        kind,
+                        id,
+                        function,
+                        result: values.next().cloned().expect("missing resolved value"),
+                        content: Vec::new(),
+                        unknown: Default::default(),
+                    },
+                    state => state,
+                })
             })
             .collect();
         assert!(values.next().is_none(), "unused resolved values");
@@ -2445,6 +3173,63 @@ async function main(): Promise<number> {
                 result: CodeResult::Success { value: json!(7) },
             }
         );
+    }
+
+    #[test]
+    fn a_replayed_operation_keeps_the_fields_a_newer_build_saved_on_it() {
+        use crate::core::wire::content::CheckpointContentBlock;
+
+        let source = r#"
+async function main(): Promise<number> {
+  const left = await tools.test.first({ value: 1 });
+  const right = await tools.test.second({ value: left.value });
+  return right.value;
+}
+"#;
+        let tools = [tool("first"), tool("second")];
+        let mut restored = resolve_all(
+            pending(run(&partial(source), &tools, "run")),
+            &[json!({"value": 3})],
+        );
+        // A timestamp past i32, a whole number saved as a float and a content
+        // block with a saved field: the isolate gives each back in its own form.
+        let ToolState::Resolved {
+            result, content, ..
+        } = &mut restored.tool_state[0].state
+        else {
+            panic!("expected a resolved operation");
+        };
+        *result = json!({"value": 3, "at": 1_700_000_000_000_u64, "ratio": 1.0});
+        content.push(
+            serde_json::from_value::<CheckpointContentBlock>(json!({
+                "type": "text",
+                "text": "three",
+                "saved_by_newer_build": true,
+            }))
+            .unwrap()
+            .into_block(),
+        );
+        let javascript = serde_json::to_value(&restored).unwrap();
+        let first = &mut restored.tool_state[0];
+        first.unknown.insert("extra".into(), json!("operation"));
+        let ToolState::Resolved {
+            function, unknown, ..
+        } = &mut first.state
+        else {
+            panic!("expected a resolved operation");
+        };
+        function.unknown.insert("extra".into(), json!("function"));
+        unknown.insert("extra".into(), json!("execution"));
+        assert_eq!(serde_json::to_value(&restored).unwrap(), javascript);
+
+        let replayed = pending(run(&restored, &tools, "run"));
+
+        let [first, second] = replayed.tool_state.as_slice() else {
+            panic!("expected two operations, got {:?}", replayed.tool_state);
+        };
+        assert_eq!(first, &restored.tool_state[0]);
+        assert!(matches!(second.state, ToolState::Pending { .. }));
+        assert!(second.unknown.is_empty());
     }
 
     #[test]
@@ -2687,6 +3472,7 @@ async function main() {
         let result = execute(
             &mut isolate,
             "(async function () { throw String.fromCharCode(0xd800); })();",
+            None,
         )
         .expect("evaluation should complete with a structured error");
 
@@ -2755,7 +3541,7 @@ async function main() {
             "combining": "e\u{301}",
             "controls": "\0\u{8}\t\n\u{c}\r",
             "replacement_character": "�",
-            "large_number": 1_700_000_000_000.0,
+            "large_number": 1_700_000_000_000_u64,
             "nested": [true, null, {"number": 42.5}],
         });
         let first = pending(run(&partial(source), &[tool("echo")], "run"));
@@ -2767,7 +3553,7 @@ async function main() {
                 ..
             },
             ToolState::Pending { function, .. },
-        ] = first.tool_state.as_slice()
+        ] = first.tool_state.states().as_slice()
         else {
             panic!("expected one recorded step and one pending tool call");
         };
@@ -2792,6 +3578,125 @@ async function main() {
                 },
             }
         );
+    }
+
+    #[test]
+    fn preserves_large_integers_and_keeps_floats_across_the_v8_boundary() {
+        let source = r#"
+async function main() {
+  const payload = {
+    positive: 5000000000,
+    two_pow_53: 9007199254740992,
+    large_int: 1e17,
+    negative: -5000000000,
+    fraction: 42.5,
+    above_u64_decimal: 1e20,
+    above_u64_exp: 1e25,
+  };
+  const echoed = await tools.test.echo(payload);
+  return { sent: payload, echoed };
+}
+"#;
+        let assert_numbers = |value: &Value| {
+            assert_eq!(value["positive"].as_u64(), Some(5_000_000_000));
+            assert_eq!(value["two_pow_53"].as_u64(), Some(1_u64 << 53));
+            assert_eq!(value["large_int"].as_u64(), Some(100_000_000_000_000_000));
+            assert_eq!(value["negative"].as_i64(), Some(-5_000_000_000));
+            for (key, expected) in [
+                ("fraction", 42.5),
+                ("above_u64_decimal", 1e20),
+                ("above_u64_exp", 1e25),
+            ] {
+                assert!(
+                    value[key].is_f64() && !value[key].is_i64() && !value[key].is_u64(),
+                    "{key} should stay f64, got {}",
+                    value[key]
+                );
+                assert_eq!(value[key].as_f64(), Some(expected));
+            }
+            let wire = serde_json::to_string(value).unwrap();
+            assert!(wire.contains("\"positive\":5000000000"), "{wire}");
+            assert!(wire.contains("\"negative\":-5000000000"), "{wire}");
+        };
+
+        let first = pending(run(&partial(source), &[tool("echo")], "run"));
+        let [ToolState::Pending { function, .. }] = first.tool_state.states().as_slice() else {
+            panic!("expected one pending tool call");
+        };
+        assert_numbers(&function.arguments);
+
+        let resolved = resolve_all(first, &[json!({"ok": true})]);
+        let TypeScriptRunResult::CodeResult {
+            result: CodeResult::Success { value },
+            ..
+        } = run(&resolved, &[tool("echo")], "run")
+        else {
+            panic!("expected successful program result");
+        };
+        assert_numbers(&value["sent"]);
+    }
+
+    #[test]
+    fn replays_saved_large_numbers_without_rewriting_saved_bytes() {
+        let source = r#"
+async function main() {
+  const first = await tools.test.first({ id: 5000000000 });
+  const second = await tools.test.second({ id: first.id });
+  return second.id;
+}
+"#;
+        let tools = [tool("first"), tool("second")];
+        for saved_id in [json!(5_000_000_000.0), json!(5_000_000_000_u64)] {
+            let mut restored = resolve_all(
+                pending(run(&partial(source), &tools, "run")),
+                &[json!({"id": saved_id})],
+            );
+            let ToolState::Resolved {
+                function, result, ..
+            } = &mut restored.tool_state[0].state
+            else {
+                panic!("expected resolved first operation");
+            };
+            function.arguments = json!({"id": saved_id});
+            *result = json!({"id": saved_id});
+            let first_saved_bytes = serde_json::to_string(&restored.tool_state[0]).unwrap();
+
+            let replayed = pending(run(&restored, &tools, "run"));
+            let [first_op, second_op] = replayed.tool_state.as_slice() else {
+                panic!("expected two operations, got {:?}", replayed.tool_state);
+            };
+            assert_eq!(serde_json::to_string(first_op).unwrap(), first_saved_bytes);
+            let ToolState::Pending { function, .. } = &second_op.state else {
+                panic!("expected pending second operation");
+            };
+            assert_eq!(function.arguments["id"].as_u64(), Some(5_000_000_000));
+
+            let opposite_result = if saved_id.is_f64() {
+                json!({"id": 5_000_000_000_u64})
+            } else {
+                json!({"id": 5_000_000_000.0})
+            };
+            let finished_partial = resolve_all(replayed, &[opposite_result]);
+            let second_saved_bytes =
+                serde_json::to_string(&finished_partial.tool_state[1]).unwrap();
+            let TypeScriptRunResult::CodeResult {
+                tool_state,
+                result: CodeResult::Success { value },
+                ..
+            } = run(&finished_partial, &tools, "run")
+            else {
+                panic!("expected finished program result");
+            };
+            assert_eq!(
+                serde_json::to_string(&tool_state[0]).unwrap(),
+                first_saved_bytes
+            );
+            assert_eq!(
+                serde_json::to_string(&tool_state[1]).unwrap(),
+                second_saved_bytes
+            );
+            assert_eq!(value.as_u64(), Some(5_000_000_000));
+        }
     }
 
     #[test]
@@ -2827,8 +3732,8 @@ async function main(): Promise<number> {{
                 TypeScriptRunResult::PartialEvaluation {
                     partial_evaluation, ..
                 } => {
-                    for state in &partial_evaluation.tool_state {
-                        match state {
+                    for item in &partial_evaluation.tool_state {
+                        match &item.state {
                             ToolState::Pending { id, function, .. } => {
                                 assert!(
                                     !resolved_ids.contains(id),
@@ -2876,7 +3781,7 @@ async function main(): Promise<number> {{
                             result: second_result,
                             ..
                         },
-                    ] = tool_state.as_slice()
+                    ] = tool_state.states().as_slice()
                     else {
                         panic!("expected exactly two resolved tool calls");
                     };
@@ -2901,22 +3806,25 @@ async function main(): Promise<number> {{
         partial.tool_state = partial
             .tool_state
             .into_iter()
-            .map(|state| match state {
-                ToolState::Pending { kind, id, function } => {
-                    let result = match function.name.as_str() {
-                        "first" => json!({"value": 3}),
-                        "second" => json!({"value": 4}),
-                        other => panic!("unexpected pending function {other}"),
-                    };
-                    ToolState::Resolved {
-                        kind,
-                        id,
-                        function,
-                        result,
-                        content: Vec::new(),
+            .map(|item| {
+                ToolStateItem::from(match item.state {
+                    ToolState::Pending { kind, id, function } => {
+                        let result = match function.name.as_str() {
+                            "first" => json!({"value": 3}),
+                            "second" => json!({"value": 4}),
+                            other => panic!("unexpected pending function {other}"),
+                        };
+                        ToolState::Resolved {
+                            kind,
+                            id,
+                            function,
+                            result,
+                            content: Vec::new(),
+                            unknown: Default::default(),
+                        }
                     }
-                }
-                state => state,
+                    state => state,
+                })
             })
             .collect();
         partial
@@ -2944,7 +3852,7 @@ async function main() {
         let tools = [tool("read_file"), tool("write_file")];
         let first = pending(run(&partial(source), &tools, "run"));
 
-        let [ToolState::Pending { function, .. }] = first.tool_state.as_slice() else {
+        let [ToolState::Pending { function, .. }] = first.tool_state.states().as_slice() else {
             panic!("expected exactly one pending tool call");
         };
         assert_eq!(function.name, "read_file");
@@ -2965,7 +3873,7 @@ async function main() {
             ToolState::Resolved {
                 function, result, ..
             },
-        ] = tool_state.as_slice()
+        ] = tool_state.states().as_slice()
         else {
             panic!("expected only the resolved read_file call");
         };
@@ -2995,7 +3903,7 @@ async function main() {
         let tools = [tool("read_file"), tool("write_file")];
         let first = pending(run(&partial(source), &tools, "run"));
 
-        let [ToolState::Pending { function, .. }] = first.tool_state.as_slice() else {
+        let [ToolState::Pending { function, .. }] = first.tool_state.states().as_slice() else {
             panic!("expected only read_file in the pending batch");
         };
         assert_eq!(function.name, "read_file");
@@ -3016,7 +3924,7 @@ async function main() {
             ToolState::Resolved {
                 function, result, ..
             },
-        ] = tool_state.as_slice()
+        ] = tool_state.states().as_slice()
         else {
             panic!("expected only the resolved read_file call");
         };
@@ -3038,7 +3946,7 @@ async function main() {
 "#;
         let first = pending(run(&partial(source), &[tool("read_file")], "run"));
 
-        let [ToolState::Pending { function, .. }] = first.tool_state.as_slice() else {
+        let [ToolState::Pending { function, .. }] = first.tool_state.states().as_slice() else {
             panic!("expected only the first pending read_file call");
         };
         assert_eq!(function.name, "read_file");
@@ -3059,7 +3967,7 @@ async function main() {
 "#;
         let first = pending(run(&partial(source), &[tool("read_file")], "run"));
 
-        let [ToolState::Pending { function, .. }] = first.tool_state.as_slice() else {
+        let [ToolState::Pending { function, .. }] = first.tool_state.states().as_slice() else {
             panic!("expected only the suspended read_file call");
         };
         assert_eq!(function.name, "read_file");
@@ -3079,7 +3987,7 @@ async function main() {
             json!({"read": {"content": "ok"}, "local": "recorded"})
         );
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [
                 ToolState::Resolved {
                     kind: ToolKind::External,
@@ -3119,7 +4027,7 @@ async function main() {
                 result: random,
                 ..
             },
-        ] = first.tool_state.as_slice()
+        ] = first.tool_state.states().as_slice()
         else {
             panic!("expected the suspended read_file and replayable random value");
         };
@@ -3143,7 +4051,7 @@ async function main() {
             json!({"read": {"content": "ok"}, "random": captured_random})
         );
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [
                 ToolState::Resolved {
                     kind: ToolKind::External,
@@ -3208,7 +4116,7 @@ async function main() {
                 function: read_function,
                 ..
             },
-        ] = first.tool_state.as_slice()
+        ] = first.tool_state.states().as_slice()
         else {
             panic!("expected rejected steps and pending read_file call");
         };
@@ -3230,7 +4138,7 @@ async function main() {
 
         assert_eq!(value, json!({"content": "secret"}));
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [
                 ToolState::Rejected {
                     kind: ToolKind::Internal,
@@ -3449,7 +4357,7 @@ async function main() {
         };
         assert_eq!(tool_state.len(), 1);
         assert!(matches!(
-            tool_state[0],
+            tool_state[0].state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 ..
@@ -3471,16 +4379,20 @@ async function main() {
 }
 "#;
         let mut state = pending(run(&partial(source), &[tool("failure")], "run"));
-        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0) else {
+        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0).state else {
             panic!("expected a pending tool");
         };
-        state.tool_state.push(ToolState::Rejected {
-            kind,
-            id,
-            function,
-            error: json!({"name": "ToolError", "message": "boom"}),
-            content: Vec::new(),
-        });
+        state.tool_state.push(
+            ToolState::Rejected {
+                kind,
+                id,
+                function,
+                error: json!({"name": "ToolError", "message": "boom"}),
+                content: Vec::new(),
+                unknown: Default::default(),
+            }
+            .into(),
+        );
 
         let result = run(&state, &[tool("failure")], "run");
 
@@ -3517,20 +4429,24 @@ async function main() {
 }
 "#;
         let mut state = pending(run(&partial(source), &[tool("failure")], "run"));
-        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0) else {
+        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0).state else {
             panic!("expected a pending tool");
         };
-        state.tool_state.push(ToolState::Rejected {
-            kind,
-            id,
-            function,
-            error: json!({
-                "name": "mcp_tool_execution_failed",
-                "message": "upstream timed out",
-                "details": {"server": "search"},
-            }),
-            content: Vec::new(),
-        });
+        state.tool_state.push(
+            ToolState::Rejected {
+                kind,
+                id,
+                function,
+                error: json!({
+                    "name": "mcp_tool_execution_failed",
+                    "message": "upstream timed out",
+                    "details": {"server": "search"},
+                }),
+                content: Vec::new(),
+                unknown: Default::default(),
+            }
+            .into(),
+        );
 
         let TypeScriptRunResult::CodeResult {
             result: CodeResult::Success { value },
@@ -3562,16 +4478,20 @@ async function main() {
 }
 "#;
         let mut state = pending(run(&partial(source), &[tool("failure")], "run"));
-        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0) else {
+        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0).state else {
             panic!("expected a pending tool");
         };
-        state.tool_state.push(ToolState::Rejected {
-            kind,
-            id,
-            function,
-            error: json!({"name": "tool_failed", "message": "disk full"}),
-            content: Vec::new(),
-        });
+        state.tool_state.push(
+            ToolState::Rejected {
+                kind,
+                id,
+                function,
+                error: json!({"name": "tool_failed", "message": "disk full"}),
+                content: Vec::new(),
+                unknown: Default::default(),
+            }
+            .into(),
+        );
 
         let TypeScriptRunResult::CodeResult {
             result: CodeResult::Success { value },
@@ -3602,20 +4522,24 @@ async function main() {
 }
 "#;
         let mut state = pending(run(&partial(source), &[tool("failure")], "run"));
-        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0) else {
+        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0).state else {
             panic!("expected a pending tool");
         };
-        state.tool_state.push(ToolState::Rejected {
-            kind,
-            id,
-            function,
-            error: json!({
-                "name": "permission_denied",
-                "message": "denied by policy",
-                "structuredContent": {"policy": "read-only"},
-            }),
-            content: Vec::new(),
-        });
+        state.tool_state.push(
+            ToolState::Rejected {
+                kind,
+                id,
+                function,
+                error: json!({
+                    "name": "permission_denied",
+                    "message": "denied by policy",
+                    "structuredContent": {"policy": "read-only"},
+                }),
+                content: Vec::new(),
+                unknown: Default::default(),
+            }
+            .into(),
+        );
 
         let TypeScriptRunResult::CodeResult {
             result: CodeResult::Error { error },
@@ -3646,20 +4570,24 @@ async function main() {
 }
 "#;
         let mut state = pending(run(&partial(source), &[tool("failure")], "run"));
-        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0) else {
+        let ToolState::Pending { kind, id, function } = state.tool_state.remove(0).state else {
             panic!("expected a pending tool");
         };
-        state.tool_state.push(ToolState::Rejected {
-            kind,
-            id,
-            function,
-            error: json!({
-                "type": "jsonSchemaArgumentValidationError",
-                "functionName": "failure",
-                "argumentsValidationErrors": [],
-            }),
-            content: Vec::new(),
-        });
+        state.tool_state.push(
+            ToolState::Rejected {
+                kind,
+                id,
+                function,
+                error: json!({
+                    "type": "jsonSchemaArgumentValidationError",
+                    "functionName": "failure",
+                    "argumentsValidationErrors": [],
+                }),
+                content: Vec::new(),
+                unknown: Default::default(),
+            }
+            .into(),
+        );
 
         let TypeScriptRunResult::CodeResult {
             result: CodeResult::Success { value },
@@ -3717,7 +4645,7 @@ async function main() {
             "query"
         );
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [ToolState::Rejected {
                 kind: ToolKind::External,
                 ..
@@ -3780,12 +4708,12 @@ async function main() {
             "maximum"
         );
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [ToolState::Rejected { .. }]
         ));
         let partial_evaluation = pending(at);
         assert!(matches!(
-            partial_evaluation.tool_state.as_slice(),
+            partial_evaluation.tool_state.states().as_slice(),
             [ToolState::Pending { .. }]
         ));
     }
@@ -3879,7 +4807,7 @@ async function main() {
         assert_eq!(error["params"]["type"], "object");
         assert_eq!(error["message"], "must be object");
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [ToolState::Rejected { .. }]
         ));
     }
@@ -3910,7 +4838,7 @@ async function main() {
             "type"
         );
         assert!(matches!(
-            tool_state.as_slice(),
+            tool_state.states().as_slice(),
             [ToolState::Rejected { .. }]
         ));
     }
@@ -3993,7 +4921,7 @@ async function main() {
                 "message": "Invalid arguments for tools.test.search: \"query\" is a required property",
                 "type": "jsonSchemaArgumentValidationError",
             })
-                && matches!(tool_state.as_slice(), [ToolState::Rejected { .. }])
+                && matches!(tool_state.states().as_slice(), [ToolState::Rejected { .. }])
         ));
     }
 
@@ -4093,7 +5021,7 @@ async function main() {
 
         let pending = pending(run(&partial(source), &[search], "run"));
         assert!(matches!(
-            pending.tool_state.as_slice(),
+            pending.tool_state.states().as_slice(),
             [ToolState::Pending {
                 kind: ToolKind::External,
                 ..
@@ -4122,7 +5050,7 @@ async function main() {
         ));
         let completed_left = resolve_all(left, &[json!("left")]);
         let mut changed = completed_left;
-        let ToolState::Resolved { result, .. } = &mut changed.tool_state[0] else {
+        let ToolState::Resolved { result, .. } = &mut changed.tool_state[0].state else {
             panic!("expected the branch result to be resolved");
         };
         *result = json!({"useLeft": false});
@@ -4134,7 +5062,7 @@ async function main() {
         ));
 
         assert_eq!(right.tool_state.len(), 2);
-        let ToolState::Pending { function, .. } = &right.tool_state[1] else {
+        let ToolState::Pending { function, .. } = &right.tool_state[1].state else {
             panic!("expected a pending replacement call");
         };
         assert_eq!(function.name, "right");
@@ -4169,7 +5097,7 @@ async function main() {
             let pending = partial_evaluation
                 .tool_state
                 .iter()
-                .filter_map(|state| match state {
+                .filter_map(|item| match &item.state {
                     ToolState::Pending { function, .. } => Some(function.name.clone()),
                     _ => None,
                 })
@@ -4180,7 +5108,7 @@ async function main() {
             if let Some(index) = replace.filter(|_| round == 0) {
                 let (ToolState::Resolved { function, .. }
                 | ToolState::Rejected { function, .. }
-                | ToolState::Pending { function, .. }) = &mut state.tool_state[index];
+                | ToolState::Pending { function, .. }) = &mut state.tool_state[index].state;
                 function.name = "replaced".to_string();
             }
         }
@@ -4498,11 +5426,8 @@ async function main() {
 }
 "#;
 
-        let result = run_typescript_with_timeout(
-            build_request(&partial(source), &[], "run"),
-            MEMORY_TEST_TIMEOUT,
-        )
-        .expect("TypeScript host execution should succeed");
+        let result = evaluate(build_request(&partial(source), &[], "run"))
+            .expect("TypeScript host execution should succeed");
 
         assert_eq!(
             success_value(result),
@@ -4648,8 +5573,8 @@ async function main() {
             panic!("expected direct durable builtins to succeed");
         };
         assert_eq!(tool_state.len(), 6);
-        assert!(tool_state.iter().all(|state| matches!(
-            state,
+        assert!(tool_state.iter().all(|item| matches!(
+            &item.state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -4746,8 +5671,8 @@ async function main() {
             panic!("expected direct durable async builtins to succeed");
         };
         assert_eq!(tool_state.len(), 5);
-        assert!(tool_state.iter().all(|state| matches!(
-            state,
+        assert!(tool_state.iter().all(|item| matches!(
+            &item.state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -4765,7 +5690,7 @@ async function main() {
                 },
                 "any": "1970-01-01T00:00:01.000Z",
                 "anyIsDate": true,
-                "performanceNow": determinism().time_unix_ms as f64,
+                "performanceNow": determinism().time_unix_ms,
                 "raced": "1970-01-01T00:00:00.000Z",
                 "racedIsDate": true,
                 "raceError": {
@@ -4836,8 +5761,8 @@ async function main() {
             panic!("expected nested durable promise callbacks to succeed");
         };
         assert_eq!(tool_state.len(), 14);
-        assert!(tool_state.iter().all(|state| matches!(
-            state,
+        assert!(tool_state.iter().all(|item| matches!(
+            &item.state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -4883,7 +5808,7 @@ async function main() {
 
         assert_eq!(first.tool_state.len(), 2);
         assert!(matches!(
-            &first.tool_state[0],
+            &first.tool_state[0].state,
             ToolState::Pending {
                 kind: ToolKind::External,
                 function: ToolFunction { name, .. },
@@ -4891,7 +5816,7 @@ async function main() {
             } if name == "read_file"
         ));
         assert!(matches!(
-            &first.tool_state[1],
+            &first.tool_state[1].state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -4911,7 +5836,7 @@ async function main() {
         assert_eq!(value, &json!({"unrelated": "contents", "winner": "winner"}));
         assert_eq!(tool_state.len(), 2);
         assert!(matches!(
-            &tool_state[1],
+            &tool_state[1].state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -4975,7 +5900,7 @@ async function main() {
             let first = pending(run(&partial(source), &tools, "run"));
             assert_eq!(first.tool_state.len(), 2, "{label}");
             assert!(matches!(
-                &first.tool_state[..],
+                &first.tool_state.states()[..],
                 [
                     ToolState::Pending {
                         kind: ToolKind::External,
@@ -5036,8 +5961,8 @@ async function main() {
         };
         assert_eq!(value, &json!({"raced": "race", "selected": "any"}));
         assert_eq!(tool_state.len(), 2);
-        assert!(tool_state.iter().all(|state| matches!(
-            state,
+        assert!(tool_state.iter().all(|item| matches!(
+            &item.state,
             ToolState::Resolved {
                 kind: ToolKind::Internal,
                 function: ToolFunction { name, .. },
@@ -5345,23 +6270,26 @@ async function main() {
     }
 
     /// *Prepare*: A program that never yields, and a request whose deadline is
-    /// shorter than the default.
-    /// *Do*: Evaluate it through the shared isolate permits.
+    /// shorter than the default, on a manual clock.
+    /// *Do*: Evaluate it, and once it runs, advance the clock to the deadline.
     /// *Assert*: The request's deadline stops it and the error names that limit.
     #[test]
     fn the_request_deadline_bounds_the_round() {
         // Prepare
+        let manual = ManualClock::new();
         let program = partial("async function main() { while (true) {} }");
-        let request = EvaluationRequest {
-            deadline: deadline_from_now(Duration::from_millis(100)),
-            ..build_request(&program, &[], "run")
-        };
+        let deadline = RoundDeadline::new(manual.clock(), manual.now(), Duration::from_millis(100));
+        // Permits of its own, so no other test's isolate delays it.
+        let permits = IsolatePermits::new(1);
 
         // Do
-        // Permits of its own, so no other test's isolate delays it.
-        let result =
-            run_typescript_with_permits(request, &IsolatePermits::new(1, Duration::from_secs(60)))
-                .unwrap();
+        let result = std::thread::scope(|scope| {
+            let evaluation = scope.spawn(|| evaluate_on_this_thread(&permits, &program, deadline));
+            manual.wait_for_waiter_on::<WatchdogState>();
+            manual.advance(Duration::from_millis(100));
+            evaluation.join().unwrap()
+        })
+        .unwrap();
 
         // Assert
         let TypeScriptRunResult::CodeResult {
@@ -5421,10 +6349,10 @@ async function main() {
             ..build_request(&program, std::slice::from_ref(&search), "run")
         };
 
-        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+        let permits = IsolatePermits::new(1);
 
         // Do
-        let result = run_typescript_with_permits(request, &permits).unwrap();
+        let result = Evaluator::using(&permits).evaluate(request).unwrap();
 
         // Assert
         let TypeScriptRunResult::CodeResult {
@@ -5438,24 +6366,28 @@ async function main() {
     }
 
     /// *Prepare*: Isolate permits whose only permit another evaluation holds,
-    /// with a wait timeout far past the round deadline.
-    /// *Do*: Evaluate a program with a 100 ms deadline.
+    /// and a request with a 100 ms deadline on a manual clock.
+    /// *Do*: Evaluate a program, and once it waits for an isolate, advance the
+    /// clock to the deadline.
     /// *Assert*: The round deadline ends the wait: the program stops with its
-    /// execution-limit error, not the permit wait error, and never got an
-    /// isolate.
+    /// execution-limit error and never got an isolate.
     #[test]
     fn the_request_deadline_bounds_the_wait_for_an_isolate() {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let manual = ManualClock::new();
+        let permits = IsolatePermits::new(1);
         let held = permits.acquire().expect("the first permit is free");
         let program = partial("async function main() { console.log('ran'); return 42; }");
-        let request = EvaluationRequest {
-            deadline: deadline_from_now(Duration::from_millis(100)),
-            ..build_request(&program, &[], "run")
-        };
+        let deadline = RoundDeadline::new(manual.clock(), manual.now(), Duration::from_millis(100));
 
         // Do
-        let result = run_typescript_with_permits(request, &permits).unwrap();
+        let result = std::thread::scope(|scope| {
+            let evaluation = scope.spawn(|| evaluate_on_this_thread(&permits, &program, deadline));
+            manual.wait_for_waiter_on::<PermitState>();
+            manual.advance(Duration::from_millis(100));
+            evaluation.join().unwrap()
+        })
+        .unwrap();
 
         // Assert
         let TypeScriptRunResult::CodeResult {
@@ -5480,6 +6412,114 @@ async function main() {
         assert_eq!(permits.live(), 0);
     }
 
+    /// *Prepare*: One evaluation ran with an evaluator on the only isolate
+    /// permit, and another thread then asked for that permit.
+    /// *Do*: Evaluate a second program with the same evaluator, under the
+    /// first one's deadline or under its own.
+    /// *Assert*: Under the same deadline, it runs on the permit the evaluator
+    /// kept, and the other thread gets the permit only when the evaluator
+    /// ends. Under its own deadline, the evaluator gives the permit back and
+    /// waits behind the other thread.
+    #[rstest::rstest]
+    #[case::shared_deadline(true)]
+    #[case::own_deadline(false)]
+    fn an_evaluator_waits_for_an_isolate_once_per_deadline(#[case] shares_deadline: bool) {
+        // Prepare
+        let permits = IsolatePermits::new(1);
+        let program = partial("async function main() { return 42; }");
+        let mut evaluator = Evaluator::using(&permits);
+        let first_request = build_request(&program, &[], "first");
+        let first_deadline = first_request.deadline.clone();
+        let first = evaluator.evaluate(first_request).unwrap();
+        assert!(matches!(first, TypeScriptRunResult::CodeResult { .. }));
+        let other_got_it = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _permit = permits.acquire().expect("the evaluator ends first");
+                other_got_it.store(true, Ordering::SeqCst);
+            });
+            let asked = Instant::now();
+            while permits.state().waiting.is_empty() && !other_got_it.load(Ordering::SeqCst) {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(5),
+                    "the other thread never asked"
+                );
+                std::thread::yield_now();
+            }
+
+            // Do
+            let mut second_request = build_request(&program, &[], "second");
+            if shares_deadline {
+                second_request.deadline = first_deadline;
+            }
+            let second = evaluator.evaluate(second_request).unwrap();
+
+            // Assert
+            let TypeScriptRunResult::CodeResult {
+                result: CodeResult::Success { value },
+                ..
+            } = second
+            else {
+                panic!("expected the program's value, got {second:?}");
+            };
+            assert_eq!(value, json!(42));
+            assert_eq!(other_got_it.load(Ordering::SeqCst), !shares_deadline);
+            drop(evaluator);
+        });
+        assert!(other_got_it.load(Ordering::SeqCst));
+        assert_eq!(permits.live(), 0);
+    }
+
+    /// *Prepare*: An evaluator that ran one program and still holds the only
+    /// isolate permit for that program's deadline, which has since passed.
+    /// *Do*: Evaluate another program under the same deadline.
+    /// *Assert*: It stops with the no-time-left error and creates no isolate,
+    /// though the evaluator holds a permit.
+    #[test]
+    fn a_held_permit_past_its_deadline_runs_no_program() {
+        // Prepare
+        let manual = ManualClock::new();
+        let permits = IsolatePermits::new(1);
+        let mut evaluator = Evaluator::using(&permits);
+        let first_program = partial("async function main() { return 42; }");
+        let first_request = EvaluationRequest {
+            deadline: RoundDeadline::new(manual.clock(), manual.now(), Duration::from_millis(500)),
+            ..build_request(&first_program, &[], "first")
+        };
+        let deadline = first_request.deadline.clone();
+        evaluator.evaluate(first_request).unwrap();
+        assert_eq!(permits.live(), 1);
+        manual.advance(Duration::from_millis(500));
+        let late_program = partial("async function main() { console.log('ran'); return 42; }");
+        let created_before = ISOLATES_CREATED.with(std::cell::Cell::get);
+
+        // Do
+        let late = evaluator
+            .evaluate(EvaluationRequest {
+                deadline,
+                ..build_request(&late_program, &[], "late")
+            })
+            .unwrap();
+
+        // Assert
+        let TypeScriptRunResult::CodeResult {
+            stdout,
+            result: CodeResult::RoundCut { error, cut },
+            ..
+        } = late
+        else {
+            panic!("expected a round cut, got {late:?}");
+        };
+        assert_eq!(cut, RoundCut::NoTimeLeft);
+        assert_eq!(error["name"], "ExecutionTimeoutError");
+        assert!(
+            error["message"].as_str().unwrap().contains("no time left"),
+            "{error}"
+        );
+        assert!(stdout.as_deref().is_none_or(|out| !out.contains("ran")));
+        assert_eq!(ISOLATES_CREATED.with(std::cell::Cell::get), created_before);
+    }
+
     /// *Prepare*: A request whose deadline has already passed, and free
     /// isolate permits.
     /// *Do*: Evaluate a program.
@@ -5488,18 +6528,18 @@ async function main() {
     #[test]
     fn a_request_past_its_deadline_does_not_run() {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_secs(60));
+        let manual = ManualClock::new();
+        let started = manual.now();
+        manual.advance(Duration::from_millis(200));
+        let permits = IsolatePermits::new(1);
         let program = partial("async function main() { console.log('ran'); return 42; }");
         let request = EvaluationRequest {
-            deadline: RoundDeadline::new(
-                Instant::now() - Duration::from_millis(200),
-                Duration::from_millis(100),
-            ),
+            deadline: RoundDeadline::new(manual.clock(), started, Duration::from_millis(100)),
             ..build_request(&program, &[], "run")
         };
 
         // Do
-        let result = run_typescript_with_permits(request, &permits).unwrap();
+        let result = Evaluator::using(&permits).evaluate(request).unwrap();
 
         // Assert
         assert!(
@@ -5561,10 +6601,7 @@ async function main() {
         );
 
         // Do
-        let result = run_typescript_with_timeout(
-            build_request(&memory_exhausting_program, &[], "run"),
-            MEMORY_TEST_TIMEOUT,
-        );
+        let result = evaluate(build_request(&memory_exhausting_program, &[], "run"));
         let subsequent_result = run(
             &partial("async function main() { return 42; }"),
             &[],
@@ -5637,8 +6674,7 @@ async function main() {
         let program = partial(&format!("async function main() {{ {body} }}"));
 
         // Do
-        let result =
-            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
+        let result = evaluate(build_request(&program, &[], "run"));
         let subsequent_result = run(
             &partial("async function main() { return 42; }"),
             &[],
@@ -5731,8 +6767,7 @@ async function main() {
         );
 
         // Do
-        let result =
-            run_typescript_with_timeout(build_request(&program, &[], "run"), MEMORY_TEST_TIMEOUT);
+        let result = evaluate(build_request(&program, &[], "run"));
 
         // Assert
         assert!(
@@ -5756,10 +6791,7 @@ async function main() {
 
         for attempt in 1..=20 {
             // Do
-            let result = run_typescript_with_timeout(
-                build_request(&program, &[], "run"),
-                MEMORY_TEST_TIMEOUT,
-            );
+            let result = evaluate(build_request(&program, &[], "run"));
 
             // Assert
             assert!(
@@ -5778,7 +6810,7 @@ async function main() {
     #[test]
     fn concurrent_programs_never_hold_more_isolates_than_the_limit() {
         // Prepare
-        let permits = IsolatePermits::new(2, Duration::from_secs(10));
+        let permits = IsolatePermits::new(2);
         let program = partial(
             "async function main() { let n = 0; for (let i = 0; i < 2e7; i++) { n += i; } return 1; }",
         );
@@ -5797,7 +6829,7 @@ async function main() {
             let evaluations = (0..6)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
+                        Evaluator::using(&permits).evaluate(build_request(&program, &[], "run"))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5818,7 +6850,7 @@ async function main() {
     #[test]
     fn concurrent_programs_beyond_the_isolate_limit_wait_for_a_permit() {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_secs(10));
+        let permits = IsolatePermits::new(1);
         let program = partial("async function main() { return 42; }");
 
         // Do
@@ -5826,7 +6858,7 @@ async function main() {
             let handles = (0..4)
                 .map(|_| {
                     scope.spawn(|| {
-                        run_typescript_with_permits(build_request(&program, &[], "run"), &permits)
+                        Evaluator::using(&permits).evaluate(build_request(&program, &[], "run"))
                     })
                 })
                 .collect::<Vec<_>>();
@@ -5849,28 +6881,6 @@ async function main() {
         assert_eq!(permits.live(), 0);
     }
 
-    #[test]
-    fn a_program_that_cannot_get_a_permit_in_time_is_rejected_without_running() {
-        // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_millis(50));
-        let held = permits.acquire().expect("the first permit is free");
-        let program = partial("async function main() { return 42; }");
-
-        // Do
-        let result = run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
-        drop(held);
-        let after_release =
-            run_typescript_with_permits(build_request(&program, &[], "run"), &permits);
-
-        // Assert
-        assert_eq!(
-            result.unwrap_err(),
-            "TypeScript execution waited 50ms for an isolate; the process runs at most 1 at once"
-        );
-        assert!(after_release.is_ok());
-        assert_eq!(permits.live(), 0);
-    }
-
     #[rstest::rstest]
     #[case::normal_completion("async function main() { return 42; }", Duration::from_secs(2))]
     #[case::memory_limit(
@@ -5884,7 +6894,7 @@ async function main() {
         #[case] timeout: Duration,
     ) {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+        let permits = IsolatePermits::new(1);
         let program = partial(source);
 
         // Do
@@ -5892,30 +6902,27 @@ async function main() {
             deadline: deadline_from_now(timeout),
             ..build_request(&program, &[], "run")
         };
-        let _ = run_typescript_with_permits(request, &permits);
+        let _ = Evaluator::using(&permits).evaluate(request);
 
         // Assert
         assert_eq!(permits.live(), 0);
-        assert!(permits.acquire().is_ok());
+        assert!(permits.acquire().is_some());
     }
 
     #[test]
     fn a_program_stopped_at_its_time_budget_returns_its_isolate_permit() {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+        let permits = IsolatePermits::new(1);
         let source = "async function main() { await tools.test.echo({}); while (true) { try { Date.now(); } catch (_) {} } }";
         let first = pending(run(&partial(source), &[tool("echo")], "run"));
         let resolved = resolve_all(first, &[json!({"ok": true})]);
         let budget_error = json!({"name": "ProgramBudgetExceeded", "message": "stopped"});
 
         // Do
-        let result = run_typescript_with_permits(
-            EvaluationRequest {
-                budget_error: Some(budget_error.clone()),
-                ..build_request(&resolved, &[tool("echo")], "run")
-            },
-            &permits,
-        );
+        let result = Evaluator::using(&permits).evaluate(EvaluationRequest {
+            budget_error: Some(budget_error.clone()),
+            ..build_request(&resolved, &[tool("echo")], "run")
+        });
 
         // Assert
         assert!(matches!(
@@ -5931,7 +6938,7 @@ async function main() {
     #[test]
     fn a_panic_while_holding_a_permit_returns_it() {
         // Prepare
-        let permits = IsolatePermits::new(1, Duration::from_millis(50));
+        let permits = IsolatePermits::new(1);
 
         // Do
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5942,7 +6949,7 @@ async function main() {
         // Assert
         assert!(panicked.is_err());
         assert_eq!(permits.live(), 0);
-        assert!(permits.acquire().is_ok());
+        assert!(permits.acquire().is_some());
     }
 
     #[test]
@@ -5957,7 +6964,7 @@ async function main() {
             isolate_handle: isolate_handle.clone(),
         };
         let mut isolate = HeapLimitedIsolate::new(isolate, &heap_limit_monitor);
-        let _watchdog = ExecutionWatchdog::start(isolate_handle, MEMORY_TEST_TIMEOUT);
+        let _watchdog = ExecutionWatchdog::start(isolate_handle, deadline_that_never_passes());
         let recorded = (0..2048)
             .map(|index| format!("\"item-{index}\": \"{}\"", "x".repeat(4096)))
             .collect::<Vec<_>>()
@@ -5967,7 +6974,7 @@ async function main() {
         );
 
         // Do
-        let _ = execute(isolate.isolate_mut(), &memory_exhausting_source);
+        let _ = execute(isolate.isolate_mut(), &memory_exhausting_source, None);
         let heap_limit_reached = isolate.limit_reached();
         drop(isolate);
 
@@ -5995,9 +7002,10 @@ async function main() {
             paused,
             &[json!({ "text": "x".repeat(MAX_SOURCE_BYTES - 64 * 1024) })],
         );
+        let request = build_request(&replay, &tools, "fetch");
         let source = build_source(
-            &replay,
-            &build_request(&replay, &tools, "fetch"),
+            &RoundStart::of(&request),
+            &request,
             &transpile(&replay.code).unwrap(),
         )
         .unwrap();
@@ -6007,11 +7015,8 @@ async function main() {
         );
 
         // Do
-        let result = run_typescript_with_timeout(
-            build_request(&replay, &tools, "fetch"),
-            MEMORY_TEST_TIMEOUT,
-        )
-        .expect("TypeScript host execution should succeed");
+        let result = evaluate(build_request(&replay, &tools, "fetch"))
+            .expect("TypeScript host execution should succeed");
 
         // Assert
         assert!(

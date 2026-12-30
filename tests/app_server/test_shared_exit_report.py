@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import sys
 from typing import Any, cast
 
 import pytest
@@ -22,8 +23,11 @@ from vibe.app_server._org_config_service import OrgConfigService
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._shared_exit_report import (
     SHARED_SERVER_DONE,
+    LoopHealthSnapshot,
     SessionLoad,
     SharedExitTelemetry,
+    footprint_mib,
+    live_session_count,
     resident_mib,
 )
 from vibe.app_server._shared_server import telemetry_allowed_at_start
@@ -92,6 +96,21 @@ def test_the_load_keeps_the_peaks_of_open_and_working_sessions() -> None:
     assert (load.peak_sessions, load.peak_working_sessions) == (3, 2)
 
 
+def test_live_session_count_counts_each_open_or_parked_session_once() -> None:
+    working, idle = _Root(has_turn_work=True), _Root(has_turn_work=False)
+    sessions = _Sessions(
+        [_Channel(working), _Channel(idle), _Channel(None)],
+        parked={"left": _Parked(_Root(has_turn_work=True))},
+    )
+
+    assert live_session_count(_as_open_sessions(sessions)) == 3
+
+    sessions.open_channels = []
+    sessions.parked = {}
+
+    assert live_session_count(_as_open_sessions(sessions)) == 0
+
+
 @pytest.mark.asyncio
 async def test_the_load_is_sampled_as_each_session_opens() -> None:
     sessions = _Sessions([])
@@ -126,6 +145,74 @@ def test_the_resident_memory_is_read() -> None:
 
     assert mib is not None
     assert mib > 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no footprint read on Windows")
+@pytest.mark.usefixtures("host_platform")
+def test_the_footprint_is_read() -> None:
+    mib = footprint_mib()
+
+    assert mib is not None
+    assert mib > 0
+
+
+@pytest.mark.parametrize(
+    ("platform", "reader", "error"),
+    [
+        ("linux", "_linux_footprint_mib", IndexError("VmSwap with no value")),
+        ("darwin", "_darwin_footprint_mib", AttributeError("proc_pid_rusage")),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_footprint_read_that_fails_is_reported_as_unknown(
+    monkeypatch: pytest.MonkeyPatch, platform: str, reader: str, error: Exception
+) -> None:
+    def failing_read() -> int:
+        raise error
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(_shared_exit_report, reader, failing_read)
+    client = _RecordingClient()
+
+    async def telemetry_client(_services: ProcessServices) -> _RecordingClient:
+        return client
+
+    monkeypatch.setattr(_shared_exit_report, "_telemetry_client", telemetry_client)
+    telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0)
+
+    report = await telemetry.report("idle", peak_clients=1, sessions_created=1)
+    await telemetry.send(report, _services(), allowed_at_start=True)
+    await telemetry.flush()
+
+    [(_, properties)] = client.events
+    assert properties["footprint_mib_at_exit"] is None
+
+
+def test_resident_mib_on_macos_reads_proc_pidinfo_without_forking_a_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+
+    def _must_not_fork(*_a: object, **_k: object) -> None:
+        raise AssertionError("resident_mib() must not fork a subprocess on macOS")
+
+    monkeypatch.setattr(subprocess, "run", _must_not_fork)
+    monkeypatch.setattr(
+        _shared_exit_report, "_macos_resident_bytes", lambda pid: 14286848
+    )
+
+    assert resident_mib() == 13
+
+
+def test_resident_mib_on_macos_is_none_when_proc_pidinfo_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(_shared_exit_report, "_macos_resident_bytes", lambda pid: None)
+
+    assert resident_mib() is None
 
 
 class _RecordingClient:
@@ -172,8 +259,121 @@ async def test_the_exit_is_reported_once_with_counts_only(
         "peak_working_sessions": 2,
         "sessions_created": 9,
         "rss_mib_at_exit": report.rss_mib_at_exit,
+        "footprint_mib_at_exit": report.footprint_mib_at_exit,
+        "loop_lag_p50_ms": 0.0,
+        "loop_lag_p99_ms": 0.0,
+        "loop_lag_max_ms": 0.0,
+        "slow_callback_count": 0,
+        "peak_rss_mib": None,
+        "loop_lag_sample_count": 0,
+        "loop_lag_histogram_ms": {},
+        "posix_spawn_refused": report.posix_spawn_refused,
+        "spawn_executor_peak_queue": report.spawn_executor_peak_queue,
+        "reap_executor_peak_queue": report.reap_executor_peak_queue,
+        "captured_executor_peak_queue": report.captured_executor_peak_queue,
+        "spawn_executor_rejected": report.spawn_executor_rejected,
+        "reap_executor_rejected": report.reap_executor_rejected,
+        "captured_executor_rejected": report.captured_executor_rejected,
     }
     assert client.closed
+
+
+@pytest.mark.asyncio
+async def test_the_exit_report_records_posix_spawn_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibe.utils import _posix_spawn as posix_spawn
+
+    posix_spawn.reset_posix_spawn_refused()
+    try:
+        posix_spawn.mark_posix_spawn_refused("test-refusal")
+        telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0)
+        report = await telemetry.report("idle", peak_clients=0, sessions_created=0)
+        assert report.posix_spawn_refused is True
+        assert report.properties()["posix_spawn_refused"] is True
+    finally:
+        posix_spawn.reset_posix_spawn_refused()
+
+
+@pytest.mark.asyncio
+async def test_the_exit_report_records_each_concerns_queue_and_rejections() -> None:
+    """Finds the per-concern (spawn/reap/captured) queue depth and rejection
+    count ``executor_snapshots``/``executor_rejected_counts`` already track,
+    not only ``spawn``'s, which the report carried before this test.
+    """
+    from vibe.utils import _posix_spawn as posix_spawn
+
+    posix_spawn.reset_executors()
+    try:
+        posix_spawn.configure_executors(
+            spawn_workers=1,
+            spawn_max_queue=0,
+            reap_workers=1,
+            reap_max_queue=0,
+            captured_workers=1,
+            captured_max_queue=0,
+        )
+        for concern in ("spawn", "reap", "captured"):
+            with pytest.raises(posix_spawn.PosixSpawnBackpressureError):
+                posix_spawn.submit_to_executor(concern, lambda: None)
+
+        telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0)
+        report = await telemetry.report("idle", peak_clients=0, sessions_created=0)
+
+        assert report.spawn_executor_rejected == 1
+        assert report.reap_executor_rejected == 1
+        assert report.captured_executor_rejected == 1
+        for field_name in (
+            "spawn_executor_peak_queue",
+            "reap_executor_peak_queue",
+            "captured_executor_peak_queue",
+        ):
+            assert report.properties()[field_name] == getattr(report, field_name)
+    finally:
+        posix_spawn.reset_executors()
+
+
+@pytest.mark.asyncio
+async def test_the_report_carries_the_loop_health_snapshot_when_given_one() -> None:
+    telemetry = SharedExitTelemetry(SessionLoad(), started_at=0.0, clock=lambda: 1.0)
+    snapshot = LoopHealthSnapshot(
+        lag_p50_ms=1.5,
+        lag_p99_ms=42.0,
+        lag_max_ms=5000.0,
+        slow_callback_count=3,
+        peak_rss_mib=4096,
+        lag_sample_count=513,
+        lag_histogram_ms={"le_10ms": 512, "le_5000ms": 1},
+    )
+
+    report = await telemetry.report(
+        "idle", peak_clients=0, sessions_created=0, loop_health=snapshot
+    )
+
+    assert report.properties() == {
+        "reason": "idle",
+        "uptime_s": 1,
+        "peak_clients": 0,
+        "peak_sessions": 0,
+        "peak_working_sessions": 0,
+        "sessions_created": 0,
+        "rss_mib_at_exit": report.rss_mib_at_exit,
+        "footprint_mib_at_exit": report.footprint_mib_at_exit,
+        "loop_lag_p50_ms": 1.5,
+        "loop_lag_p99_ms": 42.0,
+        "loop_lag_max_ms": 5000.0,
+        "slow_callback_count": 3,
+        "peak_rss_mib": 4096,
+        "loop_lag_sample_count": 513,
+        "loop_lag_histogram_ms": {"le_10ms": 512, "le_5000ms": 1},
+        "posix_spawn_refused": report.posix_spawn_refused,
+        "spawn_executor_peak_queue": report.spawn_executor_peak_queue,
+        "reap_executor_peak_queue": report.reap_executor_peak_queue,
+        "captured_executor_peak_queue": report.captured_executor_peak_queue,
+        "spawn_executor_rejected": report.spawn_executor_rejected,
+        "reap_executor_rejected": report.reap_executor_rejected,
+        "captured_executor_rejected": report.captured_executor_rejected,
+    }
 
 
 @pytest.mark.asyncio

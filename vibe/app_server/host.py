@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
+from vibe.app_server._execution import log_failure, run_to_the_end
 from vibe.app_server._model import validate_wire
 from vibe.app_server._setup_oidc import (
     OidcAttemptParams,
@@ -60,8 +61,10 @@ class AppServerHost:
         *,
         resume_session_id: str | None = None,
         continue_session: bool = False,
+        interrupt_left_turn: bool = False,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        close_server: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if resume_session_id is not None and continue_session:
             raise ValueError("Cannot resume a specific session and continue the latest")
@@ -71,12 +74,14 @@ class AppServerHost:
         self._session_options = session_options
         self._resume_session_id = resume_session_id
         self._continue_session = continue_session
+        self._interrupt_left_turn = interrupt_left_turn
         self._client_tool_handler = client_tool_handler
         self._client_factory = client_factory
+        self._close_server = close_server
         self._transferred = False
 
     @classmethod
-    async def connect(
+    async def connect(  # noqa: PLR0913 - keyword-only session options and lifecycle hooks
         cls,
         client: AppServerClient,
         *,
@@ -85,8 +90,10 @@ class AppServerHost:
         session_options: SessionOptions | None = None,
         resume_session_id: str | None = None,
         continue_session: bool = False,
+        interrupt_left_turn: bool = False,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        close_server: Callable[[], Awaitable[None]] | None = None,
         environment: ConnectionEnvironment | None = None,
     ) -> AppServerHost:
         try:
@@ -94,7 +101,18 @@ class AppServerHost:
             await client.initialize(client_info, capabilities, environment=environment)
             await client.notify("initialized")
         except BaseException:
-            await client.close()
+
+            async def _cleanup() -> None:
+                try:
+                    await client.close()
+                finally:
+                    if close_server is not None:
+                        await close_server()
+
+            await run_to_the_end(
+                log_failure(_cleanup(), "close app-server client after connect failed"),
+                reraise_cancelled=False,
+            )
             raise
         return cls(
             client,
@@ -103,8 +121,10 @@ class AppServerHost:
             session_options or SessionOptions(),
             resume_session_id=resume_session_id,
             continue_session=continue_session,
+            interrupt_left_turn=interrupt_left_turn,
             client_tool_handler=client_tool_handler,
             client_factory=client_factory,
+            close_server=close_server,
         )
 
     @property
@@ -112,15 +132,23 @@ class AppServerHost:
         return self._session_options.cwd
 
     async def open_session(self) -> AppServerSession:
-        return await self._open_session(self._resume_session_id, self._continue_session)
+        return await self._open_session(
+            self._resume_session_id,
+            self._continue_session,
+            interrupt_left_turn=self._interrupt_left_turn,
+        )
 
     async def start_session(self) -> AppServerSession:
         # Backs the --resume picker; the throwaway session must not emit
         # new-session telemetry since it is discarded on resume.
         return await self._open_session(None, False, session_kind=SessionKind.EPHEMERAL)
 
-    async def resume_session(self, session_id: str) -> AppServerSession:
-        return await self._open_session(session_id, False)
+    async def resume_session(
+        self, session_id: str, *, interrupt_left_turn: bool = False
+    ) -> AppServerSession:
+        return await self._open_session(
+            session_id, False, interrupt_left_turn=interrupt_left_turn
+        )
 
     async def continue_session(self) -> AppServerSession:
         return await self._open_session(None, True)
@@ -130,6 +158,7 @@ class AppServerHost:
         resume_session_id: str | None,
         continue_session: bool,
         *,
+        interrupt_left_turn: bool = False,
         session_kind: SessionKind = SessionKind.NORMAL,
     ) -> AppServerSession:
         from vibe.app_server.session import AppServerSession
@@ -143,9 +172,11 @@ class AppServerHost:
             session_options=self._session_options,
             resume_session_id=resume_session_id,
             continue_session=continue_session,
+            interrupt_left_turn=interrupt_left_turn,
             session_kind=session_kind,
             client_tool_handler=self._client_tool_handler,
             client_factory=self._client_factory,
+            close_server=self._close_server,
         )
         self._transferred = True
         return session
@@ -318,7 +349,11 @@ class AppServerHost:
     async def close(self) -> None:
         if self._transferred:
             return
-        await self._client.close()
+        try:
+            await self._client.close()
+        finally:
+            if self._close_server is not None:
+                await self._close_server()
 
     def _require_host(self) -> None:
         if self._transferred:

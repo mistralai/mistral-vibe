@@ -8,8 +8,8 @@ use super::endpoint::ask_registered;
 use super::hello::{HelloAnswer, HelloFailure, HelloRequest, Intent, SharedSession};
 use super::registry::{lock_state, shared_servers, LockState, SharedServerEntry};
 use super::report::{
-    check_failed, endpoint_closed, not_answering, not_taking_connections, refusal, resume_line,
-    server_name, session_line, too_busy, unreadable_line, FORCE_HINT,
+    check_failed, check_timed_out, endpoint_closed, not_answering, not_taking_connections, now_ms,
+    refusal, resume_line, server_name, session_line, too_busy, unreadable_line, FORCE_HINT,
 };
 use super::status::Scope;
 use super::terminate::{terminate, wait_until_free};
@@ -126,6 +126,15 @@ async fn stop_one(
         )?;
         return Ok(false);
     }
+    if check_timed_out(&answer) {
+        // It answered: `--force` ends only a server that does not.
+        writeln!(
+            out,
+            "{name} took too long to check this CLI (see vibe.log), so it did not stop. Run \
+             `vibe stop` again in a moment."
+        )?;
+        return Ok(false);
+    }
     if !answer.ok {
         writeln!(out, "{name} refused to stop ({}).", refusal(&answer))?;
         return Ok(false);
@@ -169,7 +178,7 @@ async fn ask_or_end(
         Err(failure) => failure,
     };
     if endpoint_closed(&failure) {
-        writeln!(out, "{}", not_taking_connections(entry, &failure))?;
+        writeln!(out, "{}", not_taking_connections(entry, &failure, now_ms()))?;
         if wait_until_free(&entry.lock, timings.exit).await {
             writeln!(out, "{} has exited.", server_name(entry))?;
             return Ok(Asked::Ended(true));

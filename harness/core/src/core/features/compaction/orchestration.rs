@@ -31,7 +31,7 @@ use crate::core::step_protocol::{CandidateDiscardCause, Observation, Outcome, Wa
 use crate::core::tools::resolved::ResolvedTools;
 use crate::core::wire::completion::CompletionCandidate;
 use crate::core::wire::content::ContentBlock;
-use crate::core::wire::message::{Message, StoredMessage};
+use crate::core::wire::message::{Message, StoredMessage, UnknownFields};
 use crate::core::wire::tool::ProtocolError;
 
 pub(crate) fn start_automatic_compaction(
@@ -105,6 +105,7 @@ pub(crate) fn next_turn_compaction_unfit(
     ));
     Ok(plan_compaction(
         messages,
+        None,
         generated_system,
         "",
         compaction_inputs(settings, tools, measurements.correction),
@@ -164,7 +165,7 @@ pub(crate) fn finish_summary_request(
         }
     };
     let next = match resolution {
-        CompactionAttemptResolution::Retry(pending) => SummaryResolution::Retry(pending),
+        CompactionAttemptResolution::Retry(pending) => SummaryResolution::Retry(Box::new(pending)),
         CompactionAttemptResolution::Resolve(resolution) => SummaryResolution::Resolved(resolution),
         CompactionAttemptResolution::Compacted {
             completed,
@@ -194,6 +195,9 @@ pub(crate) fn finish_summary_request(
                     bindings,
                     usage: completed.usage,
                     summary_action_id: completed.action_id,
+                    unknown: UnknownFields::new(),
+                    input_unknown: UnknownFields::new(),
+                    state_unknown: UnknownFields::new(),
                 };
                 CompactionResolution::RunHooks {
                     pending: Box::new(pending),
@@ -214,7 +218,7 @@ pub(crate) fn finish_summary_request(
 }
 
 pub(crate) enum SummaryResolution {
-    Retry(PendingCompaction),
+    Retry(Box<PendingCompaction>),
     Resolved(Box<CompactionResolution>),
 }
 

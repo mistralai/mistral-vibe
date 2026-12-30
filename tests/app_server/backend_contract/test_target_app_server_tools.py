@@ -24,7 +24,7 @@ import pytest_asyncio
 import respx
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig as ApiAgentConfig,
+    AgentHarnessState as ApiAgentHarnessState,
     ToolDefinition as ApiToolDefinition,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.transport import (
@@ -1468,9 +1468,9 @@ class _BusyTargetTransport:
 
     async def request(self, method: str, params: Any, result_type: Any) -> Any:
         if method == "app_server/session/config/read":
-            return result_type(config=ApiAgentConfig())
+            return result_type(config=ApiAgentHarnessState())
         self.writes += 1
-        return result_type(config=ApiAgentConfig(), last_event_id="e1")
+        return result_type(config=ApiAgentHarnessState(), last_event_id="e1")
 
 
 @pytest.mark.asyncio

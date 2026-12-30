@@ -492,6 +492,50 @@ async def test_by_default_a_lost_client_has_its_turn_stopped(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("persistent_sessions")
+@pytest.mark.parametrize("how", ["quit", "crash"])
+@pytest.mark.parametrize("opened_by", ["session/start", "session/resume"])
+async def test_a_session_whose_holder_hangs_up_opens_on_another_connection(
+    how: GoneHow,
+    opened_by: str,
+    model: respx.Route,
+    listening: SharedServerSetup,
+    tmp_path: Path,
+) -> None:
+    model.mock(side_effect=lambda _request: _sse("Done"))
+    async with _shared(listening) as shared:
+        holder = await shared.connect()
+        session_id = await holder.start(tmp_path)
+        await holder.start_turn(session_id)
+        await holder.notification("turn/completed")
+        if opened_by == "session/resume":
+            await holder.client.request("session/stop", {"sessionId": session_id})
+            await holder.client.close()
+            await _until(
+                lambda: not _held(_lease(tmp_path, session_id)), "it is stopped"
+            )
+            holder = await shared.connect()
+            assert (await holder.resume(session_id))["id"] == session_id
+        other = await shared.connect()
+        try:
+            refused = await other.refused("session/resume", {"sessionId": session_id})
+            assert refused.data["reason"] == "held_by_another_connection"
+
+            # Do
+            await holder.go(how)
+
+            # Assert: let go, and the other connection opens it.
+            await _until(
+                lambda: not _held(_lease(tmp_path, session_id)), "the holder lets go"
+            )
+            resumed = await other.resume(session_id)
+            assert (resumed["id"], resumed["status"]["type"]) == (session_id, "idle")
+            assert await _held_by(shared) == {session_id: True}
+        finally:
+            await other.client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("persistent_sessions")
 async def test_a_background_turn_calls_the_model_with_its_clients_key(
     model: respx.Route, listening: SharedServerSetup, tmp_path: Path
 ) -> None:

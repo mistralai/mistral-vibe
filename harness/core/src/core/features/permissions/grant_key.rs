@@ -199,21 +199,36 @@ mod tests {
         assert_ne!(status_key.as_str(), diff_key.as_str());
     }
 
-    /// *Prepare*: One bash command, called with no description and with two different ones.
+    /// *Prepare*: One command, called with no description and with two different ones.
     /// *Do*: Derive the three grant keys and evaluate a denylist that matches the description text.
     /// *Assert*: The keys are equal and the denylist ignores the description, so the
     /// model's description changes neither what a grant covers nor what a rule matches.
-    #[test]
-    fn bash_description_changes_neither_grant_key_nor_rule_match() {
+    #[rstest::rstest]
+    #[case::bash(RuntimeBuiltinToolName::FileSystemBash, "bash")]
+    #[case::process_start(RuntimeBuiltinToolName::ProcessStart, "process_start")]
+    fn description_changes_neither_grant_key_nor_rule_match(
+        #[case] name: RuntimeBuiltinToolName,
+        #[case] invocation_name: &str,
+    ) {
         // Prepare
-        let policy = permission_policy("deny");
-        let bash_call = |arguments: Value| ExternalToolCall {
+        let policy: PermissionPolicy = serde_json::from_value(json!({
+            "default": "deny",
+            "rules": [{
+                "tools": [name.as_str()],
+                "decision": "ask",
+                "allowlist": [],
+                "denylist": ["*rm -rf*"],
+                "sensitive": []
+            }]
+        }))
+        .unwrap();
+        let tool_call = |arguments: Value| ExternalToolCall {
             action_id: "test-action".to_string(),
             call_id: "test-call".to_string(),
             origin: ToolOrigin::TopLevel,
             call: ExternalTool::RuntimeBuiltin {
-                name: RuntimeBuiltinToolName::FileSystemBash,
-                invocation_name: "bash".to_string(),
+                name,
+                invocation_name: invocation_name.to_string(),
                 arguments,
             },
         };
@@ -222,7 +237,7 @@ mod tests {
             json!({"command": "git status", "description": "Check the tree"}),
             json!({"command": "git status", "description": "rm -rf everything"}),
         ]
-        .map(bash_call);
+        .map(tool_call);
 
         // Do
         let keys = calls

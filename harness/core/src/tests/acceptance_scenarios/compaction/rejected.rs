@@ -709,3 +709,148 @@ fn a_rejected_request_after_steering_and_a_reduced_turn_reply_keeps_the_model_co
     // Assert
     runtime.assert_last_model_message_update(&next, "append", &[model_user_text("say hello")]);
 }
+
+/// *Prepare*: A turn started by a `context_input` underwent preflight compaction and its
+/// context input survived either verbatim (zero-reply) or cut in place (zero-reply,
+/// after-reply without a reduced view, or after-reply with a reduced view ahead of it).
+/// *Do*: The session restarts from a checkpoint while the post-compaction request is in
+/// flight, the provider rejects that request, and the user sends another message.
+/// *Assert*: `REJECTED_INPUT_NOTE` replaces the kept or cut context input cleanly (leaving
+/// any preceding reduced view intact).
+#[rstest]
+#[case::zero_reply_verbatim(false, false, false)]
+#[case::zero_reply_cut_in_place(false, true, false)]
+#[case::after_reply_cut_in_place(true, true, false)]
+#[case::after_reply_with_view_cut_in_place(true, true, true)]
+fn a_rejected_context_input_after_compaction_leaves_the_model_context(
+    #[case] has_reply: bool,
+    #[case] oversized: bool,
+    #[case] with_sidecar_context: bool,
+) {
+    // Prepare
+    let rejected_turn_id = "turn-rejected-context-input";
+    let next_turn_id = "turn-after-rejected-context-input";
+    let history = if has_reply {
+        vec![
+            Message::user_text("an earlier request"),
+            assistant_text("an earlier answer"),
+        ]
+    } else if oversized {
+        vec![]
+    } else {
+        vec![Message::user_text(large_text("prior history"))]
+    };
+    let mut runtime = SynchronousRuntime::new_with_history(
+        automatic_compaction_config_with_threshold(20_000),
+        history,
+    );
+    if with_sidecar_context {
+        runtime.apply(context_message("sidecar context before turn input"), idle());
+    }
+    let payload = if oversized {
+        format!(
+            "unreadable context {}\nend of context",
+            "0123456789abcdef".repeat(6_000)
+        )
+    } else {
+        "unreadable context payload".to_string()
+    };
+    let expected_call = if has_reply {
+        compaction_call("automatic", 0, 1)
+    } else {
+        standalone_compaction_call("automatic", 0, 1)
+    };
+    let compaction = runtime
+        .apply(
+            json!({
+                "type": "context_input",
+                "turn_id": rejected_turn_id,
+                "mode": "queue",
+                "content": [{"type": "text", "text": payload}],
+            }),
+            running(rejected_turn_id)
+                .dispatch(expected_call)
+                .observe(json!({
+                    "type": "turn_started",
+                    "turn_id": rejected_turn_id,
+                    "content": [{"type": "text", "text": payload}],
+                    "input_kind": "context",
+                })),
+        )
+        .only_action();
+    let mut expected_resume =
+        running(rejected_turn_id)
+            .dispatch(llm_call(0))
+            .observe(context_compacted(
+                rejected_turn_id,
+                &compaction,
+                "the earlier work",
+            ));
+    if oversized {
+        let reduced_count = if !has_reply {
+            1
+        } else if with_sidecar_context {
+            3
+        } else {
+            2
+        };
+        let view = with_sidecar_context.then_some("clipped");
+        expected_resume = expected_resume.observe(inputs_reduced_with_cuts(
+            rejected_turn_id,
+            reduced_count,
+            view,
+            1,
+        ));
+    }
+    let rejected = runtime
+        .apply(
+            summary_completion(&compaction, "the earlier work"),
+            expected_resume,
+        )
+        .only_action();
+    let rejection = completion_failed(&rejected, "completion_rejected", "unreadable input");
+    let error = rejection["error"].clone();
+
+    // Do
+    runtime.restart_from_checkpoint();
+    apply_agent_completion_failure(&mut runtime, &rejected, rejection, rejected_turn_id, error);
+    let next = runtime
+        .apply(
+            user_message(next_turn_id, "say hello", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "say hello")),
+        )
+        .only_action();
+
+    // Assert
+    let before: Vec<&str> = action_messages(&rejected)
+        .iter()
+        .filter_map(message_text)
+        .collect();
+    let after: Vec<&str> = action_messages(&next)
+        .iter()
+        .filter_map(message_text)
+        .collect();
+    assert!(
+        before
+            .last()
+            .is_some_and(|text| text.starts_with("unreadable context")),
+        "rejected request ends with the context input: {before:?}"
+    );
+    if with_sidecar_context {
+        assert!(
+            before[before.len() - 2].contains("ContextMessage: sidecar context before turn input"),
+            "reduced view sits directly ahead of the cut context input: {before:?}"
+        );
+    }
+    let mut expected = before[..before.len() - 1].to_vec();
+    expected.extend([
+        super::super::turn_lifecycle::REJECTED_INPUT_NOTE,
+        "say hello",
+    ]);
+    assert_eq!(
+        after, expected,
+        "the rejection note replaced the context input"
+    );
+}

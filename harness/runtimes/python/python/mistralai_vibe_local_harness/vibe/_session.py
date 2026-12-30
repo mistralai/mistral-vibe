@@ -100,6 +100,7 @@ from mistralai_vibe_local_harness.session_protocol import (
     TurnQueueUpdatedEvent,
 )
 from mistralai_vibe_local_harness.vibe import _sandbox_helper
+from mistralai_vibe_local_harness.vibe._cancellation import finish_despite_cancellation
 from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorRouteSnapshot,
     ResolvedConnectorCatalog,
@@ -203,6 +204,8 @@ from mistralai_vibe_local_harness.vibe._runtime import (
     is_image_block,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import (
+    ImageLimitRefusal,
+    ImageLimitRefusalSink,
     LocalRuntimeAdapterConfig,
     ProviderRetry,
     SessionConfig,
@@ -482,9 +485,11 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._queue_drain_task: asyncio.Task[None] | None = None
         # Starts of a Turn for input the Runtime admitted while idle.
         self._idle_turn_start_tasks: set[asyncio.Task[None]] = set()
+        self._off_loop_work: set[asyncio.Task[Any]] = set()
         self._waiting_turn_steer_task: asyncio.Task[None] | None = None
         self._on_waiting_turn_steered: Callable[[], None] | None = None
         self._model_wait_wake_source: Callable[[], bool] | None = None
+        self._image_limit_refusal_sink: ImageLimitRefusalSink | None = None
         self._turn_queue_edit_save_receipts: dict[str, _QueuedTurnEditSaveReceipt] = {}
         self._settle_configuration: Callable[[], Awaitable[None]] | None = None
         self._after_recovery: Callable[[], Awaitable[None]] | None = None
@@ -809,6 +814,20 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         Session that owes it a reply, can still end a model wait.
         """
         self._model_wait_wake_source = source
+
+    def configure_image_limit_refusal(self, sink: ImageLimitRefusalSink) -> None:
+        """Register what hears the route's image limit when it refuses an agent
+        request of this Session for holding more images than it takes.
+
+        The Host owns the Session's configuration, so it lowers the limit: the
+        refused Turn fails, and the next one runs under the lower limit.
+        """
+        self._image_limit_refusal_sink = sink
+
+    def _report_image_limit_refusal(self, refusal: ImageLimitRefusal) -> None:
+        sink = self._image_limit_refusal_sink
+        if sink is not None:
+            sink(refusal)
 
     def _model_wait_woken_elsewhere(self) -> bool:
         source = self._model_wait_wake_source
@@ -1948,6 +1967,31 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         """
         async with self._turn_start_lock:
             yield
+
+    async def _run_off_loop[T](
+        self, function: Callable[..., T], *args: object, name: str
+    ) -> T:
+        """Run ``function`` on a worker thread, to its end even when the caller
+        is cancelled.
+
+        Shutdown waits for it first, so nothing it writes outlives the Session:
+        a delete does not remove the Session's folder under it. A shutdown
+        cancelled meanwhile still waits for it and tears the Session down, then
+        raises the cancellation.
+        """
+        if self._closed:
+            raise HarnessSessionBusyError(self._session_id)
+        work = asyncio.create_task(asyncio.to_thread(function, *args), name=name)
+        self._off_loop_work.add(work)
+        work.add_done_callback(self._off_loop_work.discard)
+        return await finish_despite_cancellation(_awaited(work), name=name)
+
+    async def _wait_for_off_loop_work(self) -> None:
+        work = tuple(self._off_loop_work)
+        if work:
+            await finish_despite_cancellation(
+                asyncio.wait(work), name=f"off-loop-work-{self._session_id}"
+            )
 
     async def wait_for_reserved_turn(self) -> None:
         """Wait until any reserved deferred first Turn finishes promoting or ends."""
@@ -4075,6 +4119,11 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._reserved_turn_settled.set()
         self._compaction = None
         errors: list[BaseException] = []
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await self._wait_for_off_loop_work()
+        except asyncio.CancelledError as error:
+            cancelled = error
         try:
             if reserved_task is not None and not reserved_task.done():
                 reserved_task.cancel()
@@ -4148,6 +4197,10 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
         self._event_subscriptions.close()
         self._event_observers.clear()
         self._notice_blind_observers.clear()
+        if cancelled is not None:
+            for error in errors:
+                cancelled.add_note(f"Shutting down also failed: {error!r}")
+            raise cancelled
         if len(errors) == 1:
             raise errors[0]
         if errors:
@@ -5147,6 +5200,11 @@ class UnifiedHarnessSessionBackend:  # noqa: PLR0904 - implements app-server ses
             # Core already announced this failure while settling the drive.
             # A new completedAt is a second ending.
             failed_turn = latest
+        elif self._runtime is not None and self._runtime.turn_has_ended(turn_id):
+            # The command can fail writing the projection after Core ended the
+            # Turn. Recovery publishes that outcome; a synthetic failure here
+            # would permanently give subscribers a different terminal event.
+            return
         elif already_published and isinstance(published, dict):
             failed_turn = FailedPublicTurn.model_validate(published)
         else:
@@ -6090,6 +6148,8 @@ def _check_image_bytes(raw: bytes) -> None:
     _check_image_size(len(raw))
     if _sandbox_helper.is_animated_gif(raw):
         raise ValueError(_sandbox_helper.ANIMATED_GIF_MESSAGE)
+    if _sandbox_helper.is_truncated_png(raw):
+        raise ValueError(_sandbox_helper.TRUNCATED_PNG_MESSAGE)
 
 
 def _unique_callback_id(kind: str, call_id: str) -> str:
@@ -6469,6 +6529,10 @@ def _binding_selects(
             for key in selector.tool_keys
         )
     return True
+
+
+async def _awaited[T](work: asyncio.Task[T]) -> T:
+    return await work
 
 
 __all__ = ["HarnessSessionSubscription", "UnifiedHarnessSessionBackend"]

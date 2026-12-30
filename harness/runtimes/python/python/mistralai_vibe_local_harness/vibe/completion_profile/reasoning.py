@@ -233,6 +233,30 @@ def takes_reasoning_input(
     )
 
 
+def takes_signed_reasoning_input(
+    wire: WireFormat,
+    configured: ReasoningSetting | None,
+    support: ReasoningSupport | None,
+    requested: RequestReasoning | None = None,
+    *,
+    signed_thinking_blocks: bool = False,
+) -> bool:
+    """Whether a request may carry signed thinking metadata back.
+
+    Only Mistral-wire models whose compiled profile marks ``signed_thinking_blocks``
+    accept ``ThinkChunk.signature``, and only while reasoning is active for the
+    request (never when the resolved setting is ``None`` or ``off``).
+    """
+    if wire is not WireFormat.MISTRAL or not signed_thinking_blocks:
+        return False
+    if not takes_reasoning_input(wire, configured, support, requested):
+        return False
+    return request_reasoning(wire, configured, support, requested) not in (
+        None,
+        REASONING_OFF,
+    )
+
+
 def _lowest_reasoning(
     wire: WireFormat,
     configured: ReasoningSetting | None,

@@ -103,6 +103,48 @@ async def test_the_agent_moves_its_session_to_a_project_when_its_turn_ends(
         await connection.host.close()
 
 
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_session_opened_like_the_cli_in_a_project_subfolder_carries_the_project(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    tmp_path: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A local project on `repo`.
+    *Do*: Open a session in `repo/sub` with only a cwd, as the CLI does, and run a turn.
+    *Assert*: The session is stamped with the project, with no listing in between.
+    """
+    # Prepare
+    folder = (tmp_path / "repo").resolve()
+    subfolder = folder / "sub"
+    subfolder.mkdir(parents=True)
+    project = LocalProjectStore().create(name="repo", root_path=folder)
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("done")
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(subfolder)),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    try:
+        session = await connection.host.open_session()
+
+        # Do
+        _ = [event async for event in session.act("hi")]
+
+        # Assert
+        async with asyncio.timeout(5):
+            while session.state.session.project is None:
+                await asyncio.sleep(0.01)
+        assert session.state.session.project == PublicSessionProject(
+            kind="local", id=project.id
+        )
+    finally:
+        await connection.host.close()
+
+
 async def _connect(scratch: Path, process_services: ProcessServices):
     return await connect_backend_contract_host(
         session_options=SessionOptions(

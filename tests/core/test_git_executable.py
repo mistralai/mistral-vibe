@@ -335,22 +335,32 @@ def test_session_git_skips_the_project_and_the_client_folder(
         assert session_git_executable(cwd=project) == str(trusted_git.resolve())
 
 
-def test_process_git_override_wins_and_a_client_override_is_ignored(
+def test_a_client_override_wins_for_its_own_sessions_under_the_process_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A shared server's launch drops the variable, so a client whose git is
+    # off its PATH names it itself; it never reaches another client's sessions.
     project = tmp_path / "project"
     project.mkdir()
-    client_git = _make_executable(tmp_path / "client-bin" / _git_name())
+    path_git = _make_executable(tmp_path / "client-bin" / _git_name())
     portable_git = _make_executable(tmp_path / "portable" / _git_name())
-    other_git = _make_executable(tmp_path / "other" / _git_name())
-    client = _client(
-        str(client_git.parent), project, GIT_PYTHON_GIT_EXECUTABLE=str(other_git)
+    client_git = _make_executable(tmp_path / "client-portable" / _git_name())
+    monkeypatch.delenv("GIT_PYTHON_GIT_EXECUTABLE", raising=False)
+    with_override = _client(
+        str(path_git.parent), project, GIT_PYTHON_GIT_EXECUTABLE=str(client_git)
     )
+    without_override = _client(str(path_git.parent), project)
 
-    with using_session_environment(client):
+    with using_session_environment(with_override):
         assert session_git_executable(cwd=project) == str(client_git.resolve())
+    with using_session_environment(without_override):
+        assert session_git_executable(cwd=project) == str(path_git.resolve())
+    with using_session_environment(
+        _client(str(path_git.parent), project, GIT_PYTHON_GIT_EXECUTABLE="git")
+    ):
+        assert session_git_executable(cwd=project) is None
     monkeypatch.setenv("GIT_PYTHON_GIT_EXECUTABLE", str(portable_git))
-    with using_session_environment(client):
+    with using_session_environment(with_override):
         assert session_git_executable(cwd=project) == str(portable_git.resolve())
 
 

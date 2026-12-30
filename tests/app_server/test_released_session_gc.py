@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import contextlib
 import gc
 from pathlib import Path
@@ -14,7 +14,10 @@ import pytest
 from vibe.app_server import _open_sessions
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._process_services import ProcessServices
-from vibe.app_server._released_session_gc import ReleasedSessionCollector
+from vibe.app_server._released_session_gc import (
+    ForcedCollection,
+    ReleasedSessionCollector,
+)
 from vibe.app_server._runtime import (
     HarnessProcess,
     HarnessServer,
@@ -26,12 +29,21 @@ from vibe.app_server.transport import JsonRpcTransport, memory_transport_pair
 
 
 class _Collections:
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.at: list[float] = []
+        self._clock = clock
 
     def __call__(self) -> int:
-        self.at.append(time.monotonic())
+        self.at.append(self._clock())
         return 0
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 class _Channel:
@@ -58,6 +70,28 @@ def _collector(
         retry_s=retry_s,
     )
     return OpenSessions(), collector
+
+
+def _on_fake_time(
+    clock: _Clock, collections: _Collections
+) -> tuple[OpenSessions, ReleasedSessionCollector]:
+    """Every timer fires on the next loop iteration; ``clock`` is the time it
+    sees.
+    """
+    collector = ReleasedSessionCollector(
+        collect=collections,
+        clock=clock,
+        quiet_s=0.0,
+        max_wait_s=0.0,
+        min_interval_s=0.0,
+        retry_s=0.0,
+    )
+    return OpenSessions(), collector
+
+
+async def _let_timers_run() -> None:
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 def _close_channel(sessions: OpenSessions) -> None:
@@ -115,6 +149,110 @@ async def test_it_waits_while_a_turn_runs_anywhere() -> None:
 
     assert collected_during_turn == 0
     assert len(collections.at) == 1
+    collector.close()
+
+
+@pytest.mark.asyncio
+async def test_without_forcing_it_never_collects_during_a_turn() -> None:
+    clock = _Clock()
+    collections = _Collections(clock)
+    sessions, collector = _on_fake_time(clock, collections)
+    collector.start(sessions, runs_turn=lambda: True)
+
+    _close_channel(sessions)
+    for now in (60.0, 600.0, 6000.0):
+        clock.now = now
+        await _let_timers_run()
+
+    assert collections.at == []
+    collector.close()
+
+
+@pytest.mark.asyncio
+async def test_it_collects_during_a_turn_once_released_sessions_waited_too_long() -> (
+    None
+):
+    """A shared server almost always runs some turn: waiting for none, the
+    collection never ran and the garbage of every closed session piled up
+    (VIBE-7853).
+    """
+    clock = _Clock()
+    collections = _Collections(clock)
+    sessions, collector = _on_fake_time(clock, collections)
+    collector.start(
+        sessions,
+        runs_turn=lambda: True,
+        forced=ForcedCollection(after_s=60.0, min_releases=1),
+    )
+
+    _close_channel(sessions)
+    clock.now = 59.9
+    await _let_timers_run()
+    collected_early = list(collections.at)
+    clock.now = 60.0
+    await _let_timers_run()
+
+    assert collected_early == []
+    assert collections.at == [60.0]
+    _close_channel(sessions)
+    await _let_timers_run()
+    assert collections.at == [60.0]
+    collector.close()
+
+
+@pytest.mark.asyncio
+async def test_closes_that_keep_coming_during_a_turn_do_not_put_off_the_forced_collection() -> (
+    None
+):
+    """The busy-server pattern: the wait counts from the first release since
+    the last collection, not from the latest.
+    """
+    clock = _Clock()
+    collections = _Collections(clock)
+    sessions, collector = _on_fake_time(clock, collections)
+    collector.start(
+        sessions,
+        runs_turn=lambda: True,
+        forced=ForcedCollection(after_s=60.0, min_releases=1),
+    )
+
+    for second in range(125):
+        clock.now = float(second)
+        if second <= 90:
+            _close_channel(sessions)
+        await _let_timers_run()
+
+    assert collections.at == [60.0, 121.0]
+    collector.close()
+
+
+@pytest.mark.asyncio
+async def test_a_forced_collection_waits_for_enough_releases() -> None:
+    """Its pause grows with the live heap, not with what it frees: a channel
+    closed now and then is not worth one.
+    """
+    clock = _Clock()
+    collections = _Collections(clock)
+    sessions, collector = _on_fake_time(clock, collections)
+    collector.start(
+        sessions,
+        runs_turn=lambda: True,
+        forced=ForcedCollection(after_s=60.0, min_releases=3),
+    )
+
+    for now in (0.0, 100.0):
+        clock.now = now
+        _close_channel(sessions)
+        await _let_timers_run()
+    clock.now = 200.0
+    await _let_timers_run()
+    collected_with_two = list(collections.at)
+    clock.now = 250.0
+    _close_channel(sessions)
+    await _let_timers_run()
+
+    assert collected_with_two == []
+    assert collections.at == [250.0]
     collector.close()
 
 

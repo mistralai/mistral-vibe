@@ -34,7 +34,7 @@ pub(super) fn push_queue_header(lines: &mut LinkedLines, width: u16, queue: supe
         queue.paused,
         queue.hints,
     ));
-    push_separator(lines, width);
+    push_separator(lines);
 }
 
 /// One queue header row: the orange marker, the bold-italic label, the note, then the widest key list that fits `width`.
@@ -89,11 +89,24 @@ pub(in crate::ui::transcript) fn queue_header_line(
     Line::from(spans)
 }
 
-pub(super) fn push_separator(lines: &mut LinkedLines, width: u16) {
-    lines.push(Line::from(Span::styled(
-        "─".repeat(width.max(1) as usize),
-        theme::muted_style(),
-    )));
+/// The blank row closing a user message: a gap a copy skips, which the pinned prompt keeps as its separator.
+pub(super) fn push_separator(lines: &mut LinkedLines) {
+    lines.push_gap();
+}
+
+/// Paint the band behind every row from `from`, padded to `width`.
+pub(super) fn apply_band(lines: &mut LinkedLines, from: usize, width: u16) {
+    let band = theme::user::band_bg();
+    for line in lines.lines_mut().iter_mut().skip(from) {
+        for span in &mut line.spans {
+            span.style = span.style.bg(band);
+        }
+        let pad = usize::from(width).saturating_sub(line.width());
+        if pad > 0 {
+            line.spans
+                .push(Span::styled(" ".repeat(pad), Style::default().bg(band)));
+        }
+    }
 }
 
 /// The per-entry state a user prompt renders with.
@@ -188,12 +201,14 @@ pub(super) fn push_user(
     let padded = selected && !pending;
     let content_width = width.saturating_sub(2) as usize;
     if let Some(fired) = fired_loop {
+        let band_from = lines.len();
         let text = super::message_text(message);
         let styles = (prompt, content);
         let prompt = (text.as_str(), loop_hook_rows(hook_lines, width));
         push_loop_prompt(lines, prompt, fired, expanded, styles, content_width);
+        apply_band(lines, band_from, width);
         if !pending && !followed_by_user {
-            push_separator(lines, width);
+            push_separator(lines);
         }
         return;
     }
@@ -203,6 +218,7 @@ pub(super) fn push_user(
     };
     let styles = (prompt, content);
     let paste = Some((entry_id, pastes)).filter(|(id, _)| !id.is_empty());
+    let band_from = lines.len();
     let collapsed = user_text::push(
         lines,
         message,
@@ -256,8 +272,9 @@ pub(super) fn push_user(
         }
     }
     lines.append(hook_rows(hook_lines, width));
+    apply_band(lines, band_from, width);
     if !pending && !followed_by_user && !steer {
-        push_separator(lines, width);
+        push_separator(lines);
     }
 }
 

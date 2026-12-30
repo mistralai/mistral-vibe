@@ -129,6 +129,8 @@ pub struct Client {
     cli_auth_mechanism: AtomicU8,
     /// The `!` shell's quoting syntax from `initialize`: 0 unnamed, else `ShellSyntax`.
     shell_syntax: AtomicU8,
+    /// The `reason` of the `server/closing` the reader got, before the end of stream.
+    closing: super::reader::Closing,
 }
 
 /// How to launch the backend; defaults to `uv run --quiet --python
@@ -193,11 +195,25 @@ impl Client {
         mpsc::Receiver<Notification>,
         watch::Receiver<bool>,
     )> {
+        Self::spawn_with_env(launch, &[]).await
+    }
+
+    /// `spawn`, with `extra` added to the child's environment.
+    pub async fn spawn_with_env(
+        launch: Launch,
+        extra: &[(&str, &str)],
+    ) -> Result<(
+        Client,
+        ChildHandle,
+        mpsc::Receiver<Notification>,
+        watch::Receiver<bool>,
+    )> {
         use crate::observability::sentry::{dsn, CRASH_REPORT_DSN_ENV};
         let dsn = dsn();
         let env: Vec<_> = dsn
             .iter()
             .map(|dsn| (CRASH_REPORT_DSN_ENV, dsn.as_str()))
+            .chain(extra.iter().copied())
             .collect();
         let (child, stdin, stdout) = ChildHandle::launch(&launch, &[], &env)?;
         let (to_writer, writer_rx) = mpsc::unbounded_channel::<Option<String>>();
@@ -294,5 +310,32 @@ impl Client {
     pub async fn close_stdin(&self) {
         self.shutdown_requested.store(true, Ordering::Relaxed);
         let _ = self.to_writer.send(None);
+    }
+
+    pub fn close_on_drop(&self) -> ClosesOnDrop {
+        ClosesOnDrop {
+            to_writer: Some(self.to_writer.clone()),
+            shutdown_requested: Arc::clone(&self.shutdown_requested),
+        }
+    }
+}
+
+pub struct ClosesOnDrop {
+    to_writer: Option<mpsc::UnboundedSender<Option<String>>>,
+    shutdown_requested: Arc<AtomicBool>,
+}
+
+impl ClosesOnDrop {
+    pub fn keep(mut self) {
+        self.to_writer = None;
+    }
+}
+
+impl Drop for ClosesOnDrop {
+    fn drop(&mut self) {
+        if let Some(to_writer) = self.to_writer.take() {
+            self.shutdown_requested.store(true, Ordering::Relaxed);
+            let _ = to_writer.send(None);
+        }
     }
 }

@@ -10,6 +10,7 @@ pub mod oklab;
 pub mod on_bg;
 mod registry;
 pub(crate) mod syntax;
+pub mod user;
 
 pub use context::{context_buffer, context_palette, context_track};
 pub use fixed::{LOADING_GRADIENT, ORANGE};
@@ -171,9 +172,10 @@ pub fn block_cursor_bg() -> Color {
 pub fn block_cursor_fg() -> Color {
     active().block_cursor_fg
 }
-/// OptionList hover over `base`: contrast text at 10%, `$ansi-background` on ANSI themes (Textual shows none on ansi-dark).
+/// OptionList hover over `base`: contrast text at 10%, `$ansi-background` on ANSI themes (Textual shows none on ansi-dark), bright black over a base already in it.
 pub fn block_hover_bg(base: Color) -> Color {
     match is_ansi() {
+        true if base == ansi_background() => Color::DarkGray,
         true => ansi_background(),
         false => blend(base, auto_contrast(), 0.1),
     }

@@ -193,13 +193,22 @@ fn a_typed_prompt_takes_ctrl_c_so_only_esc_interrupts() {
         [("Ctrl+C", "interrupt")],
         "Esc undocks the plan panel first"
     );
-    app.session.shell_operation_id = Some("op".into());
+    app.session
+        .shell_operations
+        .push(crate::commands::shell::ShellOperation::new("op"));
+    assert_eq!(
+        running(&app),
+        [("Ctrl+C", "interrupt")],
+        "a shell command beside a turn leaves Esc to the panel and the turn"
+    );
+    let turn = std::mem::replace(&mut app.session.status, Status::Ready);
     assert_eq!(
         running(&app),
         [("Esc/Ctrl+C", "interrupt")],
         "a shell command takes Esc before the panel"
     );
-    app.session.shell_operation_id = None;
+    app.session.status = turn;
+    app.session.shell_operations.clear();
     app.todo_sidebar.open = false;
     app.voice.transcribe_state = crate::voice::TranscribeState::Recording;
     assert!(running(&app).is_empty(), "recording takes both keys");

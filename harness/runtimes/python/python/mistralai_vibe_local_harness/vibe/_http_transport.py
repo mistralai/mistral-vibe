@@ -15,7 +15,7 @@ import ssl
 import threading
 import time
 from typing import TypedDict, Unpack
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from urllib.request import getproxies, getproxies_environment
 
 import httpx2
@@ -47,6 +47,44 @@ def env_proxy_transport(
         part.strip() for part in proxy_info.get("no", "").split(",") if part.strip()
     )
     return _EnvProxyTransport(routes, no_proxy, **options)
+
+
+def egress_proxy_transport(
+    *, proxy_url: str, **options: Unpack[TransportOptions]
+) -> httpx2.AsyncBaseTransport:
+    """A transport that sends every request through the egress proxy ``proxy_url``.
+
+    It reads no proxy variable of the environment and has no direct route: a
+    ``NO_PROXY`` rule or a scheme the proxy does not route never connects straight
+    to the server. Pass the TLS context in ``verify``, as the transport reads no
+    ``SSL_CERT_FILE`` itself.
+    """
+    return httpx2.AsyncHTTPTransport(
+        proxy=checked_egress_proxy_url(proxy_url), trust_env=False, **options
+    )
+
+
+def checked_egress_proxy_url(proxy_url: str) -> str:
+    """``proxy_url`` when it names an ``http`` or ``https`` proxy host, else ValueError."""
+    try:
+        parts = urlsplit(proxy_url)
+        names_a_proxy = (
+            parts.scheme in _EGRESS_PROXY_SCHEMES
+            and bool(parts.hostname)
+            and parts.port != 0
+        )
+    except ValueError:
+        names_a_proxy = False
+    if (
+        not names_a_proxy
+        or proxy_url != proxy_url.strip()
+        or not proxy_url.isprintable()
+    ):
+        raise ValueError("egress proxy URL is invalid")
+    return proxy_url
+
+
+_EGRESS_PROXY_SCHEMES = frozenset({"http", "https"})
 
 
 def proxy_settings(*, ttl_seconds: float | None = None) -> dict[str, str]:
@@ -270,6 +308,8 @@ def _parse_no_proxy_host_rule(rule: str, scheme: str) -> tuple[str, int | None] 
 __all__ = [
     "SocketOption",
     "TransportOptions",
+    "checked_egress_proxy_url",
+    "egress_proxy_transport",
     "env_proxy_transport",
     "keepalive_socket_options",
     "proxy_settings",

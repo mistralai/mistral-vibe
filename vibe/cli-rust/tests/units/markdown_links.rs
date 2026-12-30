@@ -201,3 +201,68 @@ fn a_link_split_by_a_hard_break_paints_on_both_rows() {
     assert_eq!(links[0].target(), "https://x.io");
     assert_eq!(links[0].rows(), [(1, 2, 4), (2, 2, 3)]);
 }
+
+#[test]
+fn bare_urls_keep_their_emphasis_delimiters() {
+    for url in [
+        "https://example.com/hello/_somepage/123",
+        "https://example.com/hello/_somepage/another_page/123",
+        "https://example.com/hello/_somepage_/123",
+        "https://example.com/a*b*/__init__/~c~/d",
+        "www.example.com/_a_/b",
+        "first_last@example.com",
+    ] {
+        let lines = prepare(&format!("see {url} now, _real_ emphasis"), 120);
+        let links = links(&lines);
+        assert_eq!(links.len(), 1, "{url}");
+        assert_eq!(painted(&lines, &links[0]), url);
+    }
+    let lines = prepare(r"see https://example.com/a\_b\_/c now", 120);
+    let links = links(&lines);
+    assert_eq!(links[0].target(), "https://example.com/a_b_/c");
+    assert_eq!(painted(&lines, &links[0]), "https://example.com/a_b_/c");
+}
+
+#[test]
+fn code_and_explicit_links_keep_their_delimiters() {
+    let lines = prepare(
+        "`https://example.com/_a_` [label](https://example.com/_b_) <https://example.com/_c_>",
+        120,
+    );
+    let rows: String = lines.lines()[1]
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(rows.contains("https://example.com/_a_"), "{rows}");
+    let targets: Vec<_> = links(&lines)
+        .iter()
+        .map(|link| link.target().to_owned())
+        .collect();
+    assert_eq!(
+        targets,
+        ["https://example.com/_b_", "https://example.com/_c_"]
+    );
+}
+
+#[test]
+fn a_bare_url_touching_a_quote_marker_or_a_cell_bar_stays_whole() {
+    let url = "https://example.com/hello/_somepage/123";
+    for source in [format!(">{url}"), format!("|a|b|\n|-|-|\n|{url}|c|")] {
+        let lines = prepare(&source, 120);
+        let links = links(&lines);
+        assert_eq!(links.len(), 1, "{source}");
+        assert_eq!(links[0].target(), url, "{source}");
+    }
+}
+
+#[test]
+fn a_bare_url_inside_a_formula_leaves_it_untouched() {
+    let lines = prepare(r"math: $\text{see https://example.com/a_b}$ end", 120);
+    let text: String = lines
+        .lines()
+        .iter()
+        .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+        .collect();
+    assert_eq!(text.trim(), "math: see https://example.com/a_b end");
+}

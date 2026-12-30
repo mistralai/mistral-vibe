@@ -18,7 +18,8 @@ use crate::core::model_input_projection::{
 };
 use crate::core::wire::content::{ContentBlock, ImageSource};
 use crate::core::wire::message::{
-    AssistantPart, AssistantSemanticPart, Message, ToolArguments, ToolOutcome,
+    AssistantPart, AssistantSemanticPart, Message, StoredMessage, StoredMessageSource,
+    ToolArguments, ToolOutcome,
 };
 
 /// How much of each item a rendering keeps.
@@ -51,6 +52,14 @@ pub(crate) enum Item<'a> {
     UserMessage {
         content: &'a [ContentBlock],
     },
+    /// Injected or historical context message (`context: true`).
+    ContextMessage {
+        content: &'a [ContentBlock],
+    },
+    /// Runtime-injected notification (`source == Injection`, `context: false`).
+    RuntimeNotification {
+        content: &'a [ContentBlock],
+    },
     /// Assistant text: the standalone transcript only, since a rebuilt
     /// history puts the reply back whole.
     AssistantText {
@@ -70,6 +79,10 @@ pub(crate) fn render(item: &Item, detail: Detail) -> String {
         Item::ToolCall { name, arguments } => render_tool_call(name, arguments, detail),
         Item::ToolResult { outcome, content } => render_tool_result(*outcome, content, detail),
         Item::UserMessage { content } => render_message("UserMessage", content, detail),
+        Item::ContextMessage { content } => render_message("ContextMessage", content, detail),
+        Item::RuntimeNotification { content } => {
+            render_message("RuntimeNotification", content, detail)
+        }
         Item::AssistantText { content } => render_message("AssistantMessage", content, detail),
         Item::SystemMessage { content } => render_message("SystemMessage", content, detail),
     }
@@ -77,20 +90,36 @@ pub(crate) fn render(item: &Item, detail: Detail) -> String {
 
 /// The items of one stored message, in order. Reasoning is private to the
 /// turn that produced it and is left out, as is blank assistant text.
-pub(super) fn message_items(message: &Message) -> Vec<Item<'_>> {
-    match message {
-        Message::System { content } => vec![Item::SystemMessage { content }],
-        Message::User { content, .. } => vec![Item::UserMessage { content }],
+pub(super) fn message_items(stored: &StoredMessage) -> Vec<Item<'_>> {
+    match &stored.message {
+        Message::System { content, .. } => vec![Item::SystemMessage { content }],
+        Message::User {
+            content, context, ..
+        } => {
+            let item = if *context {
+                Item::ContextMessage { content }
+            } else if stored.source == StoredMessageSource::Injection {
+                Item::RuntimeNotification { content }
+            } else {
+                Item::UserMessage { content }
+            };
+            vec![item]
+        }
         Message::Tool {
             outcome, content, ..
         } => vec![Item::ToolResult {
             outcome: *outcome,
             content,
         }],
-        Message::Assistant { content } => content
+        Message::Assistant { content, .. } => content
             .iter()
             .filter_map(|part| match part {
-                AssistantPart::Content(ContentBlock::Text(text)) if text.text.trim().is_empty() => {
+                AssistantPart::Content(block)
+                    if block
+                        .block()
+                        .as_text()
+                        .is_some_and(|text| text.text.trim().is_empty()) =>
+                {
                     None
                 }
                 AssistantPart::Content(block) => Some(Item::AssistantText {
@@ -311,14 +340,14 @@ pub(super) fn render_blocks(content: &[ContentBlock]) -> String {
 }
 
 fn render_block(block: &ContentBlock) -> String {
-    match block {
-        ContentBlock::Text(content) => content.text.clone(),
-        block if is_image_content(block) => image_placeholder(
+    match block.block() {
+        rmcp::model::ContentBlock::Text(content) => content.text.clone(),
+        _ if is_image_content(block) => image_placeholder(
             ImageSource::of(block).map(|ImageSource::Uri(uri)| uri),
             ImagePlaceholderStyle::Transcript,
         ),
-        ContentBlock::Audio(_) => "[audio]".to_string(),
-        block => render_resource(block),
+        rmcp::model::ContentBlock::Audio(_) => "[audio]".to_string(),
+        _ => render_resource(block),
     }
 }
 
@@ -343,6 +372,7 @@ mod tests {
 
     fn json_arguments(value: Value) -> ToolArguments {
         ToolArguments::Json {
+            unknown: Default::default(),
             raw: value.to_string(),
             value,
         }
@@ -391,6 +421,7 @@ mod tests {
     #[test]
     fn a_call_without_an_argument_object_renders_its_raw_arguments() {
         let invalid = ToolArguments::InvalidJson {
+            unknown: Default::default(),
             raw: "{\"path\": ".to_string(),
             error: "EOF".to_string(),
         };
@@ -468,6 +499,60 @@ mod tests {
         assert_eq!(render(&assistant, Detail::Shape), "AssistantMessage");
         assert_eq!(render(&system, Detail::Shape), "SystemMessage");
         assert!(render(&assistant, Detail::Full).starts_with("AssistantMessage: aaa"));
+
+        let context = Item::ContextMessage { content: &content };
+        let runtime = Item::RuntimeNotification { content: &content };
+        assert_eq!(
+            render(&context, Detail::Full),
+            format!("ContextMessage: {}{}", "a".repeat(60), "b".repeat(60))
+        );
+        assert_eq!(
+            render(&context, Detail::Clipped),
+            format!(
+                "ContextMessage: {}[CONTENT OMITTED FOR SIZE: 20 MORE CHARACTERS]{}",
+                "a".repeat(50),
+                "b".repeat(50)
+            )
+        );
+        assert_eq!(render(&context, Detail::Shape), "ContextMessage");
+        assert_eq!(
+            render(&runtime, Detail::Full),
+            format!("RuntimeNotification: {}{}", "a".repeat(60), "b".repeat(60))
+        );
+        assert_eq!(
+            render(&runtime, Detail::Clipped),
+            format!(
+                "RuntimeNotification: {}[CONTENT OMITTED FOR SIZE: 20 MORE CHARACTERS]{}",
+                "a".repeat(50),
+                "b".repeat(50)
+            )
+        );
+        assert_eq!(render(&runtime, Detail::Shape), "RuntimeNotification");
+    }
+
+    #[test]
+    fn message_items_distinguishes_user_context_and_runtime_notification() {
+        let history_user = StoredMessage::visible(Message::user_text("from user"));
+        let context_msg =
+            StoredMessage::injected(Message::context(vec![ContentBlock::text("from context")]));
+        let runtime_note = StoredMessage::injected(Message::user_text("from runtime"));
+
+        let history_items = message_items(&history_user);
+        let context_items = message_items(&context_msg);
+        let runtime_items = message_items(&runtime_note);
+
+        assert_eq!(
+            render(&history_items[0], Detail::Full),
+            "UserMessage: from user"
+        );
+        assert_eq!(
+            render(&context_items[0], Detail::Full),
+            "ContextMessage: from context"
+        );
+        assert_eq!(
+            render(&runtime_items[0], Detail::Full),
+            "RuntimeNotification: from runtime"
+        );
     }
 
     #[test]

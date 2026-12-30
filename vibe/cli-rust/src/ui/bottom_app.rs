@@ -109,21 +109,32 @@ pub(crate) fn content(area: Rect) -> Rect {
 
 /// Rows a box can take on `area`: all but the loading row, the goal row, the footer and a few transcript rows.
 pub(crate) fn room(app: &App, area: Rect) -> u16 {
-    let used = super::loading_height(app, area.width)
-        + goal_row::height(app)
-        + super::reverse_search::height(app, area.width);
+    room_for_box(app, area, super::MIN_TRANSCRIPT_ROWS)
+}
+
+pub(super) fn room_for_box(app: &App, area: Rect, transcript: u16) -> u16 {
+    let [loading, goal, bar] = chrome(app, area.width);
     area.height
-        .saturating_sub(used + super::MIN_TRANSCRIPT_ROWS)
+        .saturating_sub(loading + goal + bar + transcript)
+}
+
+fn chrome(app: &App, width: u16) -> [u16; 3] {
+    [
+        super::loading_height(app, width),
+        goal_row::height(app),
+        super::reverse_search::height(app, width),
+    ]
 }
 
 /// `[transcript, loading, goal_row, box, bottom_bar]`, top to bottom.
 fn chunks(app: &App, area: Rect, box_height: u16) -> [Rect; 5] {
+    let [loading, goal, bar] = chrome(app, area.width);
     Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(super::loading_height(app, area.width)),
-        Constraint::Length(goal_row::height(app)),
+        Constraint::Length(loading),
+        Constraint::Length(goal),
         Constraint::Length(box_height),
-        Constraint::Length(super::reverse_search::height(app, area.width)),
+        Constraint::Length(bar),
     ])
     .areas(area)
 }

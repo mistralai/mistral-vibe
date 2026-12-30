@@ -173,7 +173,10 @@ async fn shell_compact_or_downward_scroll_cancels_rewind_paging() {
         let mut app = resumed_without_prompts();
         vibe_rs::rewind::command(&mut app, &client);
         match kind {
-            "shell" => app.session.shell_operation_id = Some("shell-1".into()),
+            "shell" => app
+                .session
+                .shell_operations
+                .push(vibe_rs::commands::shell::ShellOperation::new("shell-1")),
             "compact" => drop(crate::support::compacting(&mut app)),
             "scroll_down" => vibe_rs::mouse::scroll_chat(&mut app, false, 1),
             _ => app.view.top_pin = None,

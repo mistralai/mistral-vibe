@@ -248,7 +248,7 @@ impl AcceptedProgramGroups {
                     &provided_groups,
                     background_processes::NAMESPACE,
                 ),
-                tools: background_process_program_tools(),
+                tools: background_process_program_tools(config.settings.tools.bash.descriptions),
             });
         }
         if config.settings.tools.subagents.is_enabled() {
@@ -431,8 +431,10 @@ fn filesystem_program_tools(
     .collect()
 }
 
-fn background_process_program_tools() -> Vec<ProgramTool> {
-    background_processes::tools()
+fn background_process_program_tools(
+    descriptions: file_system::BashDescriptions,
+) -> Vec<ProgramTool> {
+    background_processes::tools(descriptions)
         .into_iter()
         .map(|spec| ProgramTool {
             runtime_name: spec.name.sandbox_name().to_string(),

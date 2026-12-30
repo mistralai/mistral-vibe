@@ -27,7 +27,7 @@ pub fn program_state(app: &App) -> ProgramState {
             return ProgramState::Blocked(kind);
         }
         if matches!(app.session.status, Status::Generating { .. })
-            || app.session.shell_operation_id.is_some()
+            || !app.session.shell_operations.is_empty()
             || crate::message_queue::runs_next(app)
         {
             return ProgramState::Working;

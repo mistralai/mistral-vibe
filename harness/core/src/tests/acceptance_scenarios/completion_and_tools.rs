@@ -309,6 +309,62 @@ fn enabling_bash_descriptions_between_turns_replaces_the_catalog() {
     );
 }
 
+#[test]
+fn reconfiguring_bash_descriptions_with_background_processes_updates_system_prompt() {
+    let mut harness_config = config();
+    harness_config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
+    let mut runtime = SynchronousRuntime::new(harness_config.clone());
+    let first = runtime.start_turn("turn-before", "say hi");
+    let initial_system = first["model_input"]["messages"]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .expect("initial system prompt");
+    assert!(initial_system.contains("`{ command, cwd?, env? }`"));
+    assert!(!initial_system.contains("`{ command, description?, cwd?, env? }`"));
+    runtime.finish_turn_with_text("turn-before", &first, "hi");
+
+    let mut enabled = harness_config.settings.clone();
+    enabled.tools.bash.descriptions = BashDescriptions::Enabled;
+    runtime.reconfigure_settings(
+        enabled.clone(),
+        completed("turn-before", vec![json!({"type": "text", "text": "hi"})]),
+    );
+    let second = runtime
+        .apply(
+            user_message("turn-enabled", "run server", "queue"),
+            running("turn-enabled")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-enabled", "run server")),
+        )
+        .only_action();
+    assert_eq!(second["model_input"]["messages"]["type"], "replace");
+    let enabled_system = second["model_input"]["messages"]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .expect("enabled system prompt");
+    assert!(enabled_system.contains("`{ command, description?, cwd?, env? }`"));
+    runtime.finish_turn_with_text("turn-enabled", &second, "ok");
+
+    let mut disabled = enabled;
+    disabled.tools.bash.descriptions = BashDescriptions::Disabled;
+    runtime.reconfigure_settings(
+        disabled,
+        completed("turn-enabled", vec![json!({"type": "text", "text": "ok"})]),
+    );
+    let third = runtime
+        .apply(
+            user_message("turn-disabled", "run again", "queue"),
+            running("turn-disabled")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-disabled", "run again")),
+        )
+        .only_action();
+    assert_eq!(third["model_input"]["messages"]["type"], "replace");
+    let disabled_system = third["model_input"]["messages"]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .expect("disabled system prompt");
+    assert!(disabled_system.contains("`{ command, cwd?, env? }`"));
+    assert!(!disabled_system.contains("`{ command, description?, cwd?, env? }`"));
+}
+
 ///
 /// *Prepare*: A session using `in_memory_bash` with default settings (no `unavailable_capabilities`).
 /// *Do*: Inspect its bash description, reconfigure with a subset of `unavailable_capabilities` out of canonical order, inspect the updated catalog, and reject duplicate capabilities on creation.

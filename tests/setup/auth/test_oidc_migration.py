@@ -783,7 +783,7 @@ async def test_excludes_non_public_saas_providers(
 
     # Custom console_base_url
     custom_console_cfg = build_test_vibe_config(
-        console_base_url="https://console.globalaegis.net"
+        console_base_url="https://console.acme.example"
     )
     assert (
         await evaluate_oidc_migration_eligibility(
@@ -865,7 +865,7 @@ async def test_excludes_non_public_saas_providers(
 
     # Invalid or non-public OIDC configuration fails closed
     with monkeypatch.context() as mp:
-        mp.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.globalaegis.net")
+        mp.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
         assert (
             await evaluate_oidc_migration_eligibility(
                 client_entrypoint="cli",

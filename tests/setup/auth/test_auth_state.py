@@ -478,22 +478,22 @@ def test_supports_cli_oidc_provider_rejects_unsupported_regional_and_tenant_host
     )
 
 
-def test_supports_cli_oidc_provider_matches_configured_staging_audience_and_fails_closed(
+def test_supports_cli_oidc_provider_matches_configured_audience_and_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    staging_provider = ProviderConfig(
+    acme_provider = ProviderConfig(
         name="mistral",
-        api_base="https://api.globalaegis.net/v1",
+        api_base="https://api.acme.example/v1",
         api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
         browser_auth_base_url="https://console.mistral.ai",
         browser_auth_api_base_url="https://console.mistral.ai/api",
         backend=Backend.MISTRAL,
     )
-    staging_eu_provider = staging_provider.model_copy(
-        update={"api_base": "https://api.eu.globalaegis.net/v1"}
+    acme_eu_provider = acme_provider.model_copy(
+        update={"api_base": "https://api.eu.acme.example/v1"}
     )
-    staging_us_provider = staging_provider.model_copy(
-        update={"api_base": "https://api.us.globalaegis.net/v1"}
+    acme_us_provider = acme_provider.model_copy(
+        update={"api_base": "https://api.us.acme.example/v1"}
     )
     prod_eu_provider = _mistral_provider().model_copy(
         update={"api_base": "https://api.eu.mistral.ai/v1"}
@@ -501,20 +501,27 @@ def test_supports_cli_oidc_provider_matches_configured_staging_audience_and_fail
     prod_us_provider = _mistral_provider().model_copy(
         update={"api_base": "https://api.us.mistral.ai/v1"}
     )
-    # Under default prod issuer, staging hosts are not allowed.
-    assert not supports_cli_oidc_provider(staging_provider)
-    assert not supports_cli_oidc_provider(staging_eu_provider)
-    assert not supports_cli_oidc_provider(staging_us_provider)
+    # Under the default prod issuer, other hosts are not allowed.
+    assert not supports_cli_oidc_provider(acme_provider)
+    assert not supports_cli_oidc_provider(acme_eu_provider)
+    assert not supports_cli_oidc_provider(acme_us_provider)
 
-    # Under staging issuer, staging default and EU hosts match, while staging US
-    # and prod hosts do not.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
-    assert supports_cli_oidc_provider(staging_provider)
-    assert supports_cli_oidc_provider(staging_eu_provider)
-    assert not supports_cli_oidc_provider(staging_us_provider)
+    # Under a configured issuer, its audience and configured regional origin
+    # match, while other regional and prod hosts do not.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "acme-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.acme.example"
+    )
+    assert supports_cli_oidc_provider(acme_provider)
+    assert supports_cli_oidc_provider(acme_eu_provider)
+    assert not supports_cli_oidc_provider(acme_us_provider)
     assert not supports_cli_oidc_provider(_mistral_provider())
     assert not supports_cli_oidc_provider(prod_eu_provider)
     assert not supports_cli_oidc_provider(prod_us_provider)
+    monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE")
+    monkeypatch.delenv("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS")
 
     # Invalid OIDC config fails closed rather than raising.
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
@@ -651,3 +658,45 @@ def test_is_persisted_cli_oidc_provider_enforces_mechanism_flag_and_provider_gua
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://unregistered.example")
     monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
     assert not is_persisted_cli_oidc_provider(_mistral_provider())
+
+
+def test_supports_cli_oidc_provider_rejects_credential_command() -> None:
+    from vibe.setup.auth.auth_state import supports_cli_oidc_provider
+
+    provider = ProviderConfig(
+        name="mistral",
+        api_base="https://api.mistral.ai/v1",
+        api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+        backend=Backend.MISTRAL,
+        credential_command=["print-token"],
+    )
+    assert supports_cli_oidc_provider(provider) is False
+
+
+def test_assess_auth_state_skips_api_key_lookup_for_credential_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail_keyring(_env_key: str) -> str | None:
+        raise AssertionError("keyring should not be consulted for credential_command")
+
+    monkeypatch.setattr(
+        "vibe.setup.auth.auth_state.get_api_key_from_keyring", _fail_keyring
+    )
+    provider = ProviderConfig(
+        name="mistral",
+        api_base="https://api.mistral.ai/v1",
+        api_key_env_var=DEFAULT_MISTRAL_API_ENV_KEY,
+        backend=Backend.MISTRAL,
+        credential_command=["print-token"],
+    )
+
+    state = assess_auth_state(
+        provider, environ={DEFAULT_MISTRAL_API_ENV_KEY: "sk-leftover"}
+    )
+
+    assert state == AuthState(
+        kind=AuthStateKind.AUTH_NOT_REQUIRED,
+        can_use_active_provider=True,
+        sign_out_available=False,
+        env_key=None,
+    )

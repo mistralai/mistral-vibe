@@ -1,13 +1,11 @@
 //! User-invocable skills offered as `/name` commands, and where each was found.
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Whom a skill applies to, read from the server's `scope`: how it was
 /// installed (local file, plugin, registry) does not matter to the user, and a
 /// plugin skill already shows its plugin in its `plugin:name`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SkillOrigin {
     /// This project only (`scope: project`).
     Project,
@@ -17,7 +15,6 @@ pub enum SkillOrigin {
     Vibe,
     /// Unknown to an older server, or a value this client does not know.
     #[default]
-    #[serde(other)]
     Other,
 }
 
@@ -43,12 +40,11 @@ impl SkillOrigin {
     }
 }
 
-/// A skill entry; older caches stored only `[name, description]`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// A skill entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
-    #[serde(default)]
     pub origin: SkillOrigin,
 }
 

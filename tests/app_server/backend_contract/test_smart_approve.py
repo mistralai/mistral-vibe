@@ -164,13 +164,12 @@ async def test_parallel_tool_calls_are_classified_in_parallel(
     *Assert*: Both classifications overlap, neither times out, and both tools run.
     """
     # Prepare
-    in_flight = 0
-    most_at_once = 0
-    both_in_flight = asyncio.Event()
+    both_in_flight = asyncio.Barrier(2)
+    classifications = 0
     turn_calls = 0
 
     async def handle(request: httpx.Request) -> httpx.Response:
-        nonlocal in_flight, most_at_once, turn_calls
+        nonlocal classifications, turn_calls
         body = json.loads(request.content)
         is_classifier = any(
             message.get("role") == "system"
@@ -178,12 +177,8 @@ async def test_parallel_tool_calls_are_classified_in_parallel(
             for message in body.get("messages", [])
         )
         if is_classifier:
-            in_flight += 1
-            most_at_once = max(most_at_once, in_flight)
-            if in_flight >= 2:
-                both_in_flight.set()
-            await asyncio.wait_for(both_in_flight.wait(), timeout=2.0)
-            in_flight -= 1
+            classifications += 1
+            await both_in_flight.wait()
             return backend_contract_mistral_response(_SAFE)
         turn_calls += 1
         if turn_calls == 1:
@@ -232,7 +227,7 @@ async def test_parallel_tool_calls_are_classified_in_parallel(
         effects = [
             entry for entry in session.history if isinstance(entry, PublicEffectEntry)
         ]
-        assert most_at_once == 2
+        assert classifications == 2
         assert callbacks == []
         assert len(effects) == 2
         assert all(isinstance(effect.state, CompletedEffectState) for effect in effects)

@@ -268,6 +268,7 @@ class CronLoop(BaseModel):
     cron: str | None
     next_fire_at: float
     created_at: float
+    paused: bool = False
 
     @classmethod
     def of(cls, loop: ScheduledPrompt) -> CronLoop:

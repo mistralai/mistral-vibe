@@ -110,7 +110,9 @@ def test_session_git_work_never_runs_the_process_git(
             assert checkout.status().branch == "main"
             checkout.fetch_branch("origin", "main")
             checkout.add_worktree(tmp_path / "worktree", "feature", branch_created=True)
-        provider = ProjectContextProvider(ProjectContextConfig(), root_path=repository)
+        provider = ProjectContextProvider(
+            ProjectContextConfig(), root_path=repository, environment=client
+        )
         provider.prefetch_git_status()
         status = provider.get_git_status()
 
@@ -136,11 +138,88 @@ def test_session_without_git_on_its_path_fails_rather_than_run_the_process_git(
         with pytest.raises(GitUnavailableError):
             repo_module.GitRepo.open(repository)
         status = ProjectContextProvider(
-            ProjectContextConfig(), root_path=repository
+            ProjectContextConfig(), root_path=repository, environment=client
         ).get_git_status()
 
     assert "No trusted Git executable" in status
     assert _calls(process_log) == []
+
+
+def test_the_status_runs_with_the_session_environment_not_the_process_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_git: str, repository: Path
+) -> None:
+    # The status runs on threads that do not carry the session, so the
+    # caller hands it the session's environment: its git sees the client's
+    # variables, never another terminal's. Two clients in one folder, with one
+    # git, never share a status their own variables did not produce.
+    folder = tmp_path / "env-bin"
+    folder.mkdir()
+    log = folder / "env.log"
+    wrapper = folder / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\necho "${{CLIENT_MARK-}}:${{PROCESS_SECRET-}}" >> "{log}"\n'
+        f'exec "{real_git}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("PROCESS_SECRET", "terminal-a")
+    for mark in ("terminal-b", "terminal-c"):
+        client = SessionEnvironment.from_client(
+            {"PATH": str(folder), "CLIENT_MARK": mark}, repository
+        )
+        provider = ProjectContextProvider(
+            ProjectContextConfig(), root_path=repository, environment=client
+        )
+        provider.prefetch_git_status()
+        assert "Current branch: main" in provider.get_git_status()
+
+    assert set(_calls(log)) == {"terminal-b:", "terminal-c:"}
+
+
+def test_git_python_commands_run_with_the_session_environment_not_the_process_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_git: str, repository: Path
+) -> None:
+    # GitPython starts every command from os.environ: on a shared server, the
+    # first terminal's. Plain commands, fetch and worktrees must see the
+    # client's agent socket instead, and still run in the C locale GitPython
+    # parses. (A variable only the process holds still reaches git: GitPython
+    # can add to os.environ, not drop from it; the server's launch allow-list
+    # is what keeps such variables out.)
+    folder = tmp_path / "env-bin"
+    folder.mkdir()
+    log = folder / "env.log"
+    wrapper = folder / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\necho "${{SSH_AUTH_SOCK-}}|${{LC_ALL-}}|$*"'
+        f' >> "{log}"\nexec "{real_git}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", str(folder))
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/terminal-a/agent.sock")
+    repo_module.import_git_python()
+    log.unlink(missing_ok=True)
+    client = SessionEnvironment.from_client(
+        {
+            "PATH": str(folder),
+            "HOME": str(tmp_path),
+            "SSH_AUTH_SOCK": "/client/agent.sock",
+            "LC_ALL": "fr_FR.UTF-8",
+        },
+        repository,
+    )
+
+    with using_session_environment(client):
+        with repo_module.GitRepo.open(repository) as checkout:
+            checkout.run("rev-parse", "HEAD")
+            checkout.fetch_branch("origin", "main")
+            checkout.add_worktree(tmp_path / "worktree", "feature", branch_created=True)
+
+    calls = _calls(log)
+    commands = "\n".join(calls)
+    for expected in ("rev-parse HEAD", "fetch", "worktree add"):
+        assert expected in commands
+    assert all(call.startswith("/client/agent.sock|") for call in calls), calls
+    assert any(call.startswith("/client/agent.sock|C|-c ") for call in calls), calls
 
 
 def test_two_sessions_in_one_folder_each_get_the_status_from_their_own_git(
@@ -158,7 +237,7 @@ def test_two_sessions_in_one_folder_each_get_the_status_from_their_own_git(
         client = SessionEnvironment.from_client({"PATH": str(log.parent)}, repository)
         with using_session_environment(client):
             status = ProjectContextProvider(
-                ProjectContextConfig(), root_path=repository
+                ProjectContextConfig(), root_path=repository, environment=client
             ).get_git_status()
         assert "Current branch: main" in status
 

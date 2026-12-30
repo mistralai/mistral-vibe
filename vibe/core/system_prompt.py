@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property
+import hashlib
 from pathlib import Path
 from string import Template
 import subprocess
@@ -14,12 +16,18 @@ from vibe.core.utils import WindowsShellKind, is_windows, resolve_windows_shell
 from vibe.core.utils.process_tree import kill_process_tree
 from vibe.utils.paths import to_git_bash_path
 from vibe.utils.platform import session_git_executable
+from vibe.utils.session_environment import (
+    SessionEnvironment,
+    base_environ_for,
+    using_session_environment,
+)
 
 if TYPE_CHECKING:
     from vibe.core.config import ProjectContextConfig
 
-# By folder and git: two sessions in one folder may run different gits.
-_git_status_cache: dict[tuple[Path, str | None], Future[str]] = {}
+# By folder, git and environment: two sessions in one folder may run
+# different gits, or one git with different variables (``GIT_DIR``, a config).
+_git_status_cache: dict[tuple[Path, str | None, str], Future[str]] = {}
 _git_status_lock = threading.Lock()
 
 GIT_TIMEOUT_MESSAGE = "Git operations timed out (large repository)"
@@ -119,12 +127,29 @@ def render_project_context(abs_path: str, git_status: str) -> str:
     return Template(template).safe_substitute(abs_path=abs_path, git_status=git_status)
 
 
+def _environ_digest(environ: Mapping[str, str]) -> str:
+    """A key for ``environ``: the cache keeps no copy of its values."""
+    digest = hashlib.sha256()
+    for name, value in sorted(environ.items()):
+        digest.update(f"{name}\0{value}\0".encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
 class ProjectContextProvider:
     def __init__(
-        self, config: ProjectContextConfig, root_path: str | Path = "."
+        self,
+        config: ProjectContextConfig,
+        root_path: str | Path = ".",
+        *,
+        environment: SessionEnvironment | None = None,
     ) -> None:
+        """``environment`` is the session's, which its git runs with and is
+        found on; ``None`` is the process's own, as in a private server.
+        """
         self.root_path = Path(root_path).resolve()
         self.config = config
+        self._environment = environment
+        self._environ: Callable[[], Mapping[str, str]] = base_environ_for(environment)
 
     def prefetch_git_status(self) -> None:
         self._git_status(in_background=True)
@@ -137,10 +162,11 @@ class ProjectContextProvider:
         """The session's git, found where it runs: the status itself runs on
         threads that do not carry the session's environment.
         """
-        return session_git_executable(cwd=self.root_path)
+        with using_session_environment(self._environment):
+            return session_git_executable(cwd=self.root_path)
 
     def _git_status(self, *, in_background: bool) -> Future[str]:
-        key = (self.root_path, self._git)
+        key = (self.root_path, self._git, _environ_digest(self._environ()))
         with _git_status_lock:
             if (status := _git_status_cache.get(key)) is not None:
                 return status
@@ -183,6 +209,7 @@ class ProjectContextProvider:
         process = subprocess.Popen(
             command,
             cwd=self.root_path,
+            env=dict(self._environ()),
             stdin=subprocess.DEVNULL if is_windows() else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

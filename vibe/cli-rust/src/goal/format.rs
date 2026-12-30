@@ -3,7 +3,7 @@
 use crate::server::{GoalCost, GoalStatus, PublicGoal, ReachedBudget};
 use crate::utils::text::format_compact_count;
 
-pub use super::notice::{notice_parts, notice_reason, NoticeTone};
+pub use super::notice::{notice_line, notice_parts, notice_reason, NoticeTone};
 
 /// `950`, `12.5K`, `1.2M`.
 pub fn tokens(value: u64) -> String {

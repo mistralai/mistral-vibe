@@ -6,9 +6,23 @@ use crate::core::helpers::{
 use crate::core::model_input_projection::{
     ImageOmission, embedded_image, project_model_input_messages, project_model_input_request,
 };
+use crate::core::older_images::OlderImages;
 use crate::core::step_protocol::ModelMessageUpdate;
 use crate::core::wire::content::{ContentBlock, ImageSource, ResourceContents, is_source_image};
 use crate::core::wire::message::{AssistantPart, Message, StoredMessage, StoredMessageSource};
+
+/// Where the running Turn's input landed when a compaction rebuilt the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebuiltTurnInput {
+    /// Survived in the kept tail (whole or cut in place) at this index in the
+    /// rebuilt messages.
+    Kept(usize),
+    /// Was in the kept tail, then reduced into the view or omitted for size.
+    Reduced,
+    /// Was in the summarized prefix (or there was no running Turn input); it
+    /// may still appear among carried user messages.
+    Summarized,
+}
 
 /// Gives every message except the generated system prompt a Turn group, numbered from zero.
 ///
@@ -72,6 +86,8 @@ pub(crate) struct ModelContext {
     revision: u64,
     replacement_revision: u64,
     change: ContextChange,
+    /// Fields a newer build wrote on the context object, written back as they were (ADR 0044).
+    unknown: crate::core::wire::message::UnknownFields,
 }
 
 impl PartialEq for ModelContext {
@@ -102,6 +118,7 @@ impl ModelContext {
             messages,
             turn_input: None,
             waiting_context: 0,
+            unknown: Default::default(),
             revision: 0,
             replacement_revision: 0,
             change: if normalized {
@@ -115,6 +132,20 @@ impl ModelContext {
     /// Older checkpoints carry messages without a Turn group; restoring assigns them one.
     pub(crate) fn restored(messages: Vec<StoredMessage>) -> Self {
         Self::new(messages)
+    }
+
+    /// The fields a newer build wrote on the context object, as a checkpoint keeps them.
+    pub(crate) fn unknown_fields(&self) -> &crate::core::wire::message::UnknownFields {
+        &self.unknown
+    }
+
+    /// Sets the fields a newer build wrote on the context object, as a checkpoint restore does.
+    pub(crate) fn with_unknown_fields(
+        mut self,
+        unknown: crate::core::wire::message::UnknownFields,
+    ) -> Self {
+        self.unknown = unknown;
+        self
     }
 
     pub(crate) fn push(&mut self, mut message: StoredMessage) {
@@ -163,7 +194,15 @@ impl ModelContext {
     /// Replaces history with a compacted form that becomes Turn 0. A Turn in progress
     /// continues in that group, and later Turns count up from it. The group is unlabelled until
     /// [`Self::label_compacted_turn`] names its Turn.
-    pub(crate) fn replace_with_compacted(&mut self, mut messages: Vec<StoredMessage>) {
+    ///
+    /// `rebuilt_turn_input` records where the running Turn's input landed in `messages`, so
+    /// kept inputs (including cut or injected context inputs) keep their exact index, reduced
+    /// kept inputs clear `turn_input`, and summarized inputs look for their carried copy.
+    pub(crate) fn replace_with_compacted(
+        &mut self,
+        mut messages: Vec<StoredMessage>,
+        rebuilt_turn_input: RebuiltTurnInput,
+    ) {
         for message in &mut messages {
             normalize_images(message);
         }
@@ -174,10 +213,13 @@ impl ModelContext {
             message.turn_index = Some(0);
             message.turn_id = None;
         }
-        let turn_input = self.turn_input.and_then(|input| {
-            self.kept_input(input, &messages)
-                .or_else(|| self.carried_input(input, &messages))
-        });
+        let turn_input = match rebuilt_turn_input {
+            RebuiltTurnInput::Kept(index) => Some(index),
+            RebuiltTurnInput::Reduced => None,
+            RebuiltTurnInput::Summarized => self
+                .turn_input
+                .and_then(|input| self.carried_input(input, &messages)),
+        };
         self.replace_recording_input(messages, turn_input, 0);
     }
 
@@ -261,6 +303,7 @@ impl ModelContext {
         let replaced = &mut self.messages[input];
         replaced.message = Message::context(vec![ContentBlock::text(note)]);
         replaced.source = StoredMessageSource::Injection;
+        replaced.unknown.clear();
         self.turn_input = None;
         self.mark_replaced();
         true
@@ -287,6 +330,36 @@ impl ModelContext {
         if replaced {
             self.mark_replaced();
         }
+    }
+
+    /// The images an omission replaces so that history fits a host's limit on the size of the
+    /// state it saves: each that holds its bytes, oldest first, but the newest `keep_latest`.
+    ///
+    /// The running Turn's input and the messages waiting for the next Turn keep their images:
+    /// a restore finds both again by their content. A source image holds no bytes and stays.
+    pub(crate) fn older_images(&self, keep_latest: usize) -> OlderImages {
+        let waiting_from = self.messages.len().saturating_sub(self.waiting_context);
+        let turn_input = self.turn_input;
+        OlderImages::choose(&self.messages, keep_latest, |index, message| {
+            !message.is_generated_system() && Some(index) != turn_input && index < waiting_from
+        })
+    }
+
+    /// Replaces the images `older` chose on this history with notes. Replacing keeps the
+    /// message count, as `replace_rejected_turn_input` does. Returns how many it replaced.
+    pub(crate) fn omit_images_chosen(&mut self, older: &OlderImages) -> usize {
+        let omitted = older.apply(&mut self.messages);
+        if omitted > 0 {
+            self.mark_replaced();
+        }
+        omitted
+    }
+
+    /// Replaces each image [`Self::older_images`] chooses with a note.
+    #[cfg(test)]
+    pub(crate) fn omit_older_images(&mut self, keep_latest: usize) -> usize {
+        let older = self.older_images(keep_latest);
+        self.omit_images_chosen(&older)
     }
 
     /// Restores the count of trailing messages waiting for the next Turn from a checkpoint.
@@ -526,7 +599,7 @@ impl ModelContext {
             .filter(|message| !message.is_generated_system())
             .take_while(|message| message.turn_index == turn_index)
             .find_map(|message| match &message.message {
-                Message::Assistant { content } => Some(content),
+                Message::Assistant { content, .. } => Some(content),
                 _ => None,
             })
             .map(|content| {
@@ -658,9 +731,7 @@ impl ModelContext {
     /// and the carry keeps the newest user messages from the history, the oldest one perhaps
     /// cut. The input is the one with as many such messages after it as before the
     /// compaction; none when the carry left it out, or when it was injected context, which
-    /// the carry never keeps. The same count finds an input the rebuild cut in the middle
-    /// after the summary because it did not fit whole: its text changed, so the input no
-    /// longer matches where it was kept, but it stays a user message of the history.
+    /// the carry never keeps.
     fn carried_input(&self, input: usize, messages: &[StoredMessage]) -> Option<usize> {
         if !self.messages[input].is_sent_user_message() {
             return None;
@@ -733,14 +804,16 @@ const REJECTED_IMAGE_NOTE: &str =
 fn omit_images(message: &mut StoredMessage) -> bool {
     let mut changed = false;
     for_each_block(&mut message.message, |block| {
-        let uri = match block {
-            ContentBlock::Image(_) => {
+        let uri = match block.block() {
+            rmcp::model::ContentBlock::Image(_) => {
                 ImageSource::of(block).map(|ImageSource::Uri(uri)| uri.to_string())
             }
-            ContentBlock::Resource(resource) => match embedded_image(&resource.resource) {
-                Some((uri, _, _)) => Some(uri.to_string()),
-                None => return,
-            },
+            rmcp::model::ContentBlock::Resource(resource) => {
+                match embedded_image(&resource.resource) {
+                    Some((uri, _, _)) => Some(uri.to_string()),
+                    None => return,
+                }
+            }
             _ => return,
         };
         *block = omitted_image_note(REJECTED_IMAGE_NOTE, uri.as_deref());
@@ -749,12 +822,12 @@ fn omit_images(message: &mut StoredMessage) -> bool {
     changed
 }
 
-fn for_each_block(message: &mut Message, mut visit: impl FnMut(&mut ContentBlock)) {
+pub(super) fn for_each_block(message: &mut Message, mut visit: impl FnMut(&mut ContentBlock)) {
     match message {
-        Message::System { content }
+        Message::System { content, .. }
         | Message::User { content, .. }
         | Message::Tool { content, .. } => content.iter_mut().for_each(visit),
-        Message::Assistant { content } => {
+        Message::Assistant { content, .. } => {
             for part in content {
                 if let AssistantPart::Content(block) = part {
                     visit(block);
@@ -771,9 +844,9 @@ fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
     if is_source_image(block) {
         return None;
     }
-    let (data, uri) = match block {
-        ContentBlock::Image(image) => (image.data.as_str(), None),
-        ContentBlock::Resource(resource) => {
+    let (data, uri) = match block.block() {
+        rmcp::model::ContentBlock::Image(image) => (image.data.as_str(), None),
+        rmcp::model::ContentBlock::Resource(resource) => {
             let (uri, blob, _) = embedded_image(&resource.resource)?;
             (blob, Some(uri))
         }
@@ -783,12 +856,12 @@ fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
         NormalizedImage::Unchanged => None,
         NormalizedImage::Replaced { data, mime_type } => {
             let mut normalized = block.clone();
-            match &mut normalized {
-                ContentBlock::Image(image) => {
+            match normalized.block_mut() {
+                rmcp::model::ContentBlock::Image(image) => {
                     image.data = data;
                     image.mime_type = mime_type.to_string();
                 }
-                ContentBlock::Resource(resource) => {
+                rmcp::model::ContentBlock::Resource(resource) => {
                     if let ResourceContents::BlobResourceContents {
                         blob,
                         mime_type: resource_mime_type,
@@ -819,7 +892,7 @@ fn normalized_image_block(block: &ContentBlock) -> Option<ContentBlock> {
 
 /// The text history keeps in place of an omitted image: `note`, followed by the
 /// resource that holds the image when `uri` names one.
-fn omitted_image_note(note: &str, uri: Option<&str>) -> ContentBlock {
+pub(super) fn omitted_image_note(note: &str, uri: Option<&str>) -> ContentBlock {
     ContentBlock::text(match uri {
         Some(uri) => format!("{note} [resource: {uri}]"),
         None => note.to_string(),
@@ -883,7 +956,13 @@ mod tests {
     }
 
     fn note(key: &str) -> StoredMessage {
-        StoredMessage::instructions(InstructionsNote::Upsert { key: key.into() }, key.into())
+        StoredMessage::instructions(
+            InstructionsNote::Upsert {
+                key: key.into(),
+                unknown: Default::default(),
+            },
+            key.into(),
+        )
     }
 
     fn keys(context: &ModelContext) -> Vec<Option<&str>> {
@@ -940,5 +1019,41 @@ mod tests {
 
         // Assert
         assert_eq!(keys(&context), [None, Some("first"), Some("second"), None]);
+    }
+
+    /// *Prepare*: A running turn whose input message carries unknown checkpoint fields.
+    /// *Do*: Replace the rejected turn input with a synthetic context note.
+    /// *Assert*: The replacement message starts with no unknown fields carried over from the
+    /// rejected input (ADR 0044 rule 7).
+    #[test]
+    fn replacing_a_rejected_turn_input_clears_unknown_fields() {
+        // Prepare
+        let mut context = ModelContext::new(vec![StoredMessage::generated_system(
+            Message::system_text("system"),
+        )]);
+        let mut input = StoredMessage::visible(Message::user_text("rejected input"));
+        input
+            .unknown
+            .insert("future_field".to_string(), serde_json::json!(1));
+        context
+            .extend_new_turn("turn-1", Vec::new(), Some(input))
+            .expect("the turn starts");
+
+        // Do
+        let replaced = context.replace_rejected_turn_input("input was rejected");
+
+        // Assert
+        assert!(replaced);
+        let stored = &context.messages()[1];
+        assert_eq!(stored.source, StoredMessageSource::Injection);
+        assert_eq!(
+            stored.message,
+            Message::context(vec![ContentBlock::text("input was rejected")])
+        );
+        assert!(
+            stored.unknown.is_empty(),
+            "synthetic replacement kept stale unknown fields: {:?}",
+            stored.unknown
+        );
     }
 }

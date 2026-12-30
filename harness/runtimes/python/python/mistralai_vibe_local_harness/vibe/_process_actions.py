@@ -98,6 +98,7 @@ class ValidatedProcessStart:
     command: str
     cwd: Path
     explicit_env: dict[str, str]
+    description: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +308,10 @@ def _validate_start(
 ) -> ValidatedProcessStart:
     arguments = action.call.arguments
     command = _required_string("process.start", arguments, "command")
+    raw_description = arguments.get("description")
+    description = (
+        raw_description.strip() or None if isinstance(raw_description, str) else None
+    )
     raw_env = arguments.get("env", {})
     explicit_env = (
         {key: value for key, value in raw_env.items() if isinstance(value, str)}
@@ -335,6 +340,7 @@ def _validate_start(
                 raw_cwd.strip() or config.workspace.cwd, cwd=config.workspace.cwd
             ),
             explicit_env=explicit_env,
+            description=description,
         )
     cwd, cwd_issue = _resolve_working_directory(
         raw_cwd, config.workspace.cwd, windows=_is_windows(config)
@@ -348,6 +354,7 @@ def _validate_start(
         command=command,
         cwd=cwd,
         explicit_env=explicit_env,
+        description=description,
     )
 
 

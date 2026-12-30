@@ -88,6 +88,7 @@ Other keys in the main view:
 | `Ctrl+C` / `Ctrl+D` / `Ctrl+Z` | Interrupt or quit / quit on an empty prompt / suspend (see Exit) |
 | `Shift+Tab` | Cycle the approval policy; clicking the mode on the input box, or `Enter` on it in navigation mode, opens the mode picker: `Enter` switches the session and saves it as `default_approval_policy`, `s` switches this session only. While the agent asks several questions at once, `Tab`/`Shift+Tab` (or `←→`, or a click on a tab) switch between them instead |
 | `Shift+Up/Down` | Scroll the transcript |
+| `p` in a shell approval | Show or hide grouped paths outside the workspace. Use `PgUp` and `PgDn` to review long lists. |
 | `Shift+PgUp/PgDn` | Page the transcript: a whole screen from the bottom, then less the rows the pinned prompt covers |
 | `Home` / `End` on an empty prompt, `Ctrl+Home` / `Ctrl+End` | Jump to the top / bottom of the transcript (in a resumed session, the view stays on the top while older history loads, up to the transcript's 60,000-row limit; `End` or scrolling down stops it) |
 | `Ctrl+O` | Expand or collapse every tool group and result |
@@ -345,13 +346,13 @@ mode, labelled `INSERT` on its bottom border with a bar caret; `Esc` enters Norm
 mode, unlabelled with a block caret.
 In Normal mode `Esc` interrupts a running turn and `Esc Esc` on an empty prompt
 opens rewind; it never clears the draft. Normal mode supports
-`h l w b e 0 ^ $ gg G j k`, `f F t T` to a character on the line and `;`/`,` to
+`h l w b e ge W B E gE 0 ^ $ g_ gg G j k` (`W B E gE` move by WORDs: runs of non-blanks, a mention included), `f F t T` to a character on the line and `;`/`,` to
 repeat that search, `i a I A o O`, `x X r s S D C dd cc yy Y`, `d`/`c`/`y` with
-`h l w e b 0 ^ $ f F t T ; ,`, with `j k G gg` (whole lines) or a text object
-(any unbound key cancels a pending `d`/`c`/`y`/`g`/`r`/`f`), `y` copying to the
+`h l w e b ge W B E gE 0 ^ $ g_ f F t T ; ,`, with `j k G gg` (whole lines) or a text object
+(any unbound key cancels a pending `d`/`c`/`y`/`g`/`r`/`f`), `cw`/`cW` on a word changing to its end like `ce`/`cE`, `y` copying to the
 kill buffer and clipboard, `p`/`P` to put the kill buffer after/before the caret
-(as whole lines after `dd`, `cc`, `yy`, `S`, an operator with `j k G gg` or a
-Visual Line command), `v`/`V` (Visual / Visual Line mode), `u` and
+(as whole lines after `dd`, `cc`, `yy`, `S`, an operator with `j k G gg`, a
+Visual Line command or Visual `Y D X C S R`), `v`/`V` (Visual / Visual Line mode), `u` and
 `Ctrl+R` (redo, not history search), and `.` to repeat the last Normal-mode
 change, inserted and pasted text and Insert-mode deletions included; as in Vim,
 after an arrow key or a click in Insert mode `.` types only the text typed after
@@ -368,7 +369,8 @@ Sessions page (unless a count or a `d`/`c`/`y`/`g`/`r`/`f` command is pending). 
 the bottom border) supports the same motions and counts (`l` and `$` reach the line break)
 plus `o`/`O` to swap ends, text objects to select a word, block, string or
 paragraph or grow the selection to the next one, `d`/`x`/`Delete` to delete, `c`/`s` to change, `r<char>` to replace every
-selected character, `y` to yank to the kill buffer and clipboard, `p`/`P` to
+selected character, `y` to yank to the kill buffer and clipboard,
+`D`/`X`, `C`/`S`/`R` and `Y` to delete, change or yank the selected lines, `p`/`P` to
 replace the selection with the kill buffer (`p` keeps the replaced text, `P`
 keeps the kill buffer), and `Esc` / `v` / `V` to return to Normal mode.
 In Insert mode `Esc` enters Normal mode, so `Ctrl+C` interrupts a running turn.
@@ -464,6 +466,7 @@ A text run whose agent finishes without an answer says so on stderr.
 
 - `/help` - Show help message
 - `/config` - Full-screen settings page. A sidebar groups the settings by theme: Common (the most used ones, also listed in their own group), then Models, Permissions, Interface, Agents, Tools & MCP, Voice, Git & PRs, Network, Privacy & logs, Advanced and Experimental. `Tab`/`←→` switch between the sidebar and the settings, `Enter` on a group opens it, and a click on a group opens it too; a narrow terminal shows one pane at a time and `Esc` goes back from the settings to the groups. Each setting shows its readable name and value (`● On`/`○ Off` for booleans), with a badge (user / project / session / env / admin / managed) when a layer above the defaults sets it; a details pane beside or under the list shows where its value comes from, its default and its description (`Shift+↑↓` or the wheel scrolls a long one). `/` searches every setting by name, key or description, arrows move, Enter edits. Editing happens in the details pane (the whole settings pane on narrower terminals, the list stays in view beside it when wide): On/Off and closed-set fields (theme, models) pick from a list with `↑↓` and save with Enter, scalars edit in a box that works like the composer (same editing keys, selection with Shift or the mouse, double/triple click for a word/line, the copy keys, `Ctrl+X`, and `Cmd+Z`/`Cmd+Y` undo/redo; a long value scrolls with the wheel or the scrollbar on the box's border) with Enter to save, lists and complex fields edit as one item per line or JSON with `Ctrl+S` to save, and Esc cancels; the sidebar and the settings list stay clickable, and a click on another group or setting leaves the editor when nothing changed; with unsaved changes the editor stays open and says how to save or discard them. The pane shows the setting's description in sections whose titles carry their keys (`↑↓/jk choose` beside Value, `Tab change` beside Save to); Save to lists the writable layers as rows (user config, project config, this session) that `Tab` or a click chooses, a warning when a higher layer such as the project config still sets the value so saving to the chosen target would not change it, and every layer that sets it, the one in effect first; a field the organization's admin config or the MDM managed config (`managed_config.toml`) sets opens read-only (`↑↓` scrolls a long value) and says the administrator sets it. Edits persist to the layer the value comes from (the user config `~/.vibe/config.toml` for default-sourced values), `Tab` cycles the save target through the project config (`.vibe/config.toml`, when the project layer is active) and the ephemeral session override (until restart), and `Ctrl+R` clears the field one writable layer at a time toward the default. The `tools` field opens a grouped tool list with a per-tool config editor (permission, allow/deny lists, `Ctrl+E` for raw JSON). Enabling/disabling whole MCP servers or connectors stays in `/mcp`.
+- `/sandbox` - Opens `/config` → Permissions at the Sandbox setting when `experimental_enable_sandbox` is on.
 - `/model` - Select active model. The picker's `/` focuses a fuzzy search that filters the list live; arrows move, Enter saves to config, `s` keeps the pick for this session only, Esc leaves search, clears the filter, then closes. When your plan locks a model, opening the picker checks for models a plan upgrade unlocked ("· Checking for new models…" next to the title) and adds them to the open list. While your account offers Vibe Pro, locked models are listed dimmed after the others under "Upgrade to use": Enter on one opens the plans page in the browser and `c` copies its link, without changing the model; when you have Vibe Pro on another API key, the line says to run `vibe --setup` instead. A locked model you pinned is listed there even without the offer. Models whose provider key is missing are listed last under "Add an API key to use"; picking one asks for the key in a masked field and stores it (system keyring, or `~/.vibe/.env` when there is none) before switching. The footer shows the active model and its thinking level (`Name[level]`) before the context gauge; clicking it opens `/model` and keeps the prompt being typed (also while a turn runs, like the typed command).
 - `/thinking`, `/effort` - Select thinking level; `/thinking <level>` (e.g. `/thinking high`) saves a level the model offers without opening the picker. A custom agent that sets `thinking` in its file owns its model's level while it is active: a pick there is accepted and has no effect
 - `/theme` - Select UI theme; `auto` follows terminal/OS appearance, `mistral-dark` and `mistral-light` use the Mistral brand palette (persisted in config)
@@ -562,6 +565,14 @@ A text run whose agent finishes without an answer says so on stderr.
 - `/login` - Sign in (or re-authenticate / switch account) with your Mistral account via in-app OIDC (browser or device code) without leaving Vibe; automatically reloads session connectors upon completion
 - `/logout` - Sign out of Mistral Vibe and clear stored credentials (OIDC tokens, stored Mistral API key, auth mechanism, and cached account info)
 - `/copy` - Copy the last agent message to the clipboard
+- `/export [path]` - Save the whole conversation as a Markdown file: `## User`
+  and `## Assistant` sections, tool calls as `### Tool: <name>` with their
+  arguments and result in code blocks (no reasoning, images, or the reply still
+  streaming). By default it goes to `vibe-session-<short id>.md` in the session
+  folder (`-2`, `-3`… when that file exists); a path is relative to the session
+  folder, `~` for home, and a folder gets the default name. It never overwrites
+  a file. Also works while a turn runs, and over SSH, where `/copy` may not
+  reach your clipboard.
 - `/find [query]` - Search messages, tool calls and outputs in the current
   conversation (incremental background indexing and exact normalized substring
   matching starting at 2 characters: case-, accent-, combining-mark-, ligature-,
@@ -691,7 +702,10 @@ A text run whose agent finishes without an answer says so on stderr.
     least 140 columns wide; `PageUp`/`PageDown` or the wheel scroll it. The rows
     keep their order while the manager is open (new loops join at the bottom)
     and are sorted again when it reopens. `r` runs the highlighted loop now
-    (it fires as soon as the session is idle, then keeps its schedule), `d`
+    (it fires as soon as the session is idle, then keeps its schedule), `p`
+    pauses it (its row reads `paused`, it never fires and `r` is off, also
+    after a restart) and `p` again resumes it with the same prompt and
+    schedule, its next run counted from now, `d`
     deletes the highlighted loop at once, `n` opens a form (title, schedule as an interval like `10m` or a
     five-field cron, and multi-line instructions where `Ctrl+J` or
     `Shift+Enter` breaks the line; `Tab`/`Shift+Tab`, `↑↓` or a click move
@@ -702,7 +716,7 @@ A text run whose agent finishes without an answer says so on stderr.
     `Esc` closes.
   - The status rail above the input shows a loops chip while the session has
     loops: `◷ loop in 5m`, the soonest loop's next run, rounded to the minute
-    under an hour, then to the hour or day. Clicking it, or `Ctrl+X` then `o`,
+    under an hour, then to the hour or day, or `◷ loop paused` when every loop is paused. Clicking it, or `Ctrl+X` then `o`,
     opens the manager like bare `/loop`; the loop list is a rail window, so
     `←→` (or `Tab`/`Shift+Tab`) move to the next item's window. The chip is the
     rail's leftmost: on a narrow terminal it is the first to shrink (`◷ 5m`)
@@ -1075,7 +1089,7 @@ Prompts submitted while the agent is running are accepted by the app server
 and sent one at a time: each queued prompt becomes its own turn once the
 previous one finishes, like in Vibe Desktop. Each queued prompt stays
 individually editable and removable. This includes plain prompts, `/skill ...`
-prompts, and prompts with `@` mentions. `!bash` and non-side-channel slash
+prompts, and prompts with `@` mentions. Non-side-channel slash
 commands require an idle session and are rejected while busy
 with a notice above the input that stays until the next key. **Ctrl+C** removes the newest queued prompt (LIFO); **Esc**
 interrupts the active turn and pauses the remaining queue; pressing Enter
@@ -1085,12 +1099,16 @@ leaves the loading line to the interrupt hint and the status rail. An empty
 Enter (or Ctrl+Enter) steers the oldest queued prompt into the running turn;
 the others stay queued.
 
-A prompt submitted while a `!` command runs is queued the same way: its turn
-starts once the command ends, so the agent sees the command's output, also when
-the command exits non-zero or times out. **Esc** on the command interrupts it
-and pauses the queue, as for a turn. A
-non-side-channel slash command waits for the command too. A second `!` command
-is rejected until the first one ends.
+`!` commands are never queued: they run at once, beside a running turn and
+beside each other. A paused queue or a history operation in flight (`/compact`,
+`/clear`, `/retry`) refuses one; while the session starts, it waits. A command
+that ends while no turn runs adds its output to the model's context; one that
+ends during a turn does not, and a notice says so. Prompts submitted while a `!`
+command runs are queued: their turn starts once the command ends, so the agent
+sees the command's output, also when the command exits non-zero or times out.
+**Esc** (or **Ctrl+C** once the queue is empty) interrupts every running `!`
+command and pauses the queue, as for a turn; during a turn it interrupts the
+turn first. A non-side-channel slash command waits for the commands too.
 
 Allowlisted slash commands (`side_channel=True`) run immediately via a
 side channel while the agent or bash is busy, or while prompts are queued.

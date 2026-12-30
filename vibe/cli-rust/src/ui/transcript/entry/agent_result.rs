@@ -10,16 +10,14 @@ use crate::ui::theme;
 /// `✕ qa-tester failed: <error>` or `⚠ qa-tester stopped: <reason>`; a failure
 /// adds a muted line saying the subagent keeps its work and the main agent can resume it.
 pub(super) fn push_agent_result(lines: &mut LinkedLines, result: &AgentResultEntry, width: u16) {
-    let (glyph, verb, color) = match result.outcome {
-        AgentResultOutcome::Failed => ("✕", "failed", theme::error()),
-        AgentResultOutcome::Cancelled => ("⚠", "stopped", theme::warning()),
-        AgentResultOutcome::Completed | AgentResultOutcome::Unknown => return,
+    let Some(headline) = result.headline() else {
+        return;
+    };
+    let (glyph, color) = match result.outcome {
+        AgentResultOutcome::Failed => ("✕", theme::error()),
+        _ => ("⚠", theme::warning()),
     };
     let name = result.agent_name();
-    let headline = match result.message.as_deref().map(str::trim) {
-        Some(message) if !message.is_empty() => format!("{name} {verb}: {message}"),
-        _ => format!("{name} {verb}"),
-    };
     let body_width = width.saturating_sub(2) as usize;
     lines.push_gap();
     let style = theme::text(color);

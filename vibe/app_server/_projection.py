@@ -158,6 +158,7 @@ def project_config_view(
         crash_reports_enabled=crash_reports_allowed(config),
         experimental_enable_registry_skills=config.experimental_enable_registry_skills,
         enable_pr_monitoring=config.enable_pr_monitoring,
+        experimental_enable_sandbox=config.experimental_enable_sandbox,
         experimental_enable_storage_usage=config.experimental_enable_storage_usage,
         experimental_shared_app_server=config.experimental_shared_app_server,
         experimental_shared_app_server_enforced=(

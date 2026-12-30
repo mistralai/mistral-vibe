@@ -242,6 +242,66 @@ fn word_motions_treat_a_paste_placeholder_as_one_word() {
 }
 
 #[test]
+fn word_motions_treat_a_mention_and_what_touches_it_as_one_word() {
+    // As Vim does with the mention's blanks as `_`; a caret Vim leaves inside the mention rests on its start.
+    let typed = |text: &str, (start, end), at, keys| {
+        let mut normal = app(Mode::Normal, text, at);
+        normal.chat_input.add_mention(start, end);
+        type_keys(&mut normal, keys)
+    };
+    let glued = "ab [Pasted 1200 characters]x.y cd";
+    assert_eq!(typed(glued, (3, 27), 0, "2W").1, 31);
+    assert_eq!(typed(glued, (3, 27), 0, "2E").1, 29);
+    assert_eq!(typed(glued, (3, 27), 0, "d2W").0, "cd");
+    assert_eq!(typed(glued, (3, 27), 0, "d2E").0, " cd");
+    assert_eq!(typed(glued, (3, 27), 3, "dE").0, "ab  cd");
+    assert_eq!(typed(glued, (3, 27), 3, "cEX⎋").0, "ab X cd");
+    assert_eq!(typed(glued, (3, 27), 3, "cWX⎋").0, "ab X cd");
+    let touching = "a[Pasted 1200 characters]b c";
+    assert_eq!(typed(touching, (1, 25), 0, "dE").0, " c");
+    assert_eq!(typed(touching, (1, 25), 0, "cWX⎋").0, "X c");
+    assert_eq!(typed(touching, (1, 25), 27, "B").1, 0);
+    assert_eq!(typed(touching, (1, 25), 27, "dB").0, "c");
+    let alone = "ab [Pasted 1200 characters] cd";
+    assert_eq!(typed(alone, (3, 27), 0, "2E").1, 3);
+    assert_eq!(typed(alone, (3, 27), 0, "3E").1, 29);
+    assert_eq!(typed(alone, (3, 27), 28, "2B").1, 0);
+    assert_eq!(typed(alone, (3, 27), 28, "2gE").1, 1);
+    assert_eq!(typed(alone, (3, 27), 28, "v2Bd").0, "d");
+    // From a mention's start the `E` motion goes past it, while `dE` takes the mention alone.
+    assert_eq!(typed(alone, (3, 27), 3, "E").1, 29);
+    assert_eq!(typed(alone, (3, 27), 3, "dE").0, "ab  cd");
+    assert_eq!(typed(alone, (3, 27), 3, "vEd").0, "ab ");
+    let path = "ab @src/a.txt cd";
+    assert_eq!(typed(path, (3, 13), 0, "2E").1, 3);
+    assert_eq!(typed(path, (3, 13), 0, "v2Ed").0, " cd");
+    // A macOS screenshot path holds U+202F, a blank too.
+    let shot = "ab @'/tmp/Shot 10.00\u{202f}AM.png' cd";
+    assert_eq!(typed(shot, (3, 30), 0, "2W").1, 31);
+    assert_eq!(typed(shot, (3, 30), 0, "3E").1, 32);
+    assert_eq!(typed(shot, (3, 30), 31, "2B").1, 0);
+    assert_eq!(typed(shot, (3, 30), 31, "d2B").0, "cd");
+    // `B` that cannot reach a WORD start before an empty first line cancels the operator.
+    let first = "\n[Pasted 1200 characters] x";
+    assert_eq!(typed(first, (1, 25), 26, "d3B"), (first.to_owned(), 0));
+    // `E` going on from one placeholder stops on the next one's start.
+    let two = "[Pasted 1200 characters]\n[Pasted 1200 characters]";
+    let mut both = app(Mode::Normal, two, 0);
+    both.chat_input.add_mention(0, 24);
+    both.chat_input.add_mention(25, 49);
+    assert_eq!(type_keys(&mut both, "E").1, 25);
+    // A WORD ending on a mention's multi-byte blank still ends on a character.
+    let tail = "ab [x\u{202f} cd";
+    assert_eq!(typed(tail, (3, 8), 3, "dE"), ("ab  cd".to_owned(), 3));
+    for keys in ["dE", "cEZ⎋", "yEP", "cWZ⎋", "E", "v2Ed"] {
+        typed(tail, (3, 8), 3, keys);
+    }
+    for keys in ["dgE", "gE", "d2gE", "B", "2B"] {
+        typed(tail, (3, 8), 9, keys);
+    }
+}
+
+#[test]
 fn delete_word_takes_a_mention_and_its_trailing_blank() {
     let deleted = |text: &str, end, keys| {
         let mut normal = app(Mode::Normal, text, 0);

@@ -56,7 +56,7 @@ struct CheckpointVersionProbe {
 /// The `checkpoint_version` of the saved checkpoint `value` when a newer build
 /// saved it, in a version this build does not restore, so a Runtime can tell it
 /// from a damaged one before it restores it. `None` for any other value: one
-/// this build restores, an older or a damaged one, which `decode_checkpoint`
+/// this build restores, an older or a damaged one, which `Checkpoint::load`
 /// refuses as before.
 pub(crate) fn checkpoint_requires_newer_reader(value: &str) -> Option<u64> {
     let version = serde_json::from_str::<CheckpointVersionProbe>(value)
@@ -85,13 +85,22 @@ pub(crate) fn checkpoint_requires_newer_reader_from<R: std::io::Read>(
     Ok(version.filter(|version| *version > u64::from(v1::CHECKPOINT_VERSION)))
 }
 
-pub(crate) fn decode_checkpoint(value: &str) -> Result<Checkpoint, String> {
-    let version: CheckpointVersionProbe = serde_json::from_str(value)
-        .map_err(|error| format!("invalid session checkpoint JSON: {error}"))?;
-    match version.checkpoint_version {
-        version if version == u64::from(v1::CHECKPOINT_VERSION) => serde_json::from_str(value)
-            .map(|checkpoint| Checkpoint(CheckpointVersion::V1(checkpoint)))
-            .map_err(|error| format!("invalid session checkpoint JSON: {error}")),
-        version => Err(format!("unsupported session checkpoint version {version}")),
+impl Checkpoint {
+    /// Reads a saved checkpoint: the only reader. A version this build does not
+    /// read is refused before any field of the checkpoint is read.
+    pub(crate) fn load(value: &str) -> Result<Self, String> {
+        let version: CheckpointVersionProbe = serde_json::from_str(value)
+            .map_err(|error| format!("invalid session checkpoint JSON: {error}"))?;
+        match version.checkpoint_version {
+            version if version == u64::from(v1::CHECKPOINT_VERSION) => serde_json::from_str(value)
+                .map(|checkpoint| Self(CheckpointVersion::V1(checkpoint)))
+                .map_err(|error| format!("invalid session checkpoint JSON: {error}")),
+            version => Err(format!("unsupported session checkpoint version {version}")),
+        }
+    }
+
+    /// The saved form of the checkpoint: the latest version. The only writer.
+    pub(crate) fn save(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| error.to_string())
     }
 }

@@ -27,6 +27,7 @@ from vibe.app_server.protocol import (
     PageRequest,
     SessionCompactParams,
     SessionHistoryListParams,
+    SessionHistoryListResponse,
     SessionOptions,
     SessionReadParams,
     SessionResumeParams,
@@ -54,11 +55,13 @@ def _old_entry(session_id: str, index: int) -> dict[str, Any]:
     }
 
 
-def _grow_history(storage_root: Path, session_id: str) -> None:
+def _grow_history(
+    storage_root: Path, session_id: str, count: int = OLD_ENTRIES
+) -> None:
     store = UnifiedSessionStore(storage_root, session_id)
     stored = store.load_full_for_runtime()
     snapshot = stored.projection_state.snapshot
-    old = [_old_entry(session_id, index) for index in range(OLD_ENTRIES)]
+    old = [_old_entry(session_id, index) for index in range(count)]
     store.write_generation(
         checkpoint=stored.checkpoint,
         runtime_state=stored.runtime_state,
@@ -93,6 +96,59 @@ async def _turn(adapter: UnifiedHarnessBackendAdapter, text: str) -> None:
                     return
     finally:
         await events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_paging_a_closed_session_does_not_reproject_the_tail_on_every_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """After paging deep into a session, revisit the same tail in smaller pages."""
+    from vibe.app_server import _session_projection as projection
+
+    use_answering_model(monkeypatch)
+    options = _options(tmp_path)
+    host = await api_host(tmp_path, options, process_services=process_services)
+    try:
+        started = await host.start(SessionStartParams(agent_config=options))
+        session_id = started.backend.session_id
+        await _turn(cast(UnifiedHarnessBackendAdapter, started.backend), "first")
+    finally:
+        await host.shutdown()
+    _grow_history(tmp_path / "sessions", session_id, count=1200)
+
+    host = await api_host(tmp_path, options, process_services=process_services)
+    try:
+        # The Harness's _host._snapshot returns the newest raw entries, not a
+        # page at the cursor. Only the requested public rows need projecting.
+        async def older(cursor: str) -> SessionHistoryListResponse:
+            return await host.list_history(
+                SessionHistoryListParams(
+                    session_id=session_id, page=PageRequest(cursor=cursor, limit=40)
+                )
+            )
+
+        assert (await older("old-100")).next_cursor == "old-60"
+        project = projection.project_raw_history_entry
+        visits = 0
+
+        def count(*args: Any, **kwargs: Any) -> Any:
+            nonlocal visits
+            visits += 1
+            return project(*args, **kwargs)
+
+        monkeypatch.setattr(projection, "project_raw_history_entry", count)
+        cursor = "old-1100"
+        ids: list[str] = []
+        for _ in range(4):
+            page = await older(cursor)
+            assert page.next_cursor is not None
+            assert page.previous_cursor == page.items[-1].id
+            ids = [entry.id for entry in page.items] + ids
+            cursor = page.next_cursor
+        assert ids == [f"old-{index}" for index in range(940, 1100)]
+        assert visits <= 2 * len(ids)
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

@@ -35,6 +35,26 @@ async fn slash_commands_during_starting_are_deferred() {
     }
 }
 
+#[tokio::test]
+async fn sandbox_waits_for_the_flag_before_opening_permissions() {
+    use vibe_rs::commands::waiting;
+
+    for enabled in [true, false] {
+        let mut app = with_status(Status::Starting);
+        let (tx, _rx) = mpsc::channel(1);
+        let client = stub();
+        app.chat_input.load_full_text("/sandbox".to_owned());
+        submission::submit(&mut app, &client, &tx);
+        assert_eq!(waiting::next_command(&app), Some("/sandbox"));
+
+        app.config_screen.sandbox_available = enabled;
+        app.session.status = Status::Ready;
+        assert!(waiting::flush(&mut app, &client, &tx));
+        assert_eq!(app.config_screen.open, enabled);
+        assert_eq!(notice_text(&app).is_some(), !enabled);
+    }
+}
+
 /// `/exit` while starting quits at once, as Ctrl+C does, instead of waiting for the session.
 #[tokio::test]
 async fn exit_while_starting_quits_at_once() {

@@ -52,6 +52,7 @@ from vibe.app_server._connection_protocol import (
     InitializeResponse as InitializeResponse,
     PlatformCredentialsCapability as PlatformCredentialsCapability,
     PlatformCredentialsInvalidatedParams as PlatformCredentialsInvalidatedParams,
+    PlatformCredentialsRegistration as PlatformCredentialsRegistration,
     PlatformCredentialsResolveParams as PlatformCredentialsResolveParams,
     PlatformCredentialsResolveResponse as PlatformCredentialsResolveResponse,
     PlatformCredentialsSnapshot as PlatformCredentialsSnapshot,
@@ -188,6 +189,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "loops/create",
     "loops/delete",
     "loops/list",
+    "loops/pause",
+    "loops/resume",
     "loops/run",
     "loops/preview",
     "loops/update",
@@ -610,8 +613,9 @@ type SessionStartProject = Annotated[
 class SessionStartParams(SessionOpenParams):
     idempotency_key: str | None = None
     # Written to the session metadata; forks and replacements inherit their source's.
-    # Absent leaves the session unstamped, as a CLI session is. "none" without a cwd
-    # runs the session in a new scratch folder.
+    # Absent, as from the CLI and vibe-acp, stamps the local project whose folder
+    # holds the cwd, or leaves the session unstamped. "none" without a cwd runs the
+    # session in a new scratch folder.
     project: SessionStartProject | None = None
     kind: SessionKind = SessionKind.NORMAL
     # Applied before the first turn, as the matching mid-session changes are.
@@ -1551,6 +1555,7 @@ class SessionShellCommandParams(ProtocolModel):
 class SessionShellCommandResponse(ProtocolModel):
     accepted: Literal[True] = True
     last_event_id: int
+    context_injected: bool = True
 
 
 class ImportJobStartParams(ProtocolModel):
@@ -4100,6 +4105,12 @@ class SetupAuthStatusResponse(ProtocolModel):
         "process_env",
         "unsupported_provider",
     ]
+    # Optional additive mechanism for authenticated clients (for example,
+    # distinguishing a CLI OIDC session from a stored keyring API key while
+    # keeping ``authState: "os_keyring"`` backwards-compatible for older builds).
+    auth_mechanism: Literal["oidc", "api_key"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     sign_out_available: bool
     custom_domain: str | None = None
     custom_domain_locked: bool = False
@@ -4524,6 +4535,26 @@ class LoopsRunParams(ProtocolModel):
 
 
 class LoopsRunResponse(ProtocolModel):
+    loop: ScheduledLoop
+
+
+class LoopsPauseParams(ProtocolModel):
+    # Stops the loop from running until it is resumed; it keeps its schedule.
+    session_id: str
+    loop_id: str
+
+
+class LoopsPauseResponse(ProtocolModel):
+    loop: ScheduledLoop
+
+
+class LoopsResumeParams(ProtocolModel):
+    # Schedules a paused loop's next run from now.
+    session_id: str
+    loop_id: str
+
+
+class LoopsResumeResponse(ProtocolModel):
     loop: ScheduledLoop
 
 
@@ -5150,11 +5181,20 @@ class SessionPeerReadParams(ProtocolModel):
     cursor: str | None = None
     include_tool_calls: bool = False
     max_message_chars: int = Field(ge=1)
+    # The `id` of a message an earlier read cut: reads only that message, from
+    # `offset`, in place of a page.
+    message_id: str | None = None
+    offset: int = Field(default=0, ge=0)
 
 
 class PeerSessionMessage(ProtocolModel):
     role: Literal["user", "assistant", "tool"]
     text: str
+    # Set only when `text` was cut: what reads the rest of the message.
+    id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    next_offset: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SessionPeerReadResponse(ProtocolModel):

@@ -177,6 +177,7 @@ async def test_create_writes_the_project_and_lists_it(
     )
 
     assert str(UUID(created.id)) == created.id
+    assert UUID(created.id).version == 7
     assert created.name == "Textual"
     assert created.root_paths == [str(root.resolve())]
     assert created.cloud is None
@@ -845,7 +846,7 @@ async def test_list_imports_project_links_as_backed_projects(
         ("Repo", [str(repo.resolve())], _backed("cloud-repo")),
         ("Folder", [str(folder.resolve())], _backed("cloud-folder")),
     ]
-    assert all(str(UUID(p.id)) == p.id for p in projects)
+    assert all(str(UUID(p.id)) == p.id and UUID(p.id).version == 7 for p in projects)
     assert all(p.created_at == p.updated_at for p in projects)
     assert _read_store(config_dir)["projects"][0] == {
         "id": projects[0].id,
@@ -1529,6 +1530,7 @@ async def test_link_creates_a_backed_project_for_a_new_folder(
     linked = await _mutate("projects/link", _link_params(root))
 
     assert str(UUID(linked.id)) == linked.id
+    assert UUID(linked.id).version == 7
     assert (linked.name, linked.root_paths, linked.cloud) == (
         "Team project",
         [str(root.resolve())],

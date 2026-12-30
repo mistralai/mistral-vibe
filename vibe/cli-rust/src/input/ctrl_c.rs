@@ -118,10 +118,7 @@ pub fn step(app: &App) -> Step {
         // A picker hides the queue and the turn behind it, so never drop or interrupt them.
         (app.picker_focused(), Step::ArmQuit),
         (message_queue::has_removable(app), Step::DropQueued),
-        (
-            app.session.shell_operation_id.is_some(),
-            Step::InterruptShell,
-        ),
+        (shell::interruptible(app), Step::InterruptShell),
         (
             matches!(app.session.status, Status::Generating { .. }),
             Step::InterruptTurn,

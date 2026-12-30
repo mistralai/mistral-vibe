@@ -215,7 +215,10 @@ class FakePolicy:
         self.decided.append((call, rules))
         if self.raises:
             raise RuntimeError("classifier down")
-        return PolicyAnswer(self.decision, {"verdict": "x"})
+        decision: Any = (
+            self.decision(rules) if callable(self.decision) else self.decision
+        )
+        return PolicyAnswer(decision, {"verdict": "x"})
 
     async def settled(self, call: GatedCall, settlement: Settlement) -> None:
         if self.settle_raises:
@@ -2452,8 +2455,13 @@ async def test_an_allowlisted_outside_call_to_a_guarded_file_still_asks(
     await settle(harness.gate(), opened)
 
     assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-1"]
-    assert policy.decided == []
+    assert len(policy.decided) == (1 if smart else 0)
     assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+    if smart:
+        assert policy.decided[0][0].resolved_path == target
+        assert policy.decided[0][1].allowed_by == "rules"
+        assert harness.prompts.held_reasons[0] is not None
+        assert harness.lines[0].reason is None
 
 
 @pytest.mark.asyncio
@@ -2471,33 +2479,101 @@ async def test_outside_default_scope_deny_rules_win_over_bypass() -> None:
     ]
 
 
+APPROVE_OUTSIDE = UserAnswer("approve", allow_outside_default_scope=True)
+OUTSIDE_PATH = "/outside/file.txt"
+
+
 @pytest.mark.asyncio
-async def test_outside_default_scope_ignores_session_grants_and_smart_approve() -> None:
-    policy = FakePolicy(decision=Allow("safe"))
+@pytest.mark.parametrize("smart", [False, True])
+@pytest.mark.parametrize(
+    ("resolved_path", "authorized_path", "grant_kind", "allows", "bound"),
+    [
+        # Unbound: missing, blank, or mismatched resolved_path never binds.
+        (None, OUTSIDE_PATH, "path", False, False),
+        ("   ", "   ", "path", False, False),
+        (OUTSIDE_PATH, "/outside/other.txt", "path", False, False),
+        # Bound, but non-path session grants cannot auto-allow outside calls.
+        (OUTSIDE_PATH, OUTSIDE_PATH, None, False, True),
+        (OUTSIDE_PATH, OUTSIDE_PATH, "tool", False, True),
+        (OUTSIDE_PATH, OUTSIDE_PATH, "workspace_edits", False, True),
+        # Bound with a path-scoped session grant auto-allows.
+        (OUTSIDE_PATH, OUTSIDE_PATH, "path", True, True),
+        (OUTSIDE_PATH, OUTSIDE_PATH, "paths_under", True, True),
+        (OUTSIDE_PATH, OUTSIDE_PATH, "reads_under", True, True),
+    ],
+)
+async def test_outside_call_binding_and_session_grant_scopes(
+    smart: bool,
+    resolved_path: str | None,
+    authorized_path: str,
+    grant_kind: str | None,
+    allows: bool,
+    bound: bool,
+) -> None:
+    policy = FakePolicy(Allow("ok") if allows else AskUser("Risky"))
+    harness = Harness(
+        smart=smart, policy=policy, prompts=FakePrompts([APPROVE_OUTSIDE])
+    )
+    harness.rules.remembered.add((
+        ROOT,
+        "file_system.read_file",
+        _call({"path": OUTSIDE_PATH}),
+    ))
+    harness.rules.answers[("file_system.read_file", None)] = RuleAnswer(
+        "allow",
+        allow_source="session_grant",
+        grant_scope_kind=grant_kind,
+        authorized_path=authorized_path,
+    )
+
+    await settle(harness.gate(), replace(outside_read(), resolved_path=resolved_path))
+
+    shown_ids = [callback_id for callback_id, _, _ in harness.prompts.shown]
+    assert shown_ids == ([] if allows else ["callback-1"])
+    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+    assert len(policy.decided) == int(smart and bound)
+    if smart and bound:
+        assert policy.decided[0][1].allowed_by == ("rules" if allows else None)
+    else:
+        assert harness.lines[0].reason == (
+            "session_grant_matched" if allows else "plain_ask"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decision", "headless", "expected_answer", "expected_source", "prompt_reason"),
+    [
+        (Allow("ok"), False, ALLOW_ONCE_OUTSIDE, "smart", None),
+        (Allow("ok"), True, ALLOW_ONCE_OUTSIDE, "smart", None),
+        (AskUser("no"), False, ALLOW_ONCE_OUTSIDE, "user", "no"),
+        (AskUser("no"), True, {"decision": "deny", "reason": "no"}, "smart", None),
+        (Deny("no"), False, {"decision": "deny", "reason": "no"}, "smart", None),
+    ],
+)
+async def test_smart_approve_decisions_on_bound_outside_call(
+    decision: Any,
+    headless: bool,
+    expected_answer: Mapping[str, JsonValue],
+    expected_source: str,
+    prompt_reason: str | None,
+) -> None:
     harness = Harness(
         smart=True,
-        policy=policy,
-        prompts=FakePrompts(
-            replies=[UserAnswer("approve", allow_outside_default_scope=True)]
-        ),
+        policy=FakePolicy(decision),
+        headless=headless,
+        prompts=FakePrompts([APPROVE_OUTSIDE]),
     )
-    harness.rules.builtin_modes["file_system.write_file"] = "allow"
-    harness.rules.answers[("file_system.write_file", None)] = RuleAnswer(
-        "allow", allow_source="session_grant"
+    harness.rules.answers[("file_system.read_file", None)] = RuleAnswer(
+        "ask", authorized_path=OUTSIDE_PATH
     )
 
-    await settle(
-        harness.gate(),
-        approval(
-            "file_system.write_file",
-            arguments={"path": "/outside/file.txt", "content": "x"},
-            outside_default_scope=True,
-        ),
-    )
+    await settle(harness.gate(), outside_read())
 
-    assert [cid for cid, _, _ in harness.prompts.shown] == ["callback-1"]
-    assert policy.decided == []
-    assert harness.transport.answers == [(ROOT, "callback-1", ALLOW_ONCE_OUTSIDE)]
+    shown_reasons = [reason for _, reason, _ in harness.prompts.shown]
+    assert shown_reasons == ([] if prompt_reason is None else [prompt_reason])
+    assert harness.transport.answers == [(ROOT, "callback-1", expected_answer)]
+    assert harness.lines[0].source == expected_source
 
 
 @pytest.mark.asyncio
@@ -2522,36 +2598,82 @@ async def test_outside_default_scope_headless_denies_without_headless_prompt_fla
 
 
 @pytest.mark.asyncio
-async def test_outside_default_scope_queued_recheck_does_not_auto_allow() -> None:
-    gate_hold = asyncio.Event()
-    prompts = FakePrompts(
-        replies=[UserAnswer("approve_for_session"), UserAnswer("deny")], hold=gate_hold
-    )
-    harness = Harness(prompts=prompts)
-    gate = harness.gate()
+@pytest.mark.parametrize("smart", [False, True])
+@pytest.mark.parametrize(
+    ("resolved_path", "grant_kind", "auto_allows"),
+    [
+        (OUTSIDE_PATH, "workspace_edits", False),
+        (OUTSIDE_PATH, "tool", False),
+        (OUTSIDE_PATH, "paths_under", True),
+        (None, "paths_under", False),
+    ],
+)
+async def test_outside_default_scope_queued_recheck_honors_only_path_grants(
+    smart: bool, resolved_path: str | None, grant_kind: str, auto_allows: bool
+) -> None:
+    class Rules(FakeRules):
+        async def decide(
+            self, route: str, arguments: Mapping[str, JsonValue], *, profile: str | None
+        ) -> RuleAnswer:
+            del route, profile
+            if arguments.get("path") == "/work/a.txt":
+                return RuleAnswer("ask", required_permissions=(COMMAND_PERMISSION,))
+            if not self.granted:
+                return RuleAnswer("ask", authorized_path=OUTSIDE_PATH)
+            return RuleAnswer(
+                "allow",
+                allow_source="session_grant",
+                grant_scope_kind=grant_kind,
+                authorized_path=OUTSIDE_PATH,
+                remembered_by=frozenset({ROOT}),
+            )
 
+    hold = asyncio.Event()
+    replies = [UserAnswer("approve_for_session")]
+    if not auto_allows:
+        replies.append(UserAnswer("deny"))
+    policy = (
+        FakePolicy(
+            lambda rules: Allow("ok") if rules.allowed_by == "rules" else AskUser("no")
+        )
+        if smart
+        else None
+    )
+    harness = Harness(
+        rules=Rules(),
+        smart=smart,
+        policy=policy,
+        prompts=FakePrompts(replies, hold=hold),
+    )
+
+    gate = harness.gate()
+    gate.opened(approval("file_system.write_file", arguments={"path": "/work/a.txt"}))
+    await asyncio.sleep(0)
     gate.opened(
-        approval(
-            "file_system.write_file",
-            number=1,
-            arguments={"path": "/work/a.txt", "content": "a"},
+        replace(
+            outside_read(OUTSIDE_PATH),
+            callback_id="callback-2",
+            tool_call_id="call-2",
+            resolved_path=resolved_path,
         )
     )
-    gate.opened(
-        approval(
-            "file_system.write_file",
-            number=2,
-            arguments={"path": "/outside/b.txt", "content": "b"},
-            outside_default_scope=True,
-        )
-    )
-    gate_hold.set()
+    await asyncio.sleep(0)
+    hold.set()
     await gate.wait_idle()
 
-    assert [cid for cid, _, _ in prompts.shown] == ["callback-1", "callback-2"]
-    answers_by_id = {cid: out for _, cid, out in harness.transport.answers}
-    assert answers_by_id["callback-1"] == ALLOW_ONCE
-    assert answers_by_id["callback-2"]["decision"] == "deny"
+    shown_ids = [callback_id for callback_id, _, _ in harness.prompts.shown]
+    assert shown_ids == (
+        ["callback-1"] if auto_allows else ["callback-1", "callback-2"]
+    )
+    answers_by_id = {
+        callback_id: output for _, callback_id, output in harness.transport.answers
+    }
+    answer = answers_by_id["callback-2"]
+    assert (
+        (answer == ALLOW_ONCE_OUTSIDE)
+        if auto_allows
+        else (answer["decision"] == "deny")
+    )
 
 
 @pytest.mark.asyncio

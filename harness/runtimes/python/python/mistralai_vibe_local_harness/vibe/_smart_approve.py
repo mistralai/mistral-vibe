@@ -56,7 +56,10 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderRetry,
 )
 from mistralai_vibe_local_harness.vibe._sampling_refusal import without_refused_sampling
-from mistralai_vibe_local_harness.vibe._tool_policy import call_key
+from mistralai_vibe_local_harness.vibe._tool_policy import (
+    call_key,
+    without_display_only_arguments,
+)
 from mistralai_vibe_local_harness.vibe._utility_completion import (
     CompletionFn,
     UtilityCompletionError,
@@ -72,12 +75,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SMART_APPROVE_MODEL = "mistral-small-latest"
 
-# Per-call classify budget. The gate blocks the tool on this completion and calls
-# are serialized, so a turn with N non-precleared tools pays up to N of these back
-# to back -- keep it tight for an interactive TUI. A timeout maps to ERROR ->
-# escalate (never a silent allow), so a slow classifier degrades to a prompt, not a
-# hang.
-_CLASSIFY_TIMEOUT_S = 10.0
 _MAX_ARGS_CHARS = 3000
 _MAX_USER_MESSAGE_CHARS = 2000
 _MAX_ERROR_DETAIL_CHARS = 200
@@ -194,7 +191,8 @@ def build_classification_request(
     ``judged`` is the request in force and its answers
     (``_LocalActionState.judged_request``). ``messages``, the model input, is
     the published package's older call shape, kept for its callers and
-    deprecated: the request is judged from it alone, with nothing pending.
+    deprecated until mistral-vibe 3.3.0 removes it: the request is judged from
+    it alone, with nothing pending.
     ``project_roots`` is which writable roots are checkouts, as decided when
     the roots were configured; without it, the disk is read now.
     """
@@ -204,8 +202,8 @@ def build_classification_request(
                 "build_classification_request needs judged (or, deprecated, messages)"
             )
         warnings.warn(
-            "build_classification_request(call, messages) is deprecated; "
-            "pass judged=judged_request(messages) instead",
+            "build_classification_request(call, messages) is deprecated and will be "
+            "removed in mistral-vibe 3.3.0; pass judged=judged_request(messages) instead",
             DeprecationWarning,
             stacklevel=2,
         )
@@ -278,8 +276,8 @@ async def classify_tool_call(
     """
     factory = classifier_factory or default_tool_risk_classifier
     temperature, top_p = _classifier_sampling(config.active_model, classify_model)
-    reasoning, picks_own_sampling = _classifier_card(
-        config.active_model, classify_model
+    reasoning, picks_own_sampling, signed_thinking_blocks = _classifier_card(
+        config, classify_model
     )
     # Classify with the least reasoning the classifier model takes; thinking="off"
     # leaves a model with unknown levels without a reasoning field.
@@ -296,6 +294,7 @@ async def classify_tool_call(
                 max_output_tokens=None,
                 reasoning=reasoning,
                 picks_own_sampling=picks_own_sampling,
+                signed_thinking_blocks=signed_thinking_blocks,
                 request_thinking=REASONING_LOWEST,
                 pricing=config.classifier_pricing,
             ),
@@ -361,19 +360,34 @@ async def _classify_safely(
 
 
 def _classifier_card(
-    session: LocalModelRoute, classify_model: str
-) -> tuple[ReasoningSupport | None, bool]:
-    """Return the classifier model's reasoning levels and whether it picks its own sampling.
+    config: LocalRuntimeAdapterConfig, classify_model: str
+) -> tuple[ReasoningSupport | None, bool, bool]:
+    """Return the classifier model's reasoning levels, sampling, and signed-thinking flags.
 
     The session route's facts belong to the session model; another model uses
-    its known row's, or none.
+    its known row's, and the levels the config lists for it where the row
+    states none.
     """
+    session = config.active_model
     if classify_model == session.model:
-        return session.reasoning, session.picks_own_sampling
+        return (
+            session.reasoning,
+            session.picks_own_sampling,
+            session.signed_thinking_blocks,
+        )
+    listed = (
+        config.classifier_reasoning
+        if classify_model == config.classifier_model
+        else None
+    )
     known = find_known_model(classify_model)
     if known is None:
-        return None, False
-    return known.reasoning, known.picks_own_sampling
+        return listed, False, False
+    return (
+        listed if known.reasoning is None else known.reasoning,
+        known.picks_own_sampling,
+        known.signed_thinking_blocks,
+    )
 
 
 def _classifier_sampling(
@@ -488,12 +502,14 @@ class ModelRiskClassifier:
         config: LocalRuntimeAdapterConfig,
         *,
         prompt: str | None = None,
-        timeout_s: float = _CLASSIFY_TIMEOUT_S,
+        timeout_s: float | None = None,
         complete: CompletionFn | None = None,
     ) -> None:
         self._config = config
         self._prompt = prompt if prompt is not None else _CLASSIFIER_PROMPT
-        self._timeout_s = timeout_s
+        self._timeout_s = (
+            config.classifier_timeout_s if timeout_s is None else timeout_s
+        )
         # A test seam; production selects the adapter from the (possibly
         # overlaid) backend so the classifier can run on its own provider route.
         self._complete = complete
@@ -508,6 +524,10 @@ class ModelRiskClassifier:
             ),
         ]
         run_config = _classifier_completion_config(self._config)
+        # The stream's first-output wait must not end the call before its budget.
+        run_config = replace(
+            run_config, timeout_s=max(run_config.timeout_s, self._timeout_s)
+        )
         route = run_config.active_model
         credential = await run_config.credentials.resolve()
         if isinstance(credential, ProviderAuthRequired):
@@ -813,18 +833,15 @@ def _relative_to_roots(
 
 
 def classified_arguments(call: RustExternalToolCall) -> JsonObject:
-    """The call's arguments without a bash ``description``: the model writes it
-    for the user, so it must not sway the verdict or split a session grant.
+    """The call's arguments without display-only fields such as a bash or
+    ``process.start`` ``description``: the model writes them for the user, so
+    they must not sway the verdict or split a session grant.
 
     The Harness Core applies the same rule to permission rules and grant keys
     (``PublicArguments``).
     """
-    if (
-        isinstance(call, RustRuntimeBuiltinToolCall)
-        and call.name == "file_system.bash"
-        and "description" in call.arguments
-    ):
-        return {k: v for k, v in call.arguments.items() if k != "description"}
+    if isinstance(call, RustRuntimeBuiltinToolCall):
+        return without_display_only_arguments(call.name, call.arguments)
     return call.arguments
 
 

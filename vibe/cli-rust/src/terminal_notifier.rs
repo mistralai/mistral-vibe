@@ -59,12 +59,15 @@ pub struct TerminalNotifier {
     dirty: bool,
 }
 
+/// The terminal title of a session with no title.
+const UNTITLED: &str = "Vibe";
+
 impl Default for TerminalNotifier {
     fn default() -> Self {
         Self {
             program_status_detection: Default::default(),
             protocol_presentation: false,
-            default_title: "Vibe".to_owned(),
+            default_title: UNTITLED.to_owned(),
             outcome: None,
             last_title: None,
             report_enabled: false,
@@ -89,10 +92,15 @@ impl TerminalNotifier {
         self.title_enabled = title_enabled;
     }
 
+    /// The session title; `None` while the session has none.
+    pub fn session_title(&self) -> Option<&str> {
+        Some(self.default_title.as_str()).filter(|title| *title != UNTITLED)
+    }
+
     pub fn set_default_title(&mut self, title: &str) {
         let title =
             title.trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '\u{1c}'..='\u{1f}'));
-        let title = if title.is_empty() { "Vibe" } else { title };
+        let title = if title.is_empty() { UNTITLED } else { title };
         if self.default_title != title {
             self.default_title = title.to_owned();
             self.dirty = true;
@@ -102,6 +110,11 @@ impl TerminalNotifier {
     pub fn clear_outcome(&mut self) {
         self.outcome = None;
         self.bell_context = None;
+    }
+
+    /// Whether the outcome on show is a failure.
+    pub fn failed(&self) -> bool {
+        matches!(self.outcome, Some(Outcome::Error(_)))
     }
 
     /// Returns whether terminal focus changed (duplicate reports are common).
@@ -136,11 +149,10 @@ impl TerminalNotifier {
 
     pub fn remember_completion(&mut self, state: ProgramState) {
         match state {
-            ProgramState::Done => self.outcome = Some(Outcome::Done),
-            ProgramState::Error if !matches!(self.outcome, Some(Outcome::Error(_))) => {
-                self.set_error_message("Task failed");
-            }
-            ProgramState::Idle => self.clear_outcome(),
+            // Jobs overlap: one ending later never hides a failure; the next job's start clears it.
+            ProgramState::Done if !self.failed() => self.outcome = Some(Outcome::Done),
+            ProgramState::Error if !self.failed() => self.set_error_message("Task failed"),
+            ProgramState::Idle if !self.failed() => self.clear_outcome(),
             _ => {}
         }
     }
@@ -186,7 +198,11 @@ impl TerminalNotifier {
     }
 
     pub fn notify(&mut self, context: NotificationContext, now: UiInstant) {
-        if let NotificationContext::Goal { message, .. } = context {
+        if let NotificationContext::Goal {
+            message,
+            complete: false,
+        } = context
+        {
             self.set_error_message(message);
         }
         if !matches!(context, NotificationContext::ActionRequired) {

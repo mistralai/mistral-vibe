@@ -61,12 +61,12 @@ fn a_stopped_subagent_closes_its_open_and_queued_questions_only() {
         ask(&mut app, "q3", "child");
 
         for status in ["running", "blocked"] {
-            question_app::on_child_updated(&mut app, &child(status));
+            question_app::on_child_updated(&mut app, &child(status), None);
             assert_eq!(open_session(&app), Some("child"));
             assert_eq!(app.question_app.pending.len(), 2);
         }
 
-        question_app::on_child_updated(&mut app, &child(stopped));
+        question_app::on_child_updated(&mut app, &child(stopped), None);
 
         assert!(app.question_app.open, "{stopped}");
         assert_eq!(open_session(&app), Some("other"), "{stopped}");
@@ -83,7 +83,7 @@ fn closing_a_queued_question_resumes_the_loading_line() {
     assert!(!app.question_app.open);
     assert_eq!(app.view.loading.label(), "Asking question");
 
-    question_app::on_child_updated(&mut app, &child("idle"));
+    question_app::on_child_updated(&mut app, &child("idle"), None);
 
     assert!(app.question_app.pending.is_empty());
     assert_ne!(app.view.loading.label(), "Asking question");
@@ -99,7 +99,7 @@ fn closing_a_subagent_open_and_queued_questions_rings_no_bell() {
     app.terminal_notifier.take_bell();
     app.terminal_notifier.set_focus(false);
 
-    question_app::on_child_updated(&mut app, &child("idle"));
+    question_app::on_child_updated(&mut app, &child("idle"), None);
 
     assert!(!app.question_app.open);
     assert!(!app.terminal_notifier.take_bell());
@@ -125,7 +125,7 @@ fn a_stopped_subagent_without_questions_adds_no_notice() {
     let mut app = app();
     ask(&mut app, "q1", "other");
 
-    question_app::on_child_updated(&mut app, &child("idle"));
+    question_app::on_child_updated(&mut app, &child("idle"), None);
 
     assert_eq!(open_session(&app), Some("other"));
     assert!(warnings(&app).is_empty());

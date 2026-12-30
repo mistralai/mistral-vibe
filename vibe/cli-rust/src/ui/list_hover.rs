@@ -2,7 +2,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use ratatui::Frame;
 
 use super::theme;
@@ -52,12 +52,22 @@ pub(crate) fn paint_link(buffer: &mut Buffer, area: Rect) {
 
 /// The faint hover background alone, for a clickable area that is not the active one.
 pub(crate) fn tint(buffer: &mut Buffer, area: Rect) {
+    fill(buffer, area, theme::block_hover_bg);
+}
+
+/// Navigation mode's cursor block, which must stand apart from a user message's band.
+pub(crate) fn nav_cursor(buffer: &mut Buffer, area: Rect) {
+    fill(buffer, area, theme::user::nav_cursor_bg);
+}
+
+/// Repaint the cells of `area` that share its first cell's background with `hover` of it.
+fn fill(buffer: &mut Buffer, area: Rect, hover: fn(Color) -> Color) {
     let area = area.intersection(buffer.area);
     if area.is_empty() {
         return;
     }
     let base = buffer[(area.x, area.y)].bg;
-    let hover = theme::block_hover_bg(base);
+    let hover = hover(base);
     for position in area.positions() {
         let cell = &mut buffer[position];
         if cell.bg == base {

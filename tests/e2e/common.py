@@ -130,13 +130,14 @@ def write_e2e_config(
     *,
     provider_name: str = "mock-provider",
     backend: str = "generic",
+    enable_connectors: bool = False,
     settings: Sequence[str] = (),
     model_settings: Sequence[str] = (),
 ) -> None:
     """Write a config routing `mock-model` to `api_base`.
 
     `settings` are extra top-level TOML lines; `model_settings` are extra lines
-    of the `mock-model` table.
+    of the `mock-model` table. Connectors stay off unless `enable_connectors`.
     """
     vibe_home.mkdir(parents=True, exist_ok=True)
     (vibe_home / "config.toml").write_text(
@@ -146,7 +147,7 @@ def write_e2e_config(
             "disable_welcome_banner_animation = true",
             # Keep runs offline: no experiments, connectors or managed config fetch.
             "enable_telemetry = false",
-            "enable_connectors = false",
+            f"enable_connectors = {str(enable_connectors).lower()}",
             f'vibe_base_url = "{api_base.removesuffix("/v1")}"',
             *settings,
             "",

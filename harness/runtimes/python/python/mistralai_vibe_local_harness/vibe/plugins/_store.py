@@ -183,7 +183,7 @@ def digest_plugin_tree(
 ) -> Sha256:
     """Digest a plugin tree without a store.
 
-    Public because the Host computes ``AgentConfig.plugins[].contentDigest``
+    Public because the Host computes ``AgentHarnessState.plugins[].contentDigest``
     before it sends ``session/start``, and both sides must run one
     implementation of the algorithm rather than two kept in step by hand.
     """

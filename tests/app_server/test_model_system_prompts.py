@@ -711,11 +711,13 @@ async def test_session_api_model_switch_with_differing_model_prompts_uses_config
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("headless", [False, True])
 async def test_declared_subagent_with_own_active_model_gets_its_own_model_prompt(
     tmp_path: Path,
     config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
+    headless: bool,
 ) -> None:
     """*Prepare*: A declared subagent pinning `active_model = "mistral-small"`
     with no custom `instructions` or `system_prompt_id`, while the parent
@@ -723,7 +725,7 @@ async def test_declared_subagent_with_own_active_model_gets_its_own_model_prompt
     per-model prompts for both models.
     *Do*: Build the session context and resolve its plugin/agent-type binding.
     *Assert*: The bound `DeclaredAgentTypeProfile` for that subagent carries
-    `_SMALL_PROMPT` and NOT the parent's `_LARGE_PROMPT`.
+    its own model prompt and retains the parent's interaction mode.
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     from vibe.app_server.protocol import SessionOptions
@@ -744,7 +746,7 @@ async def test_declared_subagent_with_own_active_model_gets_its_own_model_prompt
 
     process = HarnessProcess(services=process_services)
     context = await process.build_unified_session_context(
-        SessionOptions(cwd=str(tmp_path))
+        SessionOptions(cwd=str(tmp_path), headless=headless)
     )
     assert context.plugin_provider is not None
     # No prior ``context.derive()`` required: reads live config directly.
@@ -756,6 +758,7 @@ async def test_declared_subagent_with_own_active_model_gets_its_own_model_prompt
     assert helper_instructions is not None
     assert _SMALL_PROMPT in helper_instructions
     assert _LARGE_PROMPT not in helper_instructions
+    assert ("## Non-interactive run" in helper_instructions) is headless
 
 
 @pytest.mark.asyncio
@@ -1216,7 +1219,8 @@ def test_session_builtin_plugin_roots_drops_only_packaged_self_help_when_minimal
         == all_roots
     )
     assert session_builtin_plugin_roots(all_roots, minimal_harness_prompt=True) == [
-        desktop_plugin_root
+        packaged_cli_plugin_root() / "herdr",
+        desktop_plugin_root,
     ]
 
 
@@ -1282,18 +1286,20 @@ async def test_minimal_harness_prompt_stays_pinned_after_mid_session_growthbook_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("minimal", [False, True])
+@pytest.mark.parametrize("headless", [False, True])
 async def test_minimal_harness_prompt_omits_stock_guidance_surface_and_self_help_plugins(
     tmp_path: Path,
     config_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     process_services: ProcessServices,
     minimal: bool,
+    headless: bool,
 ) -> None:
     """*Prepare*: Cached GrowthBook sets `vibe_cli_minimal_harness_prompt` to
     `minimal`.
     *Do*: Start a session and run one turn through the Unified app server.
-    *Assert*: Control keeps the harness stock guidance, surface wrapper, and
-    packaged self-help plugin skills; treatment omits all three.
+    *Assert*: Headless always omits stock guidance, surface and self-help plugins.
+    Interactive sessions follow the experiment.
     """
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
@@ -1317,10 +1323,13 @@ async def test_minimal_harness_prompt_omits_stock_guidance_surface_and_self_help
     monkeypatch.setattr(EXECUTE_COMPLETION, recording)
 
     async with _client(process_services) as client:
-        session_id = await _start_session(client, tmp_path)
+        session_id = await _start_session(client, tmp_path, headless=headless)
         await _run_turn(client, session_id, "hi")
 
     (request,) = recording.agent_requests
-    assert ("### Surface:" in request.system) is (not minimal)
-    assert ("## Autonomy and initiative" in request.system) is (not minimal)
-    assert ("vibe:vibe" in request.system) is (not minimal)
+    assert ("## Non-interactive run" in request.system) is headless
+    assert ("### Surface:" in request.system) is (not (minimal or headless))
+    assert ("## Autonomy and initiative" in request.system) is (
+        not (minimal or headless)
+    )
+    assert ("vibe:vibe" in request.system) is (not (minimal or headless))

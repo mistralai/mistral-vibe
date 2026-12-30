@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import json
 
 import httpx2
 from pydantic import ValidationError
@@ -11,6 +12,7 @@ import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
+from mistralai_vibe_local_harness.vibe import ImageLimitRefusal
 from mistralai_vibe_local_harness.vibe._ssl import (
     build_ssl_context as harness_ssl_context,
 )
@@ -28,11 +30,16 @@ from vibe.app_server import _completion_facts
 from vibe.app_server._agent_socket import OUTCOME_ERROR_FIELD
 from vibe.app_server._completion_facts import (
     ModelFactsError,
+    SavedCompletionFacts,
     compile_agent_compaction_threshold,
     compile_agent_route_facts,
     compile_session_model_facts,
+    context_limit_key,
     provider_catalogue_fetcher,
+    refused_image_limit_from_pin,
+    refused_image_limit_to_pin,
 )
+from vibe.app_server._context_limits import PROCESS_CONTEXT_LIMITS
 from vibe.app_server.run_export import RunOutcome
 from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.types import Backend
@@ -111,21 +118,21 @@ def test_a_models_image_count_wins_over_the_table_and_the_default() -> None:
 
 @pytest.mark.parametrize(
     ("api_base", "expected"),
-    [("https://api.mistral.ai/v1", 100), ("https://llm.example.com/v1", 8)],
+    [("https://api.mistral.ai/v1", 20), ("https://llm.example.com/v1", 8)],
     ids=["public-api", "self-hosted"],
 )
 def test_the_mistral_api_table_holds_on_mistrals_public_api_only(
     api_base: str, expected: int
 ) -> None:
-    """*Prepare*: Mistral Large 4 with no image count and no model card, on Mistral's
-    public API and on a self-hosted server.
+    """*Prepare*: DeepSeek V4.1 Flash with no image count and no model card, on
+    Mistral's public API and on a self-hosted server.
     *Do*: Compile the session's facts.
-    *Assert*: The public API takes the Mistral API table's 100; the self-hosted server
+    *Assert*: The public API takes the Mistral API table's 20; the self-hosted server
     takes the Mistral format's default 8.
     """
     # Prepare
     provider = _provider().model_copy(update={"api_base": api_base})
-    model = _model("mistral-large-4")
+    model = _model("deepseek-v4-1-flash-1017")
 
     # Do
     facts = compile_session_model_facts(provider, model, model)
@@ -361,6 +368,22 @@ def test_only_mistral_large_4_picks_its_own_sampling() -> None:
     # Assert
     assert facts.agent_picks_own_sampling is True
     assert facts.compaction_picks_own_sampling is False
+
+
+def test_only_known_claude_routes_enable_signed_thinking_blocks() -> None:
+    """*Prepare*: Hosted Claude as the agent's model, Mistral Large 4 as the
+    compaction model on the Mistral wire format.
+    *Do*: Compile the session's facts.
+    *Assert*: Only the agent's route enables signed thinking block replay.
+    """
+    # Do
+    facts = compile_session_model_facts(
+        _provider(), _model("claude-sonnet-5-5"), _model("mistral-large-4-0")
+    )
+
+    # Assert
+    assert facts.agent_signed_thinking_blocks is True
+    assert facts.compaction_signed_thinking_blocks is False
 
 
 def test_the_default_level_set_leaves_reasoning_unknown() -> None:
@@ -854,6 +877,57 @@ def test_a_route_without_a_key_or_catalogue_asks_nothing(
     assert catalogue.fetched == []
 
 
+def test_a_learned_window_lowers_both_routes_on_its_server_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A model advertised at 131,072 tokens, and a 16,384-token window
+    learned for it on one server and key.
+    *Do*: Compile the session's facts there, on another server, and with
+    another key.
+    *Assert*: Only the first runs both routes on the learned window, and says
+    which key it learns under.
+    """
+    # Prepare
+    monkeypatch.setenv(_KEY_VAR, "test-key")
+    model = _model(max_context_length=131_072)
+    provider = _keyed_provider()
+    key = context_limit_key(provider, model)
+    assert key is not None
+    PROCESS_CONTEXT_LIMITS.learn(key, 16_384, exact=True, window=131_072)
+    elsewhere = provider.model_copy(update={"api_base": "https://other.example/v1"})
+
+    # Do
+    learned = compile_session_model_facts(provider, model, model)
+    other_server = compile_session_model_facts(elsewhere, model, model)
+    monkeypatch.setenv(_KEY_VAR, "another-key")
+    other_key = compile_session_model_facts(provider, model, model)
+
+    # Assert
+    assert learned.agent.context_window == learned.compaction.context_window == 16_384
+    assert learned.context_limit_key == key
+    assert other_server.agent.context_window == 131_072
+    assert other_key.agent.context_window == 131_072
+
+
+def test_a_learned_window_lowers_the_catalogues(catalogue: _CountingFetcher) -> None:
+    """*Prepare*: A model whose window comes from the catalogue (500,000), and a
+    window learned for it.
+    *Do*: Compile the session's facts.
+    *Assert*: The learned window wins.
+    """
+    # Prepare
+    model = _model()
+    key = context_limit_key(_keyed_provider(), model)
+    assert key is not None
+    PROCESS_CONTEXT_LIMITS.learn(key, 190_672, exact=False, window=500_000)
+
+    # Do
+    facts = compile_session_model_facts(_keyed_provider(), model, model)
+
+    # Assert
+    assert facts.agent.context_window == 190_672
+
+
 @pytest.mark.parametrize(
     "stored",
     [
@@ -1015,6 +1089,143 @@ def test_a_reopen_with_an_unreachable_card_takes_the_start_fallback_image_limit(
     assert reopened.agent.max_images == started.agent.max_images == 8
     assert reopened.agent.context_window == 500_000
     assert reopened.warnings == ()
+
+
+_ROUTE = "https://provider.example/v1"
+
+
+@pytest.mark.parametrize(
+    ("card", "setting", "refused", "compaction", "expected"),
+    [
+        (
+            85,
+            None,
+            ImageLimitRefusal(_ROUTE, "custom-model", 4),
+            "custom-model",
+            (4, 4),
+        ),
+        (
+            None,
+            100,
+            ImageLimitRefusal(_ROUTE, "custom-model", 4),
+            "custom-model",
+            (4, 4),
+        ),
+        (85, None, ImageLimitRefusal(_ROUTE, "custom-model", 4), "other", (4, 85)),
+        (
+            85,
+            None,
+            ImageLimitRefusal(_ROUTE, "custom-model", 90),
+            "custom-model",
+            (85, 85),
+        ),
+        (85, None, ImageLimitRefusal(_ROUTE, "other", 4), "custom-model", (85, 85)),
+        (
+            85,
+            None,
+            ImageLimitRefusal("https://other.example/v1", "custom-model", 4),
+            "custom-model",
+            (85, 85),
+        ),
+    ],
+    ids=[
+        "card",
+        "setting",
+        "other-compaction-model",
+        "refused-above",
+        "other-model",
+        "other-endpoint",
+    ],
+)
+def test_a_refused_image_limit_holds_its_route_over_the_card_and_the_setting(
+    catalogue: _CountingFetcher,
+    card: int | None,
+    setting: int | None,
+    refused: ImageLimitRefusal,
+    compaction: str,
+    expected: tuple[int, int],
+) -> None:
+    """*Prepare*: A card stating ``card`` images, an agent model whose ``max_images``
+    setting is ``setting``, a compaction model, and an image limit a route refused
+    a request at.
+    *Do*: Compile the session's facts with that refused limit.
+    *Assert*: On the refused route, the agent model is held to the refused limit,
+    and so is the compaction model when it is the same model; neither the card nor
+    the setting raises it. A refused limit above the card, or of another model or
+    endpoint, changes nothing.
+    """
+    # Prepare
+    catalogue.entry = CatalogueEntry(context_window=500_000, max_images=card)
+    agent = _model() if setting is None else _model(max_images=setting)
+    compaction_model = agent if compaction == "custom-model" else _model(compaction)
+
+    # Do
+    facts = compile_session_model_facts(
+        _keyed_provider(), agent, compaction_model, refused=refused
+    )
+
+    # Assert
+    assert (facts.agent.max_images, facts.compaction.max_images) == expected
+
+
+def test_a_saved_refused_image_limit_round_trips_and_a_bad_one_is_ignored() -> None:
+    """*Prepare*: A refused image limit, the same value with a key a later
+    version adds, and values that are not one.
+    *Do*: Write it as a pin and read each value back.
+    *Assert*: The pin stores the route's endpoint, model and limit, and reads
+    back as the limit; the later key is ignored, and each bad value reads as
+    nothing.
+    """
+    # Prepare
+    refused = ImageLimitRefusal(_ROUTE, "custom-model", 4)
+    later = json.dumps({
+        "endpoint": _ROUTE,
+        "model": "custom-model",
+        "limit": 4,
+        "x": 1,
+    })
+    bad = [
+        "not json",
+        json.dumps({"endpoint": _ROUTE, "model": "custom-model"}),
+        json.dumps({"endpoint": _ROUTE, "model": "custom-model", "limit": 0}),
+        json.dumps({"endpoint": _ROUTE, "model": "custom-model", "limit": 2**32}),
+        json.dumps({"endpoint": "", "model": "custom-model", "limit": 4}),
+    ]
+
+    # Do
+    pin = refused_image_limit_to_pin(refused)
+    restored = refused_image_limit_from_pin(pin)
+    from_later = refused_image_limit_from_pin(later)
+    ignored = [refused_image_limit_from_pin(value) for value in bad]
+
+    # Assert
+    assert json.loads(pin) == {"endpoint": _ROUTE, "model": "custom-model", "limit": 4}
+    assert restored == from_later == refused
+    assert ignored == [None] * len(bad)
+
+
+def test_saved_completion_facts_only_lower_the_refused_limit_of_one_route() -> None:
+    """*Prepare*: A session's saved catalogue holding a route refused at 8.
+    *Do*: Record a higher limit and a lower one for that route, then a limit for
+    another model.
+    *Assert*: The higher limit changes nothing, the lower one replaces it, and
+    the other model's limit replaces the route: one route is held at a time.
+    """
+    # Prepare
+    saved = SavedCompletionFacts(refused_image_limit=ImageLimitRefusal(_ROUTE, "m", 8))
+
+    # Do
+    higher = saved.record_refused_image_limit(ImageLimitRefusal(_ROUTE, "m", 20))
+    after_higher = saved.refused_image_limit
+    lower = saved.record_refused_image_limit(ImageLimitRefusal(_ROUTE, "m", 4))
+    after_lower = saved.refused_image_limit
+    other = saved.record_refused_image_limit(ImageLimitRefusal(_ROUTE, "n", 30))
+
+    # Assert
+    assert (higher, lower, other) == (False, True, True)
+    assert after_higher == ImageLimitRefusal(_ROUTE, "m", 8)
+    assert after_lower == ImageLimitRefusal(_ROUTE, "m", 4)
+    assert saved.refused_image_limit == ImageLimitRefusal(_ROUTE, "n", 30)
 
 
 @pytest.mark.parametrize(

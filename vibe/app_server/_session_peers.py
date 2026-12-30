@@ -18,7 +18,7 @@ from typing import Any, Final, Literal, Protocol
 from urllib.parse import unquote
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import to_json
 
 from vibe.app_server._session_hosts import HostedSendParams, SessionHosts
@@ -96,14 +96,17 @@ the pull requests it opened with their state, checks and review, \
 `is_unseen` when the user has not seen its latest activity."""
 
 SESSION_REFERENCE = """\
-Name a session by its id, the first 8 characters of its id, or its title \
-(case ignored), as `list_sessions` shows them, or by its link \
+Name a session by its id, a unique prefix of its id (at least 8 characters), \
+or its title (case ignored), as `list_sessions` shows them, or by its link \
 (`lechat://code/<id>`)."""
 
 READ_SESSION_TOOL_DESCRIPTION = f"""\
 Read another session of this project: its status and its user and assistant \
 messages, newest page first and oldest first within a page; pass \
-`next_cursor` back to read further back. It returns at once and never waits: \
+`next_cursor` back to read further back. A message too long to show whole is \
+cut and carries an `id` and a `next_offset`: pass them back as `message_id` \
+and `offset` to read the rest of that message. It returns at once and never \
+waits: \
 a session that is still `working` has not answered yet, so tell the user and \
 read it again when they ask, rather than reading it over and over. Set \
 `include_tool_calls` to also see one line per tool call it made. Only the \
@@ -322,6 +325,30 @@ class ReadSessionArgs(BaseModel):
     include_tool_calls: bool = Field(
         default=False, description="Also return one line per tool call it made."
     )
+    message_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "The `id` of a cut message: read only that message, from `offset`, "
+            "instead of a page."
+        ),
+    )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description="With `message_id`: the `next_offset` that cut message carries.",
+    )
+
+    @model_validator(mode="after")
+    def _one_message_or_a_page(self) -> ReadSessionArgs:
+        if self.message_id is not None and self.cursor is not None:
+            raise ValueError(
+                "Give `message_id` to read one message or `cursor` to read a "
+                "page, not both."
+            )
+        if self.message_id is None and self.offset:
+            raise ValueError("`offset` reads a cut message: give its `message_id`.")
+        return self
 
 
 class SendToSessionArgs(BaseModel):
@@ -743,6 +770,8 @@ async def run_read_session(
                 cursor=args.cursor,
                 include_tool_calls=args.include_tool_calls,
                 max_message_chars=MAX_MESSAGE_CHARS,
+                message_id=args.message_id,
+                offset=args.offset,
             )
         ),
         PEER_TARGET_TIMEOUT_SECONDS,
@@ -1392,8 +1421,8 @@ async def _resolve_one(reference: str, session_id: str, peers: SessionPeers) -> 
         # A link names one session: there are no others to pick from.
         raise SessionPeerError(error, reason=reason)
     raise SessionPeerError(
-        f"{error} Call again with one of those ids, the first "
-        f"{SHORT_ID_CHARS} characters of one, or its title.",
+        f"{error} Call again with one of those ids, a unique prefix of one "
+        f"(at least {SHORT_ID_CHARS} characters), or its title.",
         reason=reason,
     )
 

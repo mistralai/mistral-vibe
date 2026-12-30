@@ -1103,6 +1103,7 @@ def _call(
     call_id: str = "call-1",
     turn_id: str = "t1",
     session_id: str = "s1",
+    resolved_path: str | None = None,
 ) -> GatedCall:
     return GatedCall(
         session_id=session_id,
@@ -1113,6 +1114,7 @@ def _call(
         tool_id=tool,
         arguments={"command": command} if args is None else args,
         can_ask_user=True,
+        resolved_path=resolved_path,
     )
 
 
@@ -1258,3 +1260,29 @@ def test_ungranted_browser_tool_always_asks_user_in_smart_approve() -> None:
     granted = _decide(policy, browser_call, _rules(allowed_by="session_grant"))
     assert granted.decision == Allow("Approved earlier this session")
     assert classifier.requests == []
+
+
+def test_resolved_path_guards_protected_symlink_write_and_reaches_classifier() -> None:
+    call = _call(
+        tool="file_system.write_file",
+        args={"path": "/outside/alias.txt", "content": "x"},
+        resolved_path="/outside/.zshrc",
+    )
+    classifier, telemetry = _Classifier([_SAFE]), _Telemetry()
+    policy = SmartApprovePolicy(classifier, telemetry, SmartApproveSessions())
+    rule_policy, rule_classifier = _policy_with_classifier([_SAFE])
+    for answer in (
+        _decide(policy, call),
+        _decide(_policy([_RISKY])[0], call),
+        _decide(rule_policy, call, _rules(allowed_by="rules")),
+    ):
+        assert isinstance(answer.decision, AskUser)
+        assert "decides what runs later" in answer.decision.reason
+    assert [request.resolved_path for request in classifier.requests] == [
+        "/outside/.zshrc"
+    ]
+    assert rule_classifier.requests == []
+    asyncio.run(policy.settle(call, Settlement("denied", "user", None)))
+    event = telemetry.events[-1]
+    assert event["outcome"] == "escalated_denied"
+    assert event["escalated"] is True

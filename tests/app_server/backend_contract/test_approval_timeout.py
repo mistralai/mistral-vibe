@@ -98,6 +98,11 @@ async def test_unanswered_approval_times_out_and_model_continues(
         assert effects[0].state.error.code == "tool_denied"
         assert "timed out" in effects[0].state.error.message.lower()
         assert not (tmp_path / "marker.txt").exists()
+        # The ACP agent withdraws the editor's permission request on this.
+        await asyncio.wait_for(
+            session.wait_for_callback_close(callbacks[0].callback.callback_id),
+            timeout=5,
+        )
 
         # Late human reply after timeout is cleanly rejected as callback_closed.
         with pytest.raises(AppServerResponseError) as exc_info:

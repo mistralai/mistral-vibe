@@ -193,19 +193,27 @@ class ProcessOutputStore:
         return store
 
     @classmethod
-    def discard_unreferenced(cls, session_root: Path, protected_ids: set[str]) -> int:
+    def discard_unreferenced(
+        cls,
+        session_root: Path,
+        protected_ids: set[str],
+        *,
+        remove_empty_root: bool = False,
+    ) -> int:
         processes_root = session_root / "processes"
         if not processes_root.exists():
             return 0
         _require_real_directory(processes_root)
         removed = 0
+        entry_count = 0
+        candidates: list[str] = []
         with os.scandir(processes_root) as entries:
-            candidates = [
-                entry.name
-                for entry in entries
-                if entry.name not in protected_ids
-                and entry.is_dir(follow_symlinks=False)
-            ]
+            for entry in entries:
+                entry_count += 1
+                if entry.name not in protected_ids and entry.is_dir(
+                    follow_symlinks=False
+                ):
+                    candidates.append(entry.name)
         for process_id in candidates:
             process_root = processes_root / process_id
             try:
@@ -217,6 +225,13 @@ class ProcessOutputStore:
                 continue
         if candidates:
             _sync_directory(processes_root)
+        if remove_empty_root and len(candidates) == entry_count:
+            try:
+                processes_root.rmdir()
+            except OSError:
+                pass
+            else:
+                _sync_directory(session_root)
         return removed
 
     @property

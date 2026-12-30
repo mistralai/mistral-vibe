@@ -1,43 +1,19 @@
 //! Vim motion targets, as byte offsets into the composer text.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_width::UnicodeWidthChar;
+mod word;
 
-use super::edit::past_mention;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::edit::{big_word_end, past_mention, word_text};
 use super::find;
 use super::operator::Pending;
 use super::{Mode, Plan, Vim};
 use crate::app::ChatInput;
 use crate::ui::tab_cells::{cells, cells_width};
 use crate::utils::graphemes::split_graphemes;
-use crate::utils::input_edit::{cursor_left, cursor_right, is_word, line_bounds};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Class {
-    Blank,
-    Word,
-    Punct,
-    EmptyLine,
-}
-
-/// The graphemes of `input[from..to]` with their offset and class; an empty line is a word of its own.
-pub(super) fn units(
-    input: &str,
-    from: usize,
-    to: usize,
-) -> impl Iterator<Item = (usize, Class)> + '_ {
-    split_graphemes(&input[from..to]).map(move |(i, grapheme)| {
-        let at = from + i;
-        let base = grapheme.chars().find(|c| c.width() != Some(0));
-        let class = match base.unwrap_or(' ') {
-            '\n' if at == 0 || input[..at].ends_with('\n') => Class::EmptyLine,
-            c if c.is_whitespace() => Class::Blank,
-            c if is_word(c) => Class::Word,
-            _ => Class::Punct,
-        };
-        (at, class)
-    })
-}
+use crate::utils::input_edit::{cursor_left, cursor_right, line_bounds};
+pub use word::{next_word_start, prev_word_end, prev_word_start, word_end, word_end_here};
+pub(super) use word::{units, Class};
 
 /// The grapheme start before `cursor`.
 pub fn left(input: &str, mut cursor: usize) -> usize {
@@ -51,60 +27,14 @@ pub fn right(input: &str, mut cursor: usize) -> usize {
     cursor
 }
 
-/// `w`: the start of the next word, crossing lines; the text end when there is none.
-pub fn next_word_start(input: &str, cursor: usize) -> usize {
-    let mut rest = units(input, cursor, input.len()).peekable();
-    if let Some((_, first)) = rest.next_if(|&(_, class)| class != Class::Blank) {
-        if first != Class::EmptyLine {
-            while rest.next_if(|&(_, class)| class == first).is_some() {}
-        }
-    }
-    rest.find(|&(_, class)| class != Class::Blank)
-        .map_or(input.len(), |(i, _)| i)
-}
-
-/// `b`: the start of the word before the caret.
-pub fn prev_word_start(input: &str, cursor: usize) -> usize {
-    let before: Vec<_> = units(input, 0, cursor).collect();
-    let mut words = before
-        .into_iter()
-        .rev()
-        .skip_while(|&(_, class)| class == Class::Blank)
-        .peekable();
-    match words.peek() {
-        None => 0,
-        Some(&(at, Class::EmptyLine)) => at,
-        Some(&(at, first)) => words
-            .take_while(|&(_, class)| class == first)
-            .last()
-            .map_or(at, |(i, _)| i),
-    }
-}
-
-/// `e`: the last character of the word ending after the caret, else where the text ends.
-pub fn word_end(input: &str, cursor: usize) -> usize {
-    let mut rest = units(input, cursor, input.len())
-        .skip(1)
-        .skip_while(|&(_, class)| matches!(class, Class::Blank | Class::EmptyLine))
-        .peekable();
-    let Some(&(_, first)) = rest.peek() else {
-        return input.len();
-    };
-    rest.take_while(|&(_, class)| class == first)
-        .last()
-        .map_or(cursor, |(i, _)| i)
-}
-
-/// `cw`: the last character of the word under the caret, or `None` on a blank.
-pub fn word_end_here(input: &str, cursor: usize) -> Option<usize> {
-    let mut rest = units(input, cursor, input.len()).peekable();
-    let &(_, first) = rest.peek()?;
-    if matches!(first, Class::Blank | Class::EmptyLine) {
-        return None;
-    }
-    rest.take_while(|&(_, class)| class == first)
-        .last()
-        .map(|(i, _)| i)
+/// `g_`: the last non-blank character of the line `n - 1` lines below the caret's, else that line's start;
+/// `None` when `n > 1` on the last line, like `$`.
+pub fn last_non_blank(input: &str, cursor: usize, n: usize) -> Option<usize> {
+    let (start, end) = line_bounds(input, down(input, cursor, n.saturating_sub(1))?);
+    let last = split_graphemes(&input[start..end])
+        .filter(|(_, grapheme)| !grapheme.chars().all(char::is_whitespace))
+        .last();
+    Some(last.map_or(start, |(i, _)| start + i))
 }
 
 /// `^`: the first non-blank character of the caret's line.
@@ -208,6 +138,22 @@ pub(super) fn repeat(n: usize, at: usize, step: impl Fn(usize) -> usize) -> usiz
     (0..n).fold(at, |at, _| step(at))
 }
 
+/// The key after `g` (`gg`, `ge`, `gE`, `g_`), moved `count` times; any other key, or a motion that fails, does nothing.
+pub(super) fn g(chat: &ChatInput, c: char, count: Option<usize>) -> Plan {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let n = count.unwrap_or(1);
+    match c {
+        'g' => Plan::caret(first_non_blank_caret(input, line_start(input, n))),
+        // A `ge` that fails after moving still leaves the caret where it got, as in Vim.
+        'e' | 'E' => match prev_word_end(&word_text(chat, c == 'E'), cursor, n, c == 'E') {
+            (at, _) if at != cursor => Plan::caret(at),
+            _ => Plan::default(),
+        },
+        '_' => last_non_blank(input, cursor, n).map_or_else(Plan::default, Plan::caret),
+        _ => Plan::default(),
+    }
+}
+
 /// Motions shared across Vim modes, moved `count` times; Visual mode may also move onto a line break.
 pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char, count: Option<usize>) -> Option<Plan> {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
@@ -236,12 +182,20 @@ pub(super) fn plan(vim: &mut Vim, chat: &ChatInput, c: char, count: Option<usize
         'j' => vertical(KeyCode::Down),
         'k' => vertical(KeyCode::Up),
         'w' => Plan::caret(repeat(n, cursor, |at| {
-            past_mention(chat, 'w', next_word_start(input, at))
+            past_mention(chat, 'w', next_word_start(input, at, false))
         })),
-        'b' => Plan::caret(repeat(n, cursor, |at| prev_word_start(input, at))),
+        'b' => Plan::caret(repeat(n, cursor, |at| prev_word_start(input, at, false))),
         'e' => Plan::caret(repeat(n, cursor, |at| {
-            past_mention(chat, 'e', word_end(input, at))
+            past_mention(chat, 'e', word_end(input, at, false))
         })),
+        'W' | 'B' | 'E' => {
+            let text = word_text(chat, true);
+            Plan::caret(repeat(n, cursor, |at| match c {
+                'W' => next_word_start(&text, at, true),
+                'B' => prev_word_start(&text, at, true),
+                _ => big_word_end(chat, &text, at),
+            }))
+        }
         '0' => Plan::caret(start),
         '^' => Plan::caret(first_non_blank_caret(input, cursor)),
         '$' => match down(input, cursor, n - 1) {

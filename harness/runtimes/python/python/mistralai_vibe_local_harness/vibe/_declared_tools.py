@@ -1,7 +1,7 @@
 # ruff: noqa: I002 -- new modules here do without postponed annotations.
 """Tools a Session API client declares and runs itself.
 
-A client declares tools in ``AgentConfig.tools`` with ``config/write``. The
+A client declares tools in ``AgentHarnessState.tools`` with ``config/write``. The
 model calls them like any provided tool, and each call becomes a
 ``client_tool`` callback that the client answers with ``callback/result``.
 

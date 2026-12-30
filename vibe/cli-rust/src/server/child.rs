@@ -47,8 +47,11 @@ impl ChildHandle {
         env: &[(&str, &str)],
     ) -> Result<(Self, ChildStdin, ChildStdout)> {
         let mut cmd = Command::new(&launch.program);
+        // The mode is this CLI's to say: one left in the user's environment never reaches the child.
         cmd.args(&launch.args)
             .args(extra_args)
+            .env_remove(crate::shared_server::mode::MODE_ENV)
+            .env_remove(crate::shared_server::mode::MODE_REASON_ENV)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

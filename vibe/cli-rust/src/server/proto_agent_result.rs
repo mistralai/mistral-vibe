@@ -37,6 +37,20 @@ impl AgentResultEntry {
             .unwrap_or(&self.agent_path)
     }
 
+    /// `<name> failed: <error>` or `<name> stopped: <reason>`; `None` once the subagent answered.
+    pub fn headline(&self) -> Option<String> {
+        let verb = match self.outcome {
+            AgentResultOutcome::Failed => "failed",
+            AgentResultOutcome::Cancelled => "stopped",
+            AgentResultOutcome::Completed | AgentResultOutcome::Unknown => return None,
+        };
+        let name = self.agent_name();
+        Some(match self.message.as_deref().map(str::trim) {
+            Some(message) if !message.is_empty() => format!("{name} {verb}: {message}"),
+            _ => format!("{name} {verb}"),
+        })
+    }
+
     /// Whether the Turn ended without the subagent's answer.
     pub fn ended_early(&self) -> bool {
         matches!(

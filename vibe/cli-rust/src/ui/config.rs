@@ -50,14 +50,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let inner = Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2);
     app.config_screen.single_pane = inner.width < TWO_PANES_MIN;
     draw_search(app, f, Rect::new(inner.x, inner.y, inner.width, 1));
-    // The details are measured in the layout the scroll hint leaves them, so the hint shows from the first frame.
-    let with = help(app, inner.width, true);
-    let hints = match details_scroll(app, body_area(app, inner, &with)) {
-        true => with,
-        false => help(app, inner.width, false),
-    };
-    let body = body_area(app, inner, &hints);
-    draw_body(app, f, body);
+    let hints = help(app, inner.width);
     let footer = footer_height(app, inner.width, &hints);
     let footer_area = Rect::new(
         inner.x,
@@ -65,6 +58,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         inner.width,
         footer,
     );
+    let top = inner.y + 2;
+    let body = Rect::new(
+        inner.x,
+        top,
+        inner.width,
+        footer_area.y.saturating_sub(top + 1),
+    );
+    draw_body(app, f, body);
     match &mut app.config_screen.status {
         Some(status) => draw_status(f, footer_area, status),
         None => super::hint_line::draw(f, footer_area, &hints),
@@ -77,30 +78,6 @@ fn footer_height(app: &App, width: u16, hints: &[Hint]) -> u16 {
         Some(_) => 1,
         None => super::hint_line::height(hints, width),
     }
-}
-
-/// The panes' area between the search row and a footer showing `hints`.
-fn body_area(app: &App, inner: Rect, hints: &[Hint]) -> Rect {
-    let footer_y = inner
-        .bottom()
-        .saturating_sub(footer_height(app, inner.width, hints));
-    let top = inner.y + 2;
-    Rect::new(inner.x, top, inner.width, footer_y.saturating_sub(top + 1))
-}
-
-/// Whether the highlighted setting's details overflow their pane in `body`, so they scroll.
-fn details_scroll(app: &App, body: Rect) -> bool {
-    if app.config_screen.edit.is_some() {
-        return false;
-    }
-    let fields = config::filtered(app);
-    let Some(field) = fields.get(app.config_screen.list.selected()) else {
-        return false;
-    };
-    let Some((area, side)) = settings_pane(app, body).and_then(details_area) else {
-        return false;
-    };
-    config_details::overflows(field, side, area)
 }
 
 /// The settings pane in `body`: beside the groups, alone when focused on a narrow screen, else hidden.
@@ -128,18 +105,17 @@ fn settings_rows(area: Rect) -> Rect {
 }
 
 /// The details in a settings pane: a side column (`true`), a strip under the list, or none when too short.
-fn details_area(area: Rect) -> Option<(Rect, bool)> {
-    let rows = settings_rows(area);
+fn details_area(rows: Rect, screen_height: u16) -> Option<(Rect, bool)> {
     if rows.width >= SIDE_DETAILS_MIN {
         let side = details_width(rows.width);
         let column = Rect::new(rows.right() - side, rows.y, side, rows.height);
         return Some((column, true));
     }
-    let strip = match rows.height {
-        14.. => 5,
-        9.. => 3,
-        _ => return None,
-    };
+    if rows.height < 9 {
+        return None;
+    }
+    // Keep at least five settings and the separator above the details.
+    let strip = (screen_height / 3).min(rows.height - 6);
     let strip_area = Rect::new(rows.x, rows.bottom() - strip, rows.width, strip);
     Some((strip_area, false))
 }
@@ -193,7 +169,7 @@ fn draw_settings(app: &mut App, f: &mut Frame, area: Rect) {
     f.buffer_mut()
         .set_line(area.x, area.y, &title(app), area.width);
     let rows = settings_rows(area);
-    let Some((details, side)) = details_area(area) else {
+    let Some((details, side)) = details_area(rows, f.area().height) else {
         config_options::draw(app, f, rows);
         return;
     };
@@ -248,8 +224,7 @@ fn crumb(app: &App) -> String {
     }
 }
 
-/// The footer's hints; `scroll` adds the details' scroll hint.
-fn help(app: &App, inner: u16, scroll: bool) -> Vec<Hint> {
+fn help(app: &App, inner: u16) -> Vec<Hint> {
     if app.config_screen.edit.is_some() {
         return config_edit::hints(app, editor_width(app, inner));
     }
@@ -267,9 +242,6 @@ fn help(app: &App, inner: u16, scroll: bool) -> Vec<Hint> {
     list.push(hints::SEARCH);
     if pane == Pane::Settings {
         list.push((key::CTRL_R, action::RESET));
-    }
-    if scroll {
-        list.push((key::SHIFT_ARROWS, action::SCROLL_DETAILS));
     }
     list.push(
         match screen.single_pane && pane == Pane::Settings && !searching {

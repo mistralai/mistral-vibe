@@ -73,6 +73,7 @@ pub(crate) fn model_input_exceeds_image_limit(state: &HarnessState) -> Result<bo
     let inputs = compaction_inputs(settings, tools, state.estimate_correction);
     Ok(images_kept_by_rebuild(
         messages,
+        state.context.turn_input(),
         &state.generated_system_message(),
         tools,
         inputs.budgets.replacement,
@@ -255,9 +256,9 @@ fn estimate_request_tokens(
 pub(crate) fn estimate_summary_request_tokens(state: &HarnessState) -> Result<u64, CoreError> {
     let invalid_state = || CoreError::invalid_state(state.command_state());
     let pending = match &state.turn {
-        TurnState::Compacting { pending } => pending,
+        TurnState::Compacting { pending, .. } => pending,
         TurnState::Active(active) => match &active.phase {
-            ActivePhase::AwaitingCompaction { pending } => pending,
+            ActivePhase::AwaitingCompaction { pending, .. } => pending,
             _ => return Err(invalid_state()),
         },
         _ => return Err(invalid_state()),

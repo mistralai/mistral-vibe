@@ -993,6 +993,12 @@ mod tests {
         );
         assert!(
             shallow.contains(
+                "A spawn, or a message that starts a turn in an idle child, past this limit is refused, not queued; stay within this tree-wide limit and start another child turn only once a slot is free."
+            ),
+            "{shallow}"
+        );
+        assert!(
+            shallow.contains(
                 "Subagent depth limit below '/root': 1. Subagents you start cannot start subagents of their own."
             ),
             "{shallow}"

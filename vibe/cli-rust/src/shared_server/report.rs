@@ -1,6 +1,9 @@
 //! What `vibe status` and `vibe stop` print about a shared app server and its sessions.
 
-use super::hello::{HelloAnswer, HelloFailure, SharedSession, CHECK_FAILED, OVERLOADED};
+use super::elect::SPAWN_DEADLINE;
+use super::hello::{
+    HelloAnswer, HelloFailure, SharedSession, CHECK_FAILED, CHECK_TIMED_OUT, OVERLOADED,
+};
 use super::registry::{SharedServerEntry, Unreadable};
 
 /// `Shared app server <build> (pid N)`.
@@ -25,10 +28,21 @@ pub fn server_line(entry: &SharedServerEntry, answer: &HelloAnswer, now_ms: i64)
         let plural = if clients == 1 { "" } else { "s" };
         line.push_str(&format!(", {clients} client{plural}"));
     }
+    if let Some(reason) = answer.draining.as_deref() {
+        let why = if reason == "install_changed" {
+            " after an update"
+        } else {
+            ""
+        };
+        line.push_str(&format!(
+            ", draining{why}: takes no new client, stops once idle"
+        ));
+    }
     line
 }
 
-/// `  working  <id>  <title>  <cwd>`, then `(no client)` when no connection holds it.
+/// `  working  <id>  <title>  <cwd>`, then `(no client)` when no connection holds it. Control
+/// characters are dropped: a command a session runs may set its title.
 pub fn session_line(session: &SharedSession) -> String {
     let mut line = format!("  {:<16}  {}", session.state, session.id);
     if let Some(title) = session.title.as_deref().filter(|title| !title.is_empty()) {
@@ -40,7 +54,7 @@ pub fn session_line(session: &SharedSession) -> String {
     if !session.held {
         line.push_str("  (no client)");
     }
-    line
+    printable(&line)
 }
 
 /// A registration that cannot be read: a server this cannot see may be running.
@@ -54,7 +68,12 @@ pub fn unreadable_line(unreadable: &Unreadable) -> String {
 
 /// The command that resumes `session`.
 pub fn resume_line(session: &SharedSession) -> String {
-    format!("  vibe --resume {}", session.id)
+    printable(&format!("  vibe --resume {}", session.id))
+}
+
+/// `text` without its control characters, which could drive the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// Why an answer is a refusal, as the server said it.
@@ -74,6 +93,12 @@ pub fn too_busy(answer: &HelloAnswer) -> bool {
 /// Whether the server failed while checking this CLI, a bug in it: not a refusal of it.
 pub fn check_failed(answer: &HelloAnswer) -> bool {
     !answer.ok && answer.error.as_deref() == Some(CHECK_FAILED)
+}
+
+/// Whether the server's check of this CLI did not end in time, as when an OS read hangs:
+/// not a refusal of it.
+pub fn check_timed_out(answer: &HelloAnswer) -> bool {
+    !answer.ok && answer.error.as_deref() == Some(CHECK_TIMED_OUT)
 }
 
 /// A server whose process is alive but that gave no answer.
@@ -97,11 +122,15 @@ pub fn unanswered_status(entry: &SharedServerEntry, failure: &HelloFailure) -> S
 }
 
 /// What `vibe status` says of a server it could not ask: one whose socket is gone or closed is
-/// starting or stopping; any other, a busy Windows pipe included, is not answering, with how to
-/// end it.
-pub fn status_failure_line(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+/// starting, stopping or draining; any other, a busy Windows pipe included, is not answering,
+/// with how to end it.
+pub fn status_failure_line(
+    entry: &SharedServerEntry,
+    failure: &HelloFailure,
+    now_ms: i64,
+) -> String {
     if endpoint_closed(failure) && !matches!(failure, HelloFailure::Busy) {
-        return not_taking_connections(entry, failure);
+        return not_taking_connections(entry, failure, now_ms);
     }
     unanswered_status(entry, failure)
 }
@@ -123,17 +152,27 @@ pub fn endpoint_closed(failure: &HelloFailure) -> bool {
     }
 }
 
-/// A server whose socket is gone or closed: it is starting or stopping. On Windows, a pipe
-/// whose instances all stayed busy may also be a stuck server's (one hello took its last
-/// instance), so that one reads as not answering.
-pub fn not_taking_connections(entry: &SharedServerEntry, failure: &HelloFailure) -> String {
+/// A server whose socket is gone or closed: it is starting or stopping, or, registered longer
+/// ago than a start takes, stopping or draining, as a build that removed its socket after an
+/// update does. On Windows, a pipe whose instances all stayed busy may also be a stuck server's
+/// (one hello took its last instance), so that one reads as not answering.
+pub fn not_taking_connections(
+    entry: &SharedServerEntry,
+    failure: &HelloFailure,
+    now_ms: i64,
+) -> String {
     if matches!(failure, HelloFailure::Busy) {
         return not_answering(entry, failure);
     }
-    format!(
-        "{} is not taking connections: it is starting or stopping.",
-        server_name(entry)
-    )
+    let name = server_name(entry);
+    match entry.started_at {
+        Some(started_at) if now_ms - started_at >= SPAWN_DEADLINE.as_millis() as i64 => format!(
+            "{name}, up {}, is not taking connections: it is stopping, or draining until its \
+             clients leave. Its sessions cannot be listed.",
+            uptime(now_ms - started_at)
+        ),
+        _ => format!("{name} is not taking connections: it is starting or stopping."),
+    }
 }
 
 /// `45s`, `3m`, `2h 05m` or `1d 4h`.

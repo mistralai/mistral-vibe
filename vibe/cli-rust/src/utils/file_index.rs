@@ -19,11 +19,15 @@ mod incremental;
 mod lifecycle;
 mod metrics;
 
-pub use git::{git_ls_files, rebuild_index};
+pub use git::{git_ls_files, rebuild_index, rebuild_index_within};
 pub use lifecycle::{
     apply, env_opt_out, reconcile, watch_events, FileIndexAction, FileIndexHandle,
 };
 pub use metrics::BatchStats;
+
+/// The most paths the index holds, about 50 MB: a folder of many repositories can list
+/// millions. Past it, `@` completion covers the part walked first.
+pub const MAX_ENTRIES: usize = 250_000;
 
 #[derive(Clone, Default)]
 pub struct FileIndex {
@@ -116,7 +120,7 @@ pub fn apply_events_tracked(
         })
     {
         *ignore = ignore_matcher(root);
-        let replacement = collect_files(root, root, stop);
+        let replacement = collect_files(root, root, stop, MAX_ENTRIES);
         if !stopped(stop) {
             stats.rebuild(&replacement);
             replace_index(paths, replacement, version);
@@ -171,15 +175,19 @@ fn replace_index(
     }
 }
 
-/// `stop` aborts the walk and returns what it has; `None` enumerates it all.
+/// `stop` aborts the walk and returns what it has; the walk also ends at `limit` entries,
+/// walked depth first in name order so the cut is the same on every run.
 fn collect_files(
     scan_root: &Path,
     workspace_root: &Path,
     stop: Option<&AtomicBool>,
+    limit: usize,
 ) -> BTreeMap<String, bool> {
     let mut entries = BTreeMap::new();
-    for entry in walk_builder(scan_root).build().flatten() {
-        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+    let mut walk = walk_builder(scan_root);
+    walk.sort_by_file_name(OsStr::cmp);
+    for entry in walk.build().flatten() {
+        if entries.len() >= limit || stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
             return entries;
         }
         let Some(kind) = entry.file_type() else {

@@ -61,6 +61,7 @@ impl ToolContracts {
                     .tools
                     .subagents
                     .supports_conversation_forking(),
+                config.settings.tools.bash.descriptions,
             )
             .into_iter()
             .map(|tool| {
@@ -423,6 +424,47 @@ mod tests {
             panic!("expected a valid call, got {resolved:?}");
         };
         assert_eq!(resolved.call.arguments(), &arguments);
+    }
+
+    fn process_start_call(arguments: Value) -> ExternalToolCall {
+        ExternalToolCall {
+            action_id: "action".to_string(),
+            call_id: "call".to_string(),
+            origin: crate::core::tools::external::ToolOrigin::Programmatic,
+            call: ExternalTool::RuntimeBuiltin {
+                name: RuntimeBuiltinToolName::ProcessStart,
+                invocation_name: "process.start".to_string(),
+                arguments,
+            },
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::disabled(file_system::BashDescriptions::Disabled, "Run dev server", false)]
+    #[case::enabled(file_system::BashDescriptions::Enabled, "Run dev server", true)]
+    #[case::empty(file_system::BashDescriptions::Enabled, "", true)]
+    fn bash_descriptions_decide_whether_process_start_admits_a_description(
+        #[case] descriptions: file_system::BashDescriptions,
+        #[case] description: &str,
+        #[case] admitted: bool,
+    ) {
+        // Prepare
+        let mut config = crate::core::testing::config();
+        config.settings.tools.bash.descriptions = descriptions;
+        let contracts = ToolContracts::compile(&config);
+        let arguments = json!({"command": "npm run dev", "description": description});
+
+        // Do
+        let resolved = contracts
+            .resolve_effective_call(&process_start_call(arguments.clone()), arguments)
+            .unwrap();
+
+        // Assert
+        assert_eq!(
+            matches!(resolved, EffectiveCall::Valid(_)),
+            admitted,
+            "{resolved:?}"
+        );
     }
 
     #[test]

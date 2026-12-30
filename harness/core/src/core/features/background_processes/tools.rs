@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde_json::Value;
 
+use crate::core::features::file_system::BashDescriptions;
 use crate::core::tools::arguments::validate_json_schema;
 use crate::core::tools::external::RuntimeBuiltinToolName;
 use crate::core::tools::schema::{RequiredNullable, ToolSchema};
@@ -17,6 +18,9 @@ use crate::core::tools::schema::{RequiredNullable, ToolSchema};
 struct ProcessStartInput {
     #[schemars(length(min = 1))]
     command: String,
+    /// A short label for the process, in 2 to 4 words without paths or names, such as `Run dev server`, `Watch tests` or `Build docs`. A user may see it in place of the command.
+    #[schemars(extend("x-harness-non-null" = true))]
+    description: Option<String>,
     #[schemars(default, skip_serializing_if = "is_default", length(min = 1))]
     cwd: String,
     #[schemars(default, skip_serializing_if = "is_default")]
@@ -238,12 +242,16 @@ impl ToolName {
         }
     }
 
-    fn spec(self) -> ToolSpec {
+    fn spec(self, descriptions: BashDescriptions) -> ToolSpec {
         match self {
             Self::Start => ToolSpec {
                 name: self,
-                description: "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID. Pass one object, `{ command, cwd?, env? }`: `command` is the command string, `cwd` a working directory, by default the current one (a relative path resolves from it), and `env` extra environment variables as string values.",
-                input_schema: ProcessStartInput::tool_schema(),
+                description: if descriptions.is_enabled() {
+                    "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID. Pass one object, `{ command, description?, cwd?, env? }`: `command` is the command string, `description` a short label a user may see in place of the command, `cwd` a working directory, by default the current one (a relative path resolves from it), and `env` extra environment variables as string values."
+                } else {
+                    "Start a long-running command in the Runtime execution environment and return immediately with a stable process ID. Pass one object, `{ command, cwd?, env? }`: `command` is the command string, `cwd` a working directory, by default the current one (a relative path resolves from it), and `env` extra environment variables as string values."
+                },
+                input_schema: process_start_input_schema(descriptions),
                 output_schema: ProcessStartOutput::tool_schema(),
             },
             Self::Output => ToolSpec {
@@ -281,8 +289,21 @@ pub(crate) struct ToolSpec {
     pub(crate) output_schema: Value,
 }
 
-pub(crate) fn tools() -> Vec<ToolSpec> {
-    ToolName::ALL.into_iter().map(ToolName::spec).collect()
+pub(crate) fn tools(descriptions: BashDescriptions) -> Vec<ToolSpec> {
+    ToolName::ALL
+        .into_iter()
+        .map(|name| name.spec(descriptions))
+        .collect()
+}
+
+fn process_start_input_schema(descriptions: BashDescriptions) -> Value {
+    let mut schema = ProcessStartInput::tool_schema();
+    if !descriptions.is_enabled()
+        && let Value::Object(properties) = &mut schema["properties"]
+    {
+        properties.shift_remove("description");
+    }
+    schema
 }
 
 const WRITE_PAYLOADS: [&str; 3] = ["text", "control", "bytesBase64"];
@@ -329,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_bad_write_reads_in_words() {
-        let write = tools()
+        let write = tools(BashDescriptions::Enabled)
             .into_iter()
             .find(|tool| tool.name == ToolName::Write)
             .unwrap();
@@ -378,10 +399,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn process_start_arguments_are_named_where_the_model_reads_them() {
+    #[rstest::rstest]
+    #[case::with_descriptions(BashDescriptions::Enabled)]
+    #[case::without_descriptions(BashDescriptions::Disabled)]
+    fn process_start_arguments_are_named_where_the_model_reads_them(
+        #[case] descriptions: BashDescriptions,
+    ) {
         // Prepare
-        let start = tools()
+        let start = tools(descriptions)
             .into_iter()
             .find(|tool| tool.name == ToolName::Start)
             .unwrap();
@@ -399,7 +424,7 @@ mod tests {
         let profile = CommandEnvironment::Unix.profile().unwrap();
 
         // Do
-        let section = super::super::prompt_section(profile, false, false);
+        let section = super::super::prompt_section(profile, false, false, descriptions);
 
         // Assert
         assert!(
@@ -420,7 +445,7 @@ mod tests {
     #[test]
     fn output_schema_preserves_bounded_inspection_controls() {
         // Prepare
-        let tools = tools();
+        let tools = tools(BashDescriptions::Enabled);
 
         // Do
         let output = tools
@@ -454,7 +479,7 @@ mod tests {
 
     #[test]
     fn public_output_and_list_inputs_expose_bounded_schema() {
-        let tools = tools();
+        let tools = tools(BashDescriptions::Enabled);
         let output = tools
             .iter()
             .find(|tool| tool.name == ToolName::Output)

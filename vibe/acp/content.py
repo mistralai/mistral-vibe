@@ -38,13 +38,21 @@ class ProjectedPrompt:
     title_content: list[AppServerContentBlock]
 
 
+def is_assistant_content(block: AcpContentBlock) -> bool:
+    audience = block.annotations.audience if block.annotations is not None else None
+    return audience is None or "assistant" in audience
+
+
 def project_prompt(blocks: Sequence[AcpContentBlock]) -> ProjectedPrompt:
+    assistant_blocks = [block for block in blocks if is_assistant_content(block)]
     automatic = [
         block
-        for block in blocks
+        for block in assistant_blocks
         if block.field_meta and block.field_meta.get("automatic")
     ]
-    ordered = [block for block in blocks if block not in automatic] + automatic
+    ordered = [
+        block for block in assistant_blocks if block not in automatic
+    ] + automatic
     text: list[str] = []
     resources: list[UserResource] = []
     title_content: list[AppServerContentBlock] = []

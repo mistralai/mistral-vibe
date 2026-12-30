@@ -25,6 +25,7 @@ use vibe_rs::shared_server::stop::{stop, StopOptions, StopTimings};
 use vibe_rs::shared_server::terminate::{terminate, FORCED_EXIT_CODE};
 use vibe_rs::shared_server::{
     connect, rendezvous_for, resolved_vibe_home, win, FallbackReason, Outcome, SharedEndpoint,
+    SpawnError,
 };
 
 // The cross-OS client units, so they also run on Windows.
@@ -320,7 +321,10 @@ async fn the_election_starts_the_real_server_and_connects_over_its_pipe() {
         // D16: never started inside a job that would end it with this process.
         assert!(
             matches!(&attempted.report.outcome,
-                Outcome::Fallback(FallbackReason::SpawnFailed(detail)) if detail.contains("job")),
+                Outcome::Fallback(FallbackReason::SpawnFailed(
+                    detail,
+                    SpawnError::BreakawayDenied(_) | SpawnError::HeldByJob,
+                )) if detail.contains("job")),
             "{:?}",
             attempted.report
         );

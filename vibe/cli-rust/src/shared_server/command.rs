@@ -14,8 +14,10 @@ pub fn commands_apply() -> bool {
             crate::credentials::dotenv::value_with_dotenv(name)
         }
     }
-    shared_app_server_requested(&EnvWithDotenv, SharedAppServerFlag::load())
-        || platform::registered()
+    shared_app_server_requested(
+        &EnvWithDotenv,
+        SharedAppServerFlag::load_for(&EnvWithDotenv),
+    ) || platform::registered()
 }
 
 /// D15: `vibe status` and `vibe stop` take no session option, which used to apply to the prompt

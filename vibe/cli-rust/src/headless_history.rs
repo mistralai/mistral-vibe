@@ -1,42 +1,62 @@
-//! Bounded paginated history reads for headless output.
+//! Bounded paginated history reads, for headless output and `/export`.
 
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use crate::server::{method, Client};
+use crate::server::{method, Client, RequestFailure};
 
 const HISTORY_PAGE_LIMIT: usize = 500;
-const MAX_HISTORY_ENTRIES: usize = 10_000;
+/// The cap of a headless run's history read.
+pub const HEADLESS_MAX_ENTRIES: usize = 10_000;
 
-/// Read the full history: page backward from the latest window, then reverse.
-pub async fn read_history(client: &Arc<Client>, session_id: &str) -> Result<Value> {
+/// Read the full history, at most `max_entries`: page backward from the latest window, then reverse.
+/// A page too large for one frame is retried, and later pages asked, at half the limit.
+pub async fn read_history(
+    client: &Arc<Client>,
+    session_id: &str,
+    max_entries: usize,
+) -> Result<Value> {
     let mut pages: Vec<Vec<Value>> = Vec::new();
     let mut total = 0;
     let mut cursor: Option<String> = None;
+    let mut limit = HISTORY_PAGE_LIMIT;
     loop {
-        let resp = client
+        let resp = match client
             .request(
                 method::SESSION_HISTORY_LIST,
                 json!({
                     "sessionId": session_id,
                     "page": {
                         "cursor": cursor.as_deref(),
-                        "limit": HISTORY_PAGE_LIMIT,
+                        "limit": limit,
                         "direction": "backward",
                     },
                 }),
             )
-            .await?;
+            .await
+        {
+            Err(error)
+                if limit > 1
+                    && matches!(
+                        error.downcast_ref::<RequestFailure>(),
+                        Some(RequestFailure::FrameTooLarge(_))
+                    ) =>
+            {
+                limit /= 2;
+                continue;
+            }
+            resp => resp?,
+        };
         let page = resp
             .get("items")
             .and_then(Value::as_array)
             .context("session/history/list response missing items")?
             .clone();
         total += page.len();
-        if total > MAX_HISTORY_ENTRIES {
-            bail!("session history exceeds {MAX_HISTORY_ENTRIES} entries");
+        if total > max_entries {
+            bail!("session history exceeds {max_entries} entries");
         }
         let next = resp
             .get("nextCursor")

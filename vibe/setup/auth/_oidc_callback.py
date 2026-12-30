@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from vibe.setup.auth._oidc_callback_page import (
     CALLBACK_PAGE_HEADERS,
     CallbackPage,
+    CallbackReturnDestination,
     render_callback_page,
 )
 from vibe.setup.auth._oidc_config import OidcError
@@ -46,6 +47,7 @@ class OidcCallback:
     def __init__(self, redirect_uri: str, state: str) -> None:
         self.redirect_uri = redirect_uri
         self.state = state
+        self.return_destination: CallbackReturnDestination = "your terminal"
         self.result: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._server: asyncio.Server | None = None
         self._connections: set[asyncio.Task[None]] = set()
@@ -108,7 +110,9 @@ class OidcCallback:
                 elif len(query.get("code", [])) == 1:
                     self.result.set_result(f"{self.redirect_uri}?{parsed.query}")
                     status, page = "200 OK", CallbackPage.COMPLETE
-            body = render_callback_page(page)
+            body = render_callback_page(
+                page, return_destination=self.return_destination
+            )
             headers = "".join(
                 f"{name}: {value}\r\n" for name, value in CALLBACK_PAGE_HEADERS
             )

@@ -5,7 +5,6 @@ from __future__ import annotations
 from e2e.app_server.events import (
     ask_user_question,
     ask_user_question_added,
-    ask_user_question_answered,
     turn_started,
     user_msg,
 )
@@ -24,8 +23,8 @@ timeline: Timeline = [
     "set up the stack\r",
     turn_started(),
     user_msg("set up the stack"),
-    # The projector broadcasts the callback history entry and later marks it
-    # answered; neither may render a transcript row.
+    # The projector broadcasts the callback history entry; it must not render a
+    # transcript row.
     ask_user_question_added([
         {
             "header": "DB",
@@ -60,10 +59,7 @@ timeline: Timeline = [
             "hideOther": True,
         },
     ]),
-    ask_user_question_answered([
-        {"question": "Which database?", "answer": "PostgreSQL", "isOther": False}
-    ]),
-    {"release": 6},
+    {"release": 5},
     _RIGHT,
     _CLICK_CACHING,
     _LEFT,

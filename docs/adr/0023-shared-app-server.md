@@ -6,10 +6,9 @@ Behind `experimental_shared_app_server`, interactive `vibe` terminals of one
 build share one app server process. Every other client keeps a private app
 server: `vibe -p`, `--prompt-file`, `vibe mcp`, `vibe config`, `vibe run-server`,
 `--setup`, `--agent-socket`, `--worktree` (in milestone 1), a launch with no API
-key, replays, `vibe-acp`, Desktop, every run on Windows until the named-pipe
-client ships (VIBE-6428), and any run without a terminal on stdin and stdout or
-with `CI` set. The wire contract is in the
-[protocol reference](../reference/app-server-protocol.md#shared-app-server).
+key, replays, `vibe-acp`, Desktop, an elevated CLI on Windows, and any run
+without a terminal on stdin and stdout or with `CI` set. The wire contract is
+in the [protocol reference](../reference/app-server-protocol.md#shared-app-server).
 
 - **One server per rendezvous key:** user, real `VIBE_HOME`, build id, machine
   id (stable, unlike the host name), boot id, and Linux mount namespace or
@@ -23,10 +22,11 @@ with `CI` set. The wire contract is in the
 - **Local endpoint only.** A Unix socket in a run directory on local disk, or
   a named pipe that only the user can open, that denies network access and
   rejects remote clients. Never a TCP port. An OS lock held for the server's
-  whole life makes it the only instance. Only the lock holder creates, binds or
-  deletes the endpoint. The shared server also joins the processes' loopback
+  whole life makes it the only instance that takes new clients, until a stuck
+  server is replaced (below). Only the lock holder creates, binds or deletes
+  the endpoint. The shared server also joins the processes' loopback
   registry (`$VIBE_HOME/active/app-servers/`): a `127.0.0.1` listener guarded
-  by a per-process token in an owner-only directory, through which other
+  by a per-process token that only the user may read, through which other
   app-server processes get only reads and holder-routed metadata changes.
 - **Hello v1 is the only cross-build contract.** It is one line each way,
   sent before JSON-RPC, and fields are only ever added. Everything after it
@@ -81,19 +81,49 @@ with `CI` set. The wire contract is in the
   per-channel state. A connection sends its environment. Every subprocess the
   server starts for a session (commands, hooks, MCP servers, background
   processes, `git` and `gh`, runtime helpers) gets that session's environment
-  and runs in the session's folder. Every variable read on behalf of a session
+  (an MCP stdio server only the names the MCP SDK passes by default) and runs
+  in the session's folder. Every variable read on behalf of a session
   comes from its environment. The persisted auth mechanism decides first:
   OIDC takes the Mistral key from the stored sign-in only; other keys resolve
   from the session environment, then a key setup holds in memory in this
   process, then `$VIBE_HOME/.env`, then the keyring,
-  never from the server's process environment, from which the server removes
-  keys and settings-layer `VIBE_*` variables at start. The
-  server's own working directory is never a user folder.
+  never from the server's process environment. The CLI starts the server
+  with an allow-list of variables (system, locale, proxy and TLS, `VIBE_*`,
+  the few the server reads for itself, and what its launch needs), so no
+  other variable of the terminal that starts it, such as a token, reaches the
+  process that serves every terminal. Every process the server starts for a
+  session, `git` through GitPython included, starts from that session's
+  client environment. The server's own working directory is never a user
+  folder.
 - **Lifetime follows the work, not a terminal.** The server stops once no client
   is connected and no session runs a turn, after a short grace. A background
   turn keeps it up: it stops about that grace after the last one ends with no
   client connected. A lost client's session is handled by its connection's
   switch above.
+- **A blocked server ends itself.** A watchdog thread, independent of the
+  event loop, exits the process when the loop has not run for 60 s while the
+  watchdog did, after writing every thread's stack to the stderr log and
+  leaving its exit report (`loop_stuck`) for the next server of its build and
+  account to send. The exit, not a drain, releases its lock and its sessions'
+  leases, so the next CLI starts a new server and `vibe --resume` works again.
+  Only a block in a call that releases the GIL counts (a read, a write, a
+  process or a lock waited for on the loop): one that holds it (a collection,
+  a fork, a C extension) stops the watchdog too, and gets no dump. A
+  `faulthandler` delayed dump, once re-armed at each beat for those, froze
+  healthy servers: its thread reads the other threads' frames without the
+  GIL, and could spin forever as a paused process resumed, while the loop,
+  re-arming it, waited for it with the GIL held. `VIBE_DEBUG_LOOP_STALLS=1`
+  still arms one, with that risk, for debugging only. A server that cannot
+  tell its account at start (signed out, a slow sign-in refresh) leaves no
+  report until it can: it tries again on config and sign-in changes and
+  after a few delays. Meanwhile
+  each CLI that connects to a blocked server waits out its 15 s hello and uses
+  a private server. On macOS and Linux, once the server's socket has gone
+  untouched for four of its 30 s self-checks (120 s), a CLI whose hello gets
+  no answer starts a new server that replaces it: the new one takes the key's
+  lock and socket, and the stuck one keeps its connected clients and its
+  sessions' leases until it serves them again or exits. On Windows the CLIs
+  keep using a private server.
 - **The CLI starts the server itself, detached, on demand.** It is never bound
   to the starting CLI's lifetime (`kill_on_drop`, process-group kill,
   `PR_SET_PDEATHSIG`, the CLI's Job Object). It is never an OS service. A
@@ -103,32 +133,36 @@ with `CI` set. The wire contract is in the
 - **An update never stops the shared server or waits for it.** `uv tool
   upgrade` and `brew upgrade` run as they do without it. The updated `vibe`
   has a new build id, so it starts its own server. The old server sees that
-  its install changed, stops taking connections, keeps serving the CLIs
-  already connected and exits once they are gone and no turn runs. An old
+  its install changed, stops taking clients, keeps serving the CLIs
+  already connected and exits once they are gone and no turn runs. Until
+  then it keeps its endpoint for hello `status` and `stop` only, so `vibe
+  status` still lists the sessions it runs and `vibe stop` can end it. An old
   window that loses its connection after the update cannot connect again: its
   user can reopen a saved session with `vibe --resume` from the new `vibe`.
   A background session still running on the old server cannot be taken back
-  from the new `vibe` until its turn ends. Planned, not yet in place (a
-  sub-issue of VIBE-6432): once its endpoint is
-  published, the server imports in the background the modules it would
-  otherwise load on first use, without delaying its start, so that fewer
-  imports read the new files later. Running each server from its own
-  per-version install, with its own Python (VIBE-6432), will remove the rest
-  of the risk and the lost-connection case.
+  from the new `vibe` until its turn ends. A few seconds after it starts
+  serving, the server imports in a background thread the modules it would
+  otherwise load on first use (VIBE-6873), and stops once its install
+  changed, so that fewer imports read the new files later. Running each
+  server from its own per-version install, with its own Python (VIBE-6432),
+  will remove the rest of the risk and the lost-connection case.
 
 ## Rationale
 
 One process makes new terminals start faster and lets work outlive a
 terminal. Keying by build means server and client never need to stay
 compatible with each other. Only the hello must. Any process of the user can
-reach a local endpoint, including commands the agent runs, and the CLI has no
-OS sandbox for them. So the peer checks reject the simple cases, and session
-ownership protects a session the user holds even from a process that passed
-them. Sessions with no holder remain a known risk until a sandbox exists.
+reach a local endpoint, including commands the agent runs, and the OS sandbox
+of [0024](0024-local-os-sandbox.md) is off by default and covers only target
+runtime sessions, which never run in the background. So the peer checks reject
+the simple cases, and session ownership protects a session the user holds even
+from a process that passed them. Sessions with no holder remain a known risk
+until a sandbox covers them.
 Background sessions are what creates them: a background turn runs on with the
 environment and folder of the CLI that left it, and no connection may write to
-it until a user takes it back. A security review is required before the shared
-server is on by default (VIBE-6440).
+it until a user takes it back. A security review of the shared server is
+required before it is on by default. The review is tracked in VIBE-6440 and
+has not been done yet.
 
 The keep-or-stop choice is read by the server when the connection ends, not
 sent by the CLI as it goes, because a crashed CLI, a closed terminal or a
@@ -150,7 +184,7 @@ import errors, and only a few come from a replaced install. Stopping the old
 server, or refusing the update while a terminal uses it, would cost every
 user an update flow for a rare failure that `vibe --resume` recovers from.
 The shared server lives longer and serves more terminals, which raises its
-exposure; the planned import at start will lower it, and per-version
+exposure; the background import at start lowers it, and per-version
 installs will remove it.
 
 ## Agent Guidance
@@ -169,6 +203,14 @@ installs will remove it.
   nothing. Otherwise it is a write.
 - Keep the endpoint, run directory and registry out of tool, hook and MCP
   environments.
+- Add a variable to the server's start allow-list
+  (`vibe/cli-rust/src/shared_server/server_env.rs`) only when the server
+  reads it for itself, or its launch (a source checkout's `uv run`, the
+  Python it starts) or its own children need it; never for a session's work,
+  which gets its variables from its client. Never add a credential, a token,
+  an index URL or a project's `PYTHONPATH`. When the Python server starts
+  reading a variable from its own process environment, add it to both
+  `server_env.rs` and `tests/app_server/test_shared_server_env_sync.py`.
 - Decide what happens to a lost client's session in the server, from the
   switch its holder set, never from code that must run in the departing CLI.
 - Take a background session back only on its `session/resume`, and send that

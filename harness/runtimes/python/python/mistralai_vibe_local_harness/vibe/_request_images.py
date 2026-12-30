@@ -2,6 +2,7 @@
 
 Providers refuse a request holding an image over ``MAX_ENCODED_IMAGE_BYTES``
 once base64-encoded, and the Mistral API refuses one holding an animated GIF.
+No provider reads a PNG cut off before its end.
 History is resent on every request, so one such image would fail every later
 turn of its session. Core projects each request from the model's image input
 and knows no provider limit; this Runtime sends the request, so it replaces such
@@ -30,7 +31,9 @@ from mistralai_vibe_local_harness.vibe._route_profile import reads_animated_gifs
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox_helper import (
     MAX_ENCODED_IMAGE_BYTES,
+    PNG_END,
     is_animated_gif,
+    is_truncated_png,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,6 +42,10 @@ logger = logging.getLogger(__name__)
 _GIF_BASE64_PREFIX = "R0lGOD"
 
 _ANIMATED_GIF_PLACEHOLDER = "[Image omitted: animated GIF, which the provider refuses]"
+
+# Base64 of the PNG signature's first 8 bytes.
+_PNG_BASE64_PREFIX = "iVBORw0KGgo"
+_TRUNCATED_PNG_PLACEHOLDER = "[Image omitted: incomplete PNG, which no provider reads]"
 
 
 def without_refused_images(
@@ -52,6 +59,7 @@ def without_refused_images(
     result: list[RustMessage] | None = None
     oversized: list[int] = []
     animated: list[int] = []
+    truncated: list[int] = []
     for index, message in enumerate(messages):
         if not isinstance(
             message, RustUserMessage | RustToolMessage | RustAssistantMessage
@@ -59,7 +67,11 @@ def without_refused_images(
             continue
         content = [
             _fitting(
-                block, oversized, animated, refuse_animated_gifs=refuse_animated_gifs
+                block,
+                oversized,
+                animated,
+                truncated,
+                refuse_animated_gifs=refuse_animated_gifs,
             )
             for block in message.content
         ]
@@ -83,15 +95,26 @@ def without_refused_images(
             len(animated),
             max(animated),
         )
+    if truncated:
+        logger.warning(
+            "Sent a placeholder for %d incomplete PNG(s) (largest %d encoded bytes)",
+            len(truncated),
+            max(truncated),
+        )
     return messages if result is None else result
 
 
 def _fitting[B](
-    block: B, oversized: list[int], animated: list[int], *, refuse_animated_gifs: bool
+    block: B,
+    oversized: list[int],
+    animated: list[int],
+    truncated: list[int],
+    *,
+    refuse_animated_gifs: bool,
 ) -> B | RustTextContentBlock:
-    """``block``, or a placeholder when it is an image over the size limit, or an
-    animated GIF the provider refuses; the encoded size of each replaced image
-    goes to ``oversized`` or ``animated``.
+    """``block``, or a placeholder when it is an image over the size limit, an
+    animated GIF the provider refuses, or an incomplete PNG; the encoded size of
+    each replaced image goes to ``oversized``, ``animated`` or ``truncated``.
     """
     if not isinstance(block, RustImageContentBlock):
         return block
@@ -107,6 +130,9 @@ def _fitting[B](
     if refuse_animated_gifs and _is_animated_gif_base64(block.data):
         animated.append(size)
         return RustTextContentBlock(text=_ANIMATED_GIF_PLACEHOLDER)
+    if _is_truncated_png_base64(block.data):
+        truncated.append(size)
+        return RustTextContentBlock(text=_TRUNCATED_PNG_PLACEHOLDER)
     return block
 
 
@@ -118,6 +144,23 @@ def _is_animated_gif_base64(data: str) -> bool:
     except ValueError:  # binascii.Error, or a character outside ASCII
         return False
     return is_animated_gif(raw)
+
+
+def _is_truncated_png_base64(data: str) -> bool:
+    if not data.startswith(_PNG_BASE64_PREFIX):
+        return False
+    # A complete PNG usually ends with its IEND chunk: decode only the tail. A
+    # tail that does not decode alone, as in line-wrapped base64, proves nothing.
+    try:
+        if base64.b64decode(data[-24:]).endswith(PNG_END):
+            return False
+    except ValueError:
+        pass
+    try:
+        raw = base64.b64decode(data)
+    except ValueError:  # binascii.Error, or a character outside ASCII
+        return False
+    return is_truncated_png(raw)
 
 
 __all__ = ["without_refused_images"]

@@ -122,30 +122,33 @@ async def test_child_loop_edit_while_waiting_for_dispatch_keeps_new_deadline(
         )
     ])
     started = AsyncMock(return_value=SimpleNamespace(outcome="started", error=None))
-    monkeypatch.setattr(
-        backend, "_messageable_child", lambda _id: SimpleNamespace(agent_name="child")
-    )
-    monkeypatch.setattr(backend, "_host", SimpleNamespace(message_idle_child=started))
-    await backend._archive_gate.acquire()
-    firing = asyncio.create_task(backend._fire_due_child_loops())
-    try:
-        await asyncio.sleep(0)
-        updated = await store.update(
-            "child-loop",
-            "new child prompt",
-            schedule=ScheduledLoopSchedule(interval_seconds=3600, cron=None),
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            backend,
+            "_messageable_child",
+            lambda _id: SimpleNamespace(agent_name="child"),
         )
-        backend._archive_gate.release()
-        await asyncio.wait_for(firing, timeout=5)
-        started.assert_not_awaited()
-        assert await store.list() == [updated]
-        assert await store.due() is None
-    finally:
-        if backend._archive_gate.locked():
+        scoped.setattr(backend, "_host", SimpleNamespace(message_idle_child=started))
+        await backend._archive_gate.acquire()
+        firing = asyncio.create_task(backend._fire_due_child_loops())
+        try:
+            await asyncio.sleep(0)
+            updated = await store.update(
+                "child-loop",
+                "new child prompt",
+                schedule=ScheduledLoopSchedule(interval_seconds=3600, cron=None),
+            )
             backend._archive_gate.release()
-        if not firing.done():
-            firing.cancel()
-        await asyncio.gather(firing, return_exceptions=True)
+            await asyncio.wait_for(firing, timeout=5)
+            started.assert_not_awaited()
+            assert await store.list() == [updated]
+            assert await store.due() is None
+        finally:
+            if backend._archive_gate.locked():
+                backend._archive_gate.release()
+            if not firing.done():
+                firing.cancel()
+            await asyncio.gather(firing, return_exceptions=True)
 
 
 @pytest.mark.both_paths
@@ -233,10 +236,6 @@ async def test_child_loop_edit_while_waiting_out_a_fork_sends_no_old_prompt(
         )
     ])
     started = AsyncMock(return_value=SimpleNamespace(outcome="started", error=None))
-    monkeypatch.setattr(
-        backend, "_messageable_child", lambda _id: SimpleNamespace(agent_name="child")
-    )
-    monkeypatch.setattr(backend, "_host", SimpleNamespace(message_idle_child=started))
     forking, fork_done = asyncio.Event(), asyncio.Event()
 
     async def fork() -> None:
@@ -244,30 +243,37 @@ async def test_child_loop_edit_while_waiting_out_a_fork_sends_no_old_prompt(
             forking.set()
             await fork_done.wait()
 
-    holding = asyncio.create_task(fork())
-    await asyncio.wait_for(forking.wait(), timeout=5)
-    firing = asyncio.create_task(backend._fire_due_child_loops())
-    try:
-        # Do
-        await asyncio.sleep(0.05)
-        assert not firing.done()
-        await store.update(
-            "child-loop", "new child prompt", expected_prompt="old child prompt"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            backend,
+            "_messageable_child",
+            lambda _id: SimpleNamespace(agent_name="child"),
         )
-        fork_done.set()
-        await asyncio.wait_for(firing, timeout=5)
+        scoped.setattr(backend, "_host", SimpleNamespace(message_idle_child=started))
+        holding = asyncio.create_task(fork())
+        await asyncio.wait_for(forking.wait(), timeout=5)
+        firing = asyncio.create_task(backend._fire_due_child_loops())
+        try:
+            # Do
+            await asyncio.sleep(0.05)
+            assert not firing.done()
+            await store.update(
+                "child-loop", "new child prompt", expected_prompt="old child prompt"
+            )
+            fork_done.set()
+            await asyncio.wait_for(firing, timeout=5)
 
-        # Assert
-        started.assert_not_awaited()
-        current = await store.due()
-        assert current is not None
-        assert current.prompt == "new child prompt"
-    finally:
-        fork_done.set()
-        for task in (firing, holding):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(firing, holding, return_exceptions=True)
+            # Assert
+            started.assert_not_awaited()
+            current = await store.due()
+            assert current is not None
+            assert current.prompt == "new child prompt"
+        finally:
+            fork_done.set()
+            for task in (firing, holding):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(firing, holding, return_exceptions=True)
 
 
 @pytest.mark.both_paths

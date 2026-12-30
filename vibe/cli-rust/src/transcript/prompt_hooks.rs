@@ -1,7 +1,10 @@
-//! Pre-agent hook lines hang under the prompt they ran on, which the server records after them.
+//! Pre-agent hook lines hang under the prompt they ran on, before or after it in history.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use super::{grouping, StoredEntry, Transcript};
-use crate::server::{HistoryEntry, NoticeDetail};
+use crate::server::{is_steer, HistoryEntry, NoticeDetail};
 
 /// Where a visible pre-agent hook line paints.
 #[derive(PartialEq)]
@@ -31,6 +34,7 @@ fn pre_agent<'a>(entry: &'a HistoryEntry, kind: &str) -> Option<&'a NoticeDetail
 
 fn is_settled_prompt(stored: &StoredEntry) -> bool {
     !stored.pending
+        && !is_steer(&stored.raw)
         && matches!(&stored.typed, HistoryEntry::Message(message) if message.role == "user")
 }
 
@@ -47,23 +51,42 @@ impl Transcript {
             .is_some_and(|placement| placement != Placement::Alone)
     }
 
-    /// The pre-agent hook lines hanging under the prompt at `index`, in order.
-    pub(super) fn prompt_hook_lines(&self, index: usize) -> Vec<&NoticeDetail> {
+    /// The pre-agent hook lines hanging under `index` in order, with their revs folded into its rev.
+    pub(super) fn prompt_hook_lines(&self, index: usize) -> (Vec<&NoticeDetail>, u64) {
+        let base = self.entries[index].rev;
         if !is_settled_prompt(&self.entries[index]) {
-            return Vec::new();
+            return (Vec::new(), base);
         }
         let start = (0..index)
             .rev()
             .find(|&at| !self.paints_nothing(at))
             .map_or(0, |at| at + 1);
-        (start..index)
-            .filter(|&at| self.placement(at) == Some(Placement::Under(index)))
-            .filter_map(|at| pre_agent(&self.entries[at].typed, "hook_completed"))
-            .collect()
+        let end = (index + 1..self.entries.len())
+            .find(|&at| !self.paints_nothing(at))
+            .unwrap_or(self.entries.len());
+        let mut lines = Vec::new();
+        let mut hasher = None;
+        for at in (start..index).chain(index + 1..end) {
+            let stored = &self.entries[at];
+            let Some(detail) = pre_agent(&stored.typed, "hook_completed") else {
+                continue;
+            };
+            if self.placement(at) != Some(Placement::Under(index)) {
+                continue;
+            }
+            let h = hasher.get_or_insert_with(|| {
+                let mut h = DefaultHasher::new();
+                base.hash(&mut h);
+                h
+            });
+            stored.id.hash(h);
+            stored.rev.hash(h);
+            lines.push(detail);
+        }
+        (lines, hasher.map_or(base, |h| h.finish()))
     }
 
-    /// Where the visible pre-agent hook line at `index` paints, judged at the next prompt past
-    /// the rows that paint nothing.
+    /// Where the visible pre-agent hook line at `index` paints relative to its turn's prompt.
     fn placement(&self, index: usize) -> Option<Placement> {
         let stored = &self.entries[index];
         pre_agent(&stored.typed, "hook_completed")?;
@@ -71,6 +94,14 @@ impl Transcript {
             return None;
         }
         let turn = turn_of(stored);
+        if let Some(turn) = turn {
+            if let Some(at) = (0..index).rev().find(|&at| !self.paints_nothing(at)) {
+                let prev = &self.entries[at];
+                if is_settled_prompt(prev) && turn_of(prev) == Some(turn) {
+                    return Some(Placement::Under(at));
+                }
+            }
+        }
         for at in index + 1..self.entries.len() {
             let next = &self.entries[at];
             if is_settled_prompt(next) {

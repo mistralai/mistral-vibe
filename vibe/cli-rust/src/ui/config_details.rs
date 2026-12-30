@@ -37,11 +37,6 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect, field: &ConfigField
     scrollbar::column(app, f, target, x, area, total, offset);
 }
 
-/// Whether the details of `field` overflow `area`, so they scroll.
-pub(super) fn overflows(field: &ConfigField, side: bool, area: Rect) -> bool {
-    paragraph(field, side).line_count(area.width) > usize::from(area.height)
-}
-
 /// The details' text, wrapped: the name, the value and origin, then the description.
 fn paragraph(field: &ConfigField, side: bool) -> Paragraph<'static> {
     let bg = theme::background();

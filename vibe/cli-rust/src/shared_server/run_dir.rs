@@ -34,6 +34,10 @@ impl Rendezvous {
         self.run_dir.join(format!("{}.spawn.lock", self.key))
     }
 
+    pub fn server_lock(&self) -> PathBuf {
+        self.run_dir.join(format!("{}.lock", self.key))
+    }
+
     /// Where clients find the server: the socket on POSIX, the published pipe name on Windows.
     pub fn address(&self, vibe_home: &Path) -> SharedEndpoint {
         if cfg!(windows) {

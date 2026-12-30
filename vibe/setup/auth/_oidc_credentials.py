@@ -41,6 +41,7 @@ from vibe.utils.keyring import (
     READ_FAILURE_TTL_SECONDS,
     SKIP_KEYRING_SIGN_OUT_ENV_VAR,
     KeyringErrorCategory,
+    KeyringNoDefaultCollectionError,
     classify_keyring_error,
     delete_keyring_secret,
     format_keyring_manual_delete_hint,
@@ -401,6 +402,7 @@ def _keyring_storage_error_message(
     target: str,
     *,
     locked: bool = False,
+    missing_default_collection: bool = False,
     include_linux_remedy: bool = False,
     for_sign_out: bool = False,
 ) -> str:
@@ -412,10 +414,15 @@ def _keyring_storage_error_message(
         return _keyring_error_message(base, context=context)
     explicit_keyring = _is_explicit_keyring_store()
     is_linux = sys.platform.startswith("linux")
-    if is_linux and locked:
+    if is_linux and (locked or missing_default_collection):
+        detail = (
+            "the system keyring has no default collection "
+            "(create a default keyring in Seahorse"
+            if missing_default_collection
+            else "the system keyring is locked (unlock your system keyring"
+        )
         return (
-            f"{base}: the system keyring is locked "
-            f"(unlock your system keyring, or set {TOKEN_STORE_ENV_VAR}=file "
+            f"{base}: {detail}, or set {TOKEN_STORE_ENV_VAR}=file "
             f"or {TOKEN_STORE_ENV_VAR}=memory to use an alternative token store)"
         )
     if explicit_keyring:
@@ -737,9 +744,7 @@ class OidcKeyUnreadError(OidcStorageError):
 
 
 class OidcSessionUnreadError(OidcStorageError):
-    """On an app server's loop, the keyring has not answered for the CLI OIDC
-    session yet: whether one is stored cannot be told, as when it cannot be read.
-    """
+    """The app server is still waiting for the stored CLI OIDC session."""
 
 
 type OidcTokenStoreOutcome = Literal[
@@ -1633,23 +1638,19 @@ class OidcCredentialStore:
             raise
 
     def _load(self) -> OidcTokens | None:
-        """The stored session, cached. On an app server's loop, the keyring is
-        never read there (``KeyringReads``): a session not read yet raises
-        ``OidcSessionUnreadError``, and a read that failed ``OidcStorageError``,
-        while a thread reads it.
-        """
+        """Keep keyring reads and token file locks off the app server's loop."""
         if _is_storage_disabled():
             return None
-        kind, _is_fallback = _active_store_backend()
-        if kind is not TokenStoreKind.KEYRING:
+        kind, is_fallback = _active_store_backend()
+        if kind is TokenStoreKind.MEMORY:
             return self._load_now()
         env = current_session_environment()
         key = _cache_key(kind)
-        read_name = (
-            f"{_KEYRING_READS_NAME}:fallback"
-            if _auto_file_fallback_is_live(kind)
-            else _KEYRING_READS_NAME
-        )
+        read_name = _KEYRING_READS_NAME
+        if kind is TokenStoreKind.FILE:
+            read_name = f"{read_name}:file:{is_fallback}"
+        elif _auto_file_fallback_is_live(kind):
+            read_name = f"{read_name}:fallback"
         answer = process_keyring_reads().read_entry(
             read_name,
             cached=partial(_cached_answer, key),
@@ -2110,7 +2111,14 @@ class OidcCredentialStore:
                     storage_notice=storage_notice,
                 )
             raise OidcStorageError(
-                _keyring_storage_error_message("save", "to keyring", locked=True)
+                _keyring_storage_error_message(
+                    "save",
+                    "to keyring",
+                    locked=True,
+                    missing_default_collection=isinstance(
+                        exc, KeyringNoDefaultCollectionError
+                    ),
+                )
             ) from None
         except (KeyringError, ImportError) as exc:
             if _linux_file_fallback_is_live(kind):
@@ -2570,6 +2578,11 @@ def _is_sign_out_pending() -> bool:
     return True
 
 
+def has_pending_oidc_sign_out() -> bool:
+    """Whether a previous Windows OIDC sign-out left legacy cleanup pending."""
+    return is_windows() and not _is_storage_disabled() and _is_sign_out_pending()
+
+
 def _mark_sign_out_pending(*, raise_on_error: bool) -> None:
     path = _sign_out_pending_path()
     try:
@@ -2705,6 +2718,8 @@ def _cached_answer(key: _CacheKey) -> tuple[OidcTokens | None | OidcStorageError
                 "Could not read OIDC credentials from keyring", context="read"
             )
         return (OidcStorageError(message), False)
+    if key[0] is TokenStoreKind.FILE:
+        return OidcSessionUnreadError("Still reading the OIDC token file"), True
     return (
         OidcSessionUnreadError("The OS keyring has not answered for OIDC credentials"),
         True,
@@ -2719,6 +2734,26 @@ def _remember_failed_read(key: _CacheKey, error: Exception | None = None) -> Non
         else _keyring_storage_error_message("read", "from keyring")
     )
     _failed_read = (key, time.monotonic(), message)
+
+
+async def forget_cached_oidc_sign_out() -> None:
+    """Let the next lookup see a sign-in saved by another process."""
+    snapshot = _slot
+    failed = _failed_read
+    # Setup may have repaired a token file. Only keyring failures need backoff across launches.
+    retry_file = failed is not None and failed[0][0] is TokenStoreKind.FILE
+    if snapshot[1] is not None and not retry_file:
+        return
+
+    def forget_if_unchanged() -> None:
+        global _slot, _failed_read
+        with _slot_lock:
+            if snapshot[1] is None and _slot is snapshot:
+                _slot = (None, _UNLOADED)
+            if retry_file and _failed_read is failed:
+                _failed_read = None
+
+    await asyncio.to_thread(forget_if_unchanged)
 
 
 def clear_oidc_token_cache() -> None:
@@ -2754,6 +2789,8 @@ __all__ = [
     "OidcTokens",
     "bump_oidc_slot_generation",
     "clear_oidc_token_cache",
+    "forget_cached_oidc_sign_out",
+    "has_pending_oidc_sign_out",
     "is_oidc_storage_disabled",
     "jwt_issued_at",
     "oidc_session_generation",

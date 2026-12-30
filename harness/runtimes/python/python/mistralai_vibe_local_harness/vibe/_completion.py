@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from http import HTTPStatus
 import json
 import logging
@@ -41,6 +42,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
     CompletionDeltaSink,
     CompletionPurpose,
+    ImageLimitRefusal,
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
     MalformedToolCallsTelemetry,
@@ -49,6 +51,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ProviderRetrySink,
     ProviderStreamDelta,
     RequestSentTelemetry,
+    current_request_images,
 )
 from mistralai_vibe_local_harness.vibe._session_metadata import provider_metadata
 from mistralai_vibe_local_harness.vibe.adapters._aws_errors import (
@@ -69,13 +72,19 @@ from mistralai_vibe_local_harness.vibe.adapters.generic import (
     execute_generic_completion,
 )
 from mistralai_vibe_local_harness.vibe.adapters.mistral import (
+    FALLBACK_IMAGE_LIMIT,
     execute_mistral_completion,
+    sent_image_count,
 )
 from mistralai_vibe_local_harness.vibe.completion_profile import (
     REASONING_LOWEST,
     REASONING_OFF,
     ProfileError,
     ReasoningSetting,
+)
+from mistralai_vibe_local_harness.vibe.completion_profile.image_count import (
+    UNREAD_IMAGE_LIMIT,
+    mistral_image_count_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -240,6 +249,7 @@ async def execute_completion(
     retry_sink: ProviderRetrySink | None = None,
     delta_sink: CompletionDeltaSink | None = None,
 ) -> RustCompletionSucceededEvent | RustCompletionFailedEvent:
+    """Run one Core model call, with the images of the caller's ``request_images``."""
     route = request_route(action, config)
     request_config = _request_config(action, config, route)
     # A standalone compaction request carries the history as a transcript and
@@ -345,7 +355,7 @@ async def execute_completion(
             on_replay=lambda: _before_replay(emitter, reasoning_watch, on_retry),
         )
         if isinstance(result, RustCompletionFailedEvent):
-            return result
+            return _report_refusal(action, messages, tools, config, result)
         succeeded = True
     except CompactionReasoningLimitExceeded as stopped:
         succeeded = True
@@ -358,13 +368,25 @@ async def execute_completion(
             # Text streamed before a refusal is not an answer. Withdraw it, as a
             # retry does, instead of letting the failed turn settle it.
             await emitter.restart()
-        return await _call_failure(
+        return _report_refusal(
             action,
-            exc,
+            messages,
+            tools,
             config,
-            sent.credential,
-            route,
-            elapsed_s=time.perf_counter() - started,
+            await _call_failure(
+                action,
+                exc,
+                config,
+                sent.credential,
+                route,
+                elapsed_s=time.perf_counter() - started,
+                report_image_limit=partial(
+                    _report_image_limit_refusal,
+                    config=request_config,
+                    route=route,
+                    messages=messages,
+                ),
+            ),
         )
     finally:
         if emitter is not None:
@@ -481,6 +503,50 @@ async def _call_provider(
     raise ValueError(f"Unsupported completion backend: {request_config.backend}")
 
 
+def _report_image_limit_refusal(
+    failure: ProviderFailure,
+    *,
+    config: LocalRuntimeAdapterConfig,
+    route: LocalModelRoute,
+    messages: Sequence[RustMessage],
+) -> None:
+    """Tell the call's refusal sink the route's image limit, when ``failure``
+    refused the request for holding more images than the route takes.
+    """
+    images = current_request_images()
+    sink = images.refusal_sink
+    if sink is None:
+        return
+    sent_images = sent_image_count(messages, images.limit)
+    limit = refused_image_limit(failure, sent_images)
+    if limit is None:
+        return
+    logger.info(
+        "The provider refused %d images; the route takes %d", sent_images, limit
+    )
+    try:
+        sink(
+            ImageLimitRefusal(base_url=config.base_url, model=route.model, limit=limit)
+        )
+    except Exception:
+        logger.warning("Could not report the refused image limit", exc_info=True)
+
+
+def refused_image_limit(failure: ProviderFailure, sent_images: int) -> int | None:
+    """The image limit a Mistral API refusal of a request of ``sent_images`` images
+    gives, or None when it is not a refusal for too many images.
+
+    The completion profile's rule reads the refusal (``mistral_image_count_refusal``).
+    A count refusal whose limit cannot be read falls to ``FALLBACK_IMAGE_LIMIT``, which many routes take, when the request held
+    more: without a limit, every later request would be refused too.
+    """
+    status = None if failure.response is None else failure.response.status
+    refused = mistral_image_count_refusal(status, failure.body)
+    if refused != UNREAD_IMAGE_LIMIT:
+        return refused
+    return FALLBACK_IMAGE_LIMIT if sent_images > FALLBACK_IMAGE_LIMIT else None
+
+
 async def _replacement_after_refusal(
     action: RustLLMCallAction,
     exc: Exception,
@@ -568,9 +634,13 @@ async def _call_failure(
     route: LocalModelRoute,
     *,
     elapsed_s: float,
+    report_image_limit: Callable[[ProviderFailure], None],
 ) -> RustCompletionFailedEvent:
-    """Type a provider call's failure, and report a refused credential."""
+    """Type a provider call's failure, and report a refused credential or image
+    count.
+    """
     failure = read_provider_failure(exc)
+    report_image_limit(failure)
     rejection = credential_rejection(failure, credential)
     if rejection is None:
         failure_event = (
@@ -873,20 +943,55 @@ def _emit_model_request(
     messages: list[RustMessage],
     tools: Sequence[RustToolDefinition],
     config: LocalRuntimeAdapterConfig,
+    *,
+    refusal: str | None = None,
 ) -> None:
     """Report an agent call's model input to the Host's model request sink.
 
-    Only agent calls are reported: a compaction request carries a summary
-    prompt, not the context the agent works in.
+    Only agent calls are reported, and compaction calls the provider refused
+    as too long: a compaction request carries a summary prompt, not the
+    context the agent works in, but its refusal measures its model's window.
     """
     sink = config.model_request_sink
-    if sink is None or action.purpose != "agent" or action.turn_id is None:
+    reported = action.purpose == "agent" or (
+        refusal is not None and action.purpose == "compaction"
+    )
+    if sink is None or not reported or action.turn_id is None:
         return
     sink(
         ModelRequest(
-            turn_id=action.turn_id, messages=tuple(messages), tools=tuple(tools)
+            turn_id=action.turn_id,
+            messages=tuple(messages),
+            tools=tuple(tools),
+            refusal=refusal,
+            purpose=action.purpose,
         )
     )
+
+
+def _report_refusal(
+    action: RustLLMCallAction,
+    messages: list[RustMessage],
+    tools: Sequence[RustToolDefinition],
+    config: LocalRuntimeAdapterConfig,
+    failed: RustCompletionFailedEvent,
+) -> RustCompletionFailedEvent:
+    """Report an agent or compaction call the provider refused as over the
+    context window, then return its failure.
+
+    Marked with the provider's answer: it pairs with no usage, so a Host
+    measuring the context keeps its newest successful input. A sink error is
+    logged, never raised: the refusal is what the Turn reads.
+    """
+    if failed.error.code != "context_overflow":
+        return failed
+    try:
+        _emit_model_request(
+            action, messages, tools, config, refusal=failed.error.message
+        )
+    except Exception:
+        logger.warning("Could not report a refused model request", exc_info=True)
+    return failed
 
 
 def _report_malformed_tool_calls(

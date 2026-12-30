@@ -11,7 +11,7 @@ from types import MappingProxyType
 import typing
 from typing import Annotated, Any, ClassVar, Final, Self
 
-from dotenv import dotenv_values
+from dotenv.main import DotEnv, resolve_variables
 from jsonpatch import JsonPatchException, apply_patch as apply_json_patch
 from jsonpointer import JsonPointer, JsonPointerException
 from pydantic import (
@@ -45,6 +45,7 @@ from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
     DEFAULT_OUTPUT_LIMIT_RETRIES,
+    DEFAULT_SMART_APPROVE_CLASSIFIER_TIMEOUT,
     DEFAULT_THEME,
     DEFAULT_VIBE_BASE_URL,
     SHELL_TOOLS,
@@ -78,6 +79,7 @@ from vibe.core.config.harness_files import get_harness_files_manager
 from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.models import (
     ACTIVE_MODEL_SELECTOR,
+    MAX_TIMEOUT_SECONDS,
     THINKING_LEVELS,
     ConnectorConfig,
     ExperimentsConfig,
@@ -97,6 +99,7 @@ from vibe.core.config.models import (
     UtilityModelsConfig,
     VibeBotLocalToolsEntry,
     normalize_model_configs,
+    refuse_bool_seconds,
     refuse_zero_auto_compact_threshold,
     serialize_model_configs,
 )
@@ -129,6 +132,7 @@ from vibe.core.utils.matching import name_matches, non_blank_patterns
 from vibe.observability.logging import logger
 from vibe.permissions import OutsideWorkdirPolicy
 from vibe.utils.api_keys import resolve_api_key
+from vibe.utils.dotenv_file import expand_without_mistral_key
 from vibe.utils.http import ClientCertificate
 from vibe.utils.io import decode_bom_or_utf8
 
@@ -167,16 +171,26 @@ class EnvValueOrigin(StrEnum):
 # value come from Vibe or from the parent shell?", which only the process
 # that performed the write can know. Read it through
 # :func:`env_value_origin`.
-_ENV_VALUE_ORIGINS: dict[str, tuple[EnvValueOrigin, str]] = {}
+_ENV_VALUE_ORIGINS: dict[str, tuple[EnvValueOrigin, str, str]] = {}
 
 
-def record_env_value_origin(env_key: str, value: str, origin: EnvValueOrigin) -> None:
+def record_env_value_origin(
+    env_key: str,
+    value: str,
+    origin: EnvValueOrigin,
+    *,
+    without_mistral_key: str | None = None,
+) -> None:
     """Record where a value Vibe wrote into the environment came from.
 
     The only writer is the ``.env`` loader, at start. Credential persistence
     never writes ``os.environ``: resolution reads the stores.
     """
-    _ENV_VALUE_ORIGINS[env_key] = (origin, value)
+    _ENV_VALUE_ORIGINS[env_key] = (
+        origin,
+        value,
+        value if without_mistral_key is None else without_mistral_key,
+    )
 
 
 def env_value_origin(env_key: str) -> EnvValueOrigin | None:
@@ -191,19 +205,19 @@ def env_value_origin(env_key: str) -> EnvValueOrigin | None:
     recorded = lookup(_ENV_VALUE_ORIGINS, env_key)
     if recorded is None:
         return None
-    origin, value = recorded
+    origin, value, _ = recorded
     return origin if lookup(os.environ, env_key) == value else None
 
 
-def values_loaded_from_env_file() -> dict[str, str]:
+def values_loaded_from_env_file(*, without_mistral_key: bool = False) -> dict[str, str]:
     """The variables the ``.env`` loader put into ``os.environ`` that still
     hold the value it wrote, by their name in the file.
     """
     from vibe.utils.env_names import lookup
 
     return {
-        name: value
-        for name, (origin, value) in _ENV_VALUE_ORIGINS.items()
+        name: filtered if without_mistral_key else value
+        for name, (origin, value, filtered) in _ENV_VALUE_ORIGINS.items()
         if origin is EnvValueOrigin.VIBE_HOME_ENV_FILE
         and lookup(os.environ, name) == value
     }
@@ -217,11 +231,14 @@ def load_dotenv_values(
     if not env_path.is_file() and not env_path.is_fifo():
         return
 
-    env_vars = dotenv_values(env_path)
+    # Compute both startup values from one read, even for a FIFO.
+    entries = list(DotEnv(env_path, encoding="utf-8").parse())
+    env_vars = resolve_variables(entries, override=True)
     # Only injections into the real process environment are recorded: a caller
     # passing a private mapping (tests) did not change where this process's
     # credentials come from.
     record_injection = environ is os.environ
+    filtered = expand_without_mistral_key(entries, environ) if record_injection else {}
     # EnvironmentLayer parses VIBE_* case-insensitively, so a non-empty
     # process/shell VIBE_* variable wins over a differently-cased .env entry.
     existing_vibe_upper = {
@@ -237,7 +254,12 @@ def load_dotenv_values(
             continue
         environ[key] = value
         if record_injection:
-            record_env_value_origin(key, value, EnvValueOrigin.VIBE_HOME_ENV_FILE)
+            record_env_value_origin(
+                key,
+                value,
+                EnvValueOrigin.VIBE_HOME_ENV_FILE,
+                without_mistral_key=filtered.get(key, ""),
+            )
 
 
 DEFAULT_PROVIDERS = [
@@ -907,7 +929,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
                 warning = ignored_telemetry_opt_in_warning(name)
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
-            for warning in ignored_user_config_only_warnings(name, data):
+            for warning in ignored_user_config_only_warnings(
+                name, _with_policy_default(dict(data))
+            ):
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
         check_strict_config_env()
@@ -1206,6 +1230,19 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "automatically so the agent can continue. Unset uses the mode default "
             "(300s in smart-approve; disabled in other modes). 0 disables the "
             "timeout in every mode. Any positive value applies in every mode."
+        ),
+    )
+    smart_approve_classifier_timeout_seconds: Annotated[
+        float, WithReplaceMerge(), BeforeValidator(refuse_bool_seconds)
+    ] = Field(
+        default=DEFAULT_SMART_APPROVE_CLASSIFIER_TIMEOUT,
+        gt=0,
+        le=MAX_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
+        description=(
+            "Seconds Smart Approve waits for its classifier model to judge one tool "
+            "call. When it runs out, Vibe asks you instead. Raise it for a slow or "
+            "local classifier model (utility_models.smart_approve)."
         ),
     )
     vibe_bot_max_approval_policy: Annotated[str, WithReplaceMerge()] = Field(
@@ -1806,9 +1843,18 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " a file."
         ),
     )
-    api_timeout: Annotated[float, WithReplaceMerge()] = DEFAULT_API_TIMEOUT
-    api_retry_max_elapsed_time: Annotated[float, WithReplaceMerge()] = (
-        DEFAULT_API_RETRY_MAX_ELAPSED_TIME
+    api_timeout: Annotated[
+        float, WithReplaceMerge(), BeforeValidator(refuse_bool_seconds)
+    ] = Field(
+        default=DEFAULT_API_TIMEOUT, gt=0, le=MAX_TIMEOUT_SECONDS, allow_inf_nan=False
+    )
+    api_retry_max_elapsed_time: Annotated[
+        float, WithReplaceMerge(), BeforeValidator(refuse_bool_seconds)
+    ] = Field(
+        default=DEFAULT_API_RETRY_MAX_ELAPSED_TIME,
+        ge=0,
+        le=MAX_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
     )
     max_goal_token_budget: Annotated[int | None, WithReplaceMerge()] = Field(
         default=None,
@@ -1818,9 +1864,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "gets this one. Unset allows any budget, and a goal without a budget."
         ),
     )
-    api_stream_idle_timeout: Annotated[float, WithReplaceMerge()] = Field(
+    api_stream_idle_timeout: Annotated[
+        float, WithReplaceMerge(), BeforeValidator(refuse_bool_seconds)
+    ] = Field(
         default=DEFAULT_API_STREAM_IDLE_TIMEOUT,
         ge=0,
+        le=MAX_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
         description=(
             "Seconds of silence after the model starts answering before the "
             "response counts as stalled and is retried once. 0 allows the same "

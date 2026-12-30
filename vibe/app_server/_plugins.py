@@ -97,6 +97,7 @@ from vibe.core.plugins.remote import (
 )
 from vibe.core.plugins.unsupported import UnsupportedPart, unsupported_note
 from vibe.core.skills.models import SkillInfo, SkillScope
+from vibe.core.utils.matching import harness_mcp_server_prefix, namespace_excluded
 from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
@@ -151,21 +152,47 @@ def packaged_cli_plugin_root() -> Path:
     return Path(_pkg.__file__).parent
 
 
+_MINIMAL_HARNESS_EXCLUDED_CLI_PLUGINS = frozenset({"vibe-cli"})
+
+
 def session_builtin_plugin_roots(
     builtin_plugin_roots: Sequence[Path], *, minimal_harness_prompt: bool
 ) -> list[Path]:
     """Built-in plugin roots for one session or picker query.
 
-    When ``minimal_harness_prompt`` is active, drop only the packaged Vibe/CLI
-    self-help roots so client-supplied feature plugin roots remain intact.
+    When ``minimal_harness_prompt`` is active, drop the packaged ``vibe`` and
+    ``vibe-cli`` self-help plugins while keeping non-self-help bundled CLI
+    plugins (such as ``herdr``) and client-supplied feature plugin roots intact.
     """
     if not minimal_harness_prompt:
         return list(builtin_plugin_roots)
-    excluded = {
-        root.resolve()
-        for root in (*packaged_builtin_plugin_roots(), packaged_cli_plugin_root())
-    }
-    return [root for root in builtin_plugin_roots if root.resolve() not in excluded]
+    excluded_roots = {root.resolve() for root in packaged_builtin_plugin_roots()}
+    cli_root = packaged_cli_plugin_root().resolve()
+    result: list[Path] = []
+    for root in builtin_plugin_roots:
+        resolved = root.resolve()
+        if resolved in excluded_roots:
+            continue
+        if resolved == cli_root:
+            try:
+                result.extend(
+                    sorted(
+                        (
+                            path
+                            for path in root.iterdir()
+                            if path.is_dir()
+                            and not path.name.startswith("__")
+                            and path.name not in _MINIMAL_HARNESS_EXCLUDED_CLI_PLUGINS
+                            and (path / "plugin.json").is_file()
+                        ),
+                        key=lambda path: path.name,
+                    )
+                )
+            except OSError:
+                continue
+            continue
+        result.append(root)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +263,7 @@ async def resolve_session_plugins(
         plugin_mcp,
         connector_registry,
         enable_mcp=_mcp_enabled(config_orchestrator),
+        config_orchestrator=config_orchestrator,
     )
     return SessionPlugins(
         materialized=materialized,
@@ -354,12 +382,34 @@ def _mcp_enabled(orchestrator: ConfigOrchestrator[VibeConfigSchema] | None) -> b
     return orchestrator is None or orchestrator.config.enable_mcp
 
 
+def _skip_excluded_plugin_mcp(
+    plugin_mcp: PluginMCPCatalog | None,
+    orchestrator: ConfigOrchestrator[VibeConfigSchema] | None,
+) -> Callable[[PluginMCPServerDefinition], bool] | None:
+    if plugin_mcp is None or orchestrator is None:
+        return None
+    config = orchestrator.config
+    if not config.enabled_tools and not config.disabled_tools:
+        return None
+    enabled = tuple(config.enabled_tools)
+    disabled = tuple(config.disabled_tools)
+
+    def _excluded(definition: PluginMCPServerDefinition) -> bool:
+        name = plugin_mcp.name_for(definition)
+        if name is None:
+            return False
+        return namespace_excluded(harness_mcp_server_prefix(name), enabled, disabled)
+
+    return _excluded
+
+
 async def _materialize(
     resolution: ResolvedPluginSet,
     plugin_mcp: PluginMCPCatalog | None,
     connector_registry: ConnectorRegistry | None,
     *,
     enable_mcp: bool,
+    config_orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
 ) -> MaterializedPluginSet:
     from vibe.core.plugins import RegistryConnectorCatalog
 
@@ -378,6 +428,7 @@ async def _materialize(
             if connector_registry is None
             else RegistryConnectorCatalog(connector_registry)
         ),
+        skip_mcp_server=_skip_excluded_plugin_mcp(plugin_mcp, config_orchestrator),
     )
     return await materializer.materialize(resolution)
 
@@ -405,7 +456,7 @@ def requested_plugin_definitions(
 ) -> list[ResolvedPluginDefinition]:
     """Project a resolve onto the plugin set a session asks to be pinned.
 
-    The request half of the seam, travelling as ``AgentConfig.plugins``. It
+    The request half of the seam, travelling as ``AgentHarnessState.plugins``. It
     names packages and the bytes they must have, and nothing about what is
     inside them: anything more would be a plugin concept the Session Runtime is
     not allowed to hold.
@@ -591,12 +642,15 @@ class UnifiedPluginProvider:
         self._sandbox_skills = sandbox_skills
         self._client_tool_groups = client_tool_groups
         # Off on the Session API path: the app server declares a session's
-        # client tools in ``AgentConfig.tools`` instead (``client_tool_groups``).
+        # client tools in ``AgentHarnessState.tools`` instead (``client_tool_groups``).
         self._client_tools_in_core = client_tools_in_core
         # The plugin parts the session's client runs: the model is not told
         # they are unsupported (an MCP App Vibe Desktop renders, DSK-2287).
         self._supported_parts = supported_parts
         self._bound: dict[str, SessionPlugins] = {}
+        self._bound_contexts: dict[
+            str, tuple[SessionPlugins, tuple[RustPluginContextDefinition, ...]]
+        ] = {}
         # Per session, the install folder each plugin was first pinned from.
         self._source_roots: dict[str, dict[str, Path]] = {}
         # The set each session started with, which a re-pin does not replace.
@@ -806,6 +860,7 @@ class UnifiedPluginProvider:
             self._plugin_mcp,
             self._connector_registry,
             enable_mcp=_mcp_enabled(self._config_orchestrator),
+            config_orchestrator=self._config_orchestrator,
         )
         derived = build_snapshot(materialized)
         published = _pinned_snapshot(plugins.snapshot)
@@ -834,6 +889,7 @@ class UnifiedPluginProvider:
         for observer in self._observers:
             await observer(session_id, bound)
         self._bound[session_id] = bound
+        self._bound_contexts[session_id] = (bound, tuple(contexts))
         self._first_bound.setdefault(session_id, bound)
         if not isinstance(pinned, _Unpinned):
             await asyncio.to_thread(self._record_pin, session_id, pinned)
@@ -882,7 +938,7 @@ class UnifiedPluginProvider:
         return self._client_tool_groups(bound)
 
     def pin_client_tools_in_core(self, in_core: bool) -> None:
-        """Put client plugin tools in Core, or leave them to ``AgentConfig.tools``.
+        """Put client plugin tools in Core, or leave them to ``AgentHarnessState.tools``.
 
         Set from the path the session opened on, which a later switch change
         does not move.
@@ -895,11 +951,17 @@ class UnifiedPluginProvider:
         contexts: list[RustPluginContextDefinition] | None = None,
     ) -> list[RustPluginContextDefinition]:
         """``contexts``: what the module's ``core_plugins`` built for this ``bound``."""
-        definitions = (
-            core_plugins(bound, supported_parts=self._supported_parts)
-            if contexts is None
-            else contexts
-        )
+        if contexts is None:
+            cached = next(
+                (c for b, c in self._bound_contexts.values() if b is bound), None
+            )
+            definitions = (
+                core_plugins(bound, supported_parts=self._supported_parts)
+                if cached is None
+                else list(cached)
+            )
+        else:
+            definitions = contexts
         if self._client_tool_groups is None or not self._client_tools_in_core:
             return definitions
         groups = {group.name: group for group in self._client_tool_groups(bound)}
@@ -1042,6 +1104,7 @@ class UnifiedPluginProvider:
 
     async def _release(self, session_id: str) -> None:
         self._bound.pop(session_id, None)
+        self._bound_contexts.pop(session_id, None)
         # A pin no bind followed (the Runtime rejected it) must not reach the
         # next bind of this session, a restore.
         self._pins.pop(session_id, None)
@@ -1530,6 +1593,14 @@ def plugin_route_failure(
                 "all. Start a new session to pick up the current catalogue."
             ),
         )
+    if (group, function) in _excluded_mcp_route_keys(plugins):
+        return PluginRouteFailure(
+            code="plugin_source_unavailable",
+            message=(
+                f"The tool {name!r} cannot be called because its source is excluded "
+                "by the current tool filters."
+            ),
+        )
     return PluginRouteFailure(
         code="plugin_source_unavailable",
         message=(
@@ -1538,6 +1609,19 @@ def plugin_route_failure(
             "reachable again."
         ),
     )
+
+
+def _excluded_mcp_route_keys(plugins: SessionPlugins) -> set[PluginRouteKey]:
+    """Pinned routes whose MCP server was intentionally skipped by tool filters."""
+    excluded = plugins.materialized.excluded_mcp_sources
+    if not excluded:
+        return set()
+    return {
+        (route.group_name, route.function_name)
+        for route in plugins.snapshot.tool_routes
+        if route.source_kind == "mcp"
+        and (route.plugin_name, route.source_id) in excluded
+    }
 
 
 _RELOAD_NOTICE_CODES = frozenset({
@@ -1561,10 +1645,11 @@ def plugin_reload_notices(plugins: SessionPlugins) -> list[str]:
         for issue in sorted(plugins.issues, key=lambda item: item.message)
         if issue.code in _RELOAD_NOTICE_CODES
     ]
+    excluded_routes = _excluded_mcp_route_keys(plugins)
     unavailable = sorted(
         f"{group}.{function}"
         for (group, function), status in plugins.routes.items()
-        if status == "unavailable"
+        if status == "unavailable" and (group, function) not in excluded_routes
     )
     if unavailable:
         notices.append(
@@ -1876,16 +1961,23 @@ def _core_skills(
 
     Core accepts that alias verbatim, so the name the model sees is the one the
     resolver assigned. The path is the runtime path, which for a foreign format
-    is the SKILL.md synthesized during resolution.
+    is the SKILL.md synthesized during resolution. Core takes one skill per
+    path, so when two aliases share a SKILL.md the first keeps it.
     """
     from mistralai_vibe_local_harness.protocol import RustSkillDefinition
 
     grouped: dict[str, list[RustSkillDefinition]] = defaultdict(list)
+    used: set[str] = set()
     for alias, skill in skills.items():
         prefix, _, _ = alias.partition(":")
         owner = owners.get(prefix)
         path = plugin_skill_runtime_path(skill)
         if owner is None or path is None:
+            continue
+        if str(path) in used:
+            logger.warning(
+                "Dropped skill %r: another skill has the same files at %s", alias, path
+            )
             continue
         definition = _accept(
             RustSkillDefinition,
@@ -1895,6 +1987,7 @@ def _core_skills(
             path=str(path),
         )
         if definition is not None:
+            used.add(str(path))
             grouped[owner].append(definition)
     return grouped
 

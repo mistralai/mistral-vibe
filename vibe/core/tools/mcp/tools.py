@@ -38,6 +38,80 @@ if TYPE_CHECKING:
 # mcp.shared._httpx_utils, which is an internal module.
 _MCP_DEFAULT_TIMEOUT = 30.0
 _MCP_DEFAULT_SSE_READ_TIMEOUT = 300.0
+_AUTHORIZED_ORIGIN_EXTENSION = "vibe_mcp_authorized_origin"
+# Safe transport and protocol-negotiation headers preserved across cross-origin
+# redirects. Every other header (including Authorization, Proxy-Authorization,
+# Cookie, mcp-session-id, last-event-id, and all custom/per-request headers) is
+# stripped whenever a redirect leaves the initial request's origin.
+_CROSS_ORIGIN_REDIRECT_SAFE_HEADERS = frozenset({
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "mcp-protocol-version",
+    "pragma",
+    "transfer-encoding",
+    "user-agent",
+})
+
+
+_DEFAULT_HTTP_PORT = 80
+_DEFAULT_HTTPS_PORT = 443
+
+
+def _url_origin(url: httpx2.URL) -> tuple[str, str, int | None]:
+    port = url.port or {"http": _DEFAULT_HTTP_PORT, "https": _DEFAULT_HTTPS_PORT}.get(
+        url.scheme
+    )
+    return url.scheme.lower(), (url.host or "").lower(), port
+
+
+def _is_same_origin_or_https_upgrade(
+    authorized: tuple[str, str, int | None], current: tuple[str, str, int | None]
+) -> bool:
+    if current == authorized:
+        return True
+    auth_scheme, auth_host, auth_port = authorized
+    curr_scheme, curr_host, curr_port = current
+    return (
+        auth_host == curr_host
+        and auth_scheme == "http"
+        and auth_port == _DEFAULT_HTTP_PORT
+        and curr_scheme == "https"
+        and curr_port == _DEFAULT_HTTPS_PORT
+    )
+
+
+class _CrossOriginRedirectHeaderGuard:
+    """Strip non-allowlisted headers on cross-origin redirects.
+
+    ``httpx2`` strips ``Authorization`` on cross-origin redirects (except
+    direct HTTP-to-HTTPS upgrades), but forwards custom API-key headers (such as
+    ``X-API-Key``) and runtime-added headers (such as ``mcp-session-id``)
+    verbatim. Every redirect hop inherits the initial request's ``extensions``
+    mapping, so stamping the initial origin lets us drop every header outside
+    ``_CROSS_ORIGIN_REDIRECT_SAFE_HEADERS`` whenever a redirect leaves the
+    authorized origin (exempting same-host default-port ``http``-to-``https``
+    upgrades, matching ``httpx2`` and the MCP SDK).
+    """
+
+    async def __call__(self, request: httpx2.Request) -> None:
+        authorized_origin = request.extensions.get(_AUTHORIZED_ORIGIN_EXTENSION)
+        current_origin = _url_origin(request.url)
+        if authorized_origin is None:
+            request.extensions[_AUTHORIZED_ORIGIN_EXTENSION] = current_origin
+            return
+        if _is_same_origin_or_https_upgrade(authorized_origin, current_origin):
+            # Upgrade the stamped origin so a subsequent https->http downgrade strips headers.
+            request.extensions[_AUTHORIZED_ORIGIN_EXTENSION] = current_origin
+            return
+        for name in list(request.headers.keys()):
+            if name.lower() not in _CROSS_ORIGIN_REDIRECT_SAFE_HEADERS:
+                del request.headers[name]
 
 
 def _vibe_client_info(client_info: MCPClientInfo | None) -> Implementation:
@@ -94,6 +168,7 @@ def create_vibe_mcp_http_client(
         follow_redirects=True,
         headers=effective_headers,
         auth=_RaiseForStatus(auth),
+        event_hooks={"request": [_CrossOriginRedirectHeaderGuard()]},
         timeout=httpx2.Timeout(
             _MCP_DEFAULT_TIMEOUT, read=_MCP_DEFAULT_SSE_READ_TIMEOUT
         ),
@@ -116,6 +191,12 @@ class _RaiseForStatus(httpx2.Auth):
     async def async_auth_flow(
         self, request: httpx2.Request
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        # Copy extensions per top-level send so redirect hops inherit this
+        # request's initial origin without mutating a caller-owned dict.
+        request.extensions = {
+            **request.extensions,
+            _AUTHORIZED_ORIGIN_EXTENSION: _url_origin(request.url),
+        }
         if self._inner is None:
             response = yield request
         else:
@@ -123,6 +204,10 @@ class _RaiseForStatus(httpx2.Auth):
             try:
                 next_request = await anext(flow)
                 while True:
+                    next_request.extensions = {
+                        **next_request.extensions,
+                        _AUTHORIZED_ORIGIN_EXTENSION: _url_origin(next_request.url),
+                    }
                     response = yield next_request
                     try:
                         next_request = await flow.asend(response)

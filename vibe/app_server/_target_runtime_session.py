@@ -944,7 +944,7 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
     async def _push_core_mcps(
         self,
         write: Callable[[Mapping[str, ApiMcpSource]], Awaitable[None]],
-        sources: Mapping[str, ApiMcpSource],
+        retain: Iterable[str] = (),
     ) -> None:
         before_core = set(self._core_mcp_servers)
         self._pending_http_relist.update(
@@ -955,19 +955,23 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
         )
         pending = frozenset(self._pending_http_relist)
         epoch = self._http_relist_epoch
-        await write(sources)
-        self.note_core_mcps(sources, sync_http=False)
-        to_relist = pending & before_core & self._core_mcp_servers
-        if self._http_relist_epoch == epoch:
-            self._pending_http_relist.difference_update(pending - to_relist)
-        self._record_synced_http_fingerprints(self._core_mcp_servers - to_relist)
-        if (relist := self.relist_mcps) is not None and to_relist:
-            if await relist(to_relist) is False:
-                self._mark_dirty("_mcps_dirty")
-                return
-        if self._http_relist_epoch == epoch:
-            self._pending_http_relist.difference_update(to_relist)
-        self._record_synced_http_fingerprints(to_relist)
+
+        async def _step(rec: set[str]) -> None:
+            await write(sources := self.mcp.api_sources(retain=retain))
+            self.note_core_mcps(sources, sync_http=False)
+            to_relist = (pending & before_core & self._core_mcp_servers) - rec
+            if self._http_relist_epoch == epoch:
+                self._pending_http_relist.difference_update(pending - to_relist)
+            self._record_synced_http_fingerprints(self._core_mcp_servers - to_relist)
+            if (relist := self.relist_mcps) is not None and to_relist:
+                if await relist(to_relist) is False:
+                    self._mark_dirty("_mcps_dirty")
+                    return
+            if self._http_relist_epoch == epoch:
+                self._pending_http_relist.difference_update(to_relist)
+            self._record_synced_http_fingerprints(to_relist)
+
+        await retry_legacy_host_collision(self.mcp, _step)
 
     async def _sync_mcps(self) -> None:
         write = self.write_mcps
@@ -977,14 +981,11 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
             self._synced_http_fingerprints.clear()
             return
 
-        async def _push_core(sources: Mapping[str, ApiMcpSource]) -> None:
-            await self._push_core_mcps(write, sources)
-
         async def _write() -> None:
             if not await self._reconcile_mcp_namespaces():
                 api_sources = self.mcp.api_sources(retain=self.mcp.verified_servers)
                 if self.mcp.retains_verified_servers(api_sources):
-                    await _push_core(api_sources)
+                    await self._push_core_mcps(write, self.mcp.verified_servers)
                 else:
                     self._mark_dirty("_mcps_dirty")
                 return
@@ -1007,13 +1008,13 @@ class TargetRuntimeSession:  # noqa: PLR0904 - implements RuntimeSessionPort
                     self._core_mcp_servers - core_sources.keys()
                     <= self._pins.persisted_mcp_namespaces.keys()
                 ):
-                    await _push_core(core_sources)
+                    await self._push_core_mcps(write, unpersisted)
                 else:
                     self._mark_dirty("_mcps_dirty")
                 return
             if self.mcp.assigned_namespaces() == namespaces:
                 self._mcp_pins_dirty = False
-            await _push_core(api_sources)
+            await self._push_core_mcps(write)
 
         if self.active_turn_id is not None:
             await self._persist_mcp_namespaces_now()
@@ -1575,9 +1576,24 @@ def _context_message_entry(
     return entry.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
+async def retry_legacy_host_collision[T](
+    mcp: TargetSessionMCP, step: Callable[[set[str]], Awaitable[T]]
+) -> T:
+    rec: set[str] = set()
+    while True:
+        try:
+            return await step(rec)
+        except Exception as exc:
+            if (name := mcp.match_legacy_host_collision(exc)) is None:
+                raise
+            mcp.mark_legacy_host_server(name)
+            rec.add(name)
+
+
 __all__ = [
     "TargetRuntimeSession",
     "model_change_refusal",
     "read_first_prompt_preview",
     "read_snapshot",
+    "retry_legacy_host_collision",
 ]

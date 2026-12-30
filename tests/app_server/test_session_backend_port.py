@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import cast
 
 import pytest
@@ -180,6 +180,72 @@ def test_app_server_rejects_empty_session_backend_host_factory_result(
             ),
             session_hosts=NO_SESSION_HOSTS,
         )
+
+
+def _new_lazy_server(
+    process_services: ProcessServices, factory: Callable[[object], SessionBackendHost]
+) -> AppServer:
+    _, server_transport = memory_transport_pair()
+    return AppServer(
+        server_transport,
+        oidc_tenants=process_services.oidc_tenants,
+        platform_credential_lenders=process_services.platform_credential_lenders,
+        session_backend_host_factory=factory,
+        host_handler=HostRequestHandler(
+            HarnessFilesManager(sources=("user", "project")),
+            org_config=process_services.org_config,
+            worktrees=process_services.worktrees,
+            experiments=process_services.experiments,
+            model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
+        ),
+        session_hosts=NO_SESSION_HOSTS,
+        lazy_session_backend_host=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_lazy_session_backend_host_defers_factory_until_first_use(
+    process_services: ProcessServices,
+) -> None:
+    shutdown_calls = 0
+
+    class _FakeHost:
+        async def shutdown(self) -> None:
+            nonlocal shutdown_calls
+            shutdown_calls += 1
+
+    calls = 0
+    expected_host = cast(SessionBackendHost, _FakeHost())
+
+    def factory(_services: object) -> SessionBackendHost:
+        nonlocal calls
+        calls += 1
+        return expected_host
+
+    unused_server = _new_lazy_server(process_services, factory)
+    assert calls == 0
+    await unused_server.close()
+    assert calls == 0
+    assert shutdown_calls == 0
+
+    active_server = _new_lazy_server(process_services, factory)
+    assert active_server._session_backend_host is expected_host
+    assert active_server._session_backend_host is expected_host
+    assert calls == 1
+    await active_server.close()
+    assert shutdown_calls == 1
+
+
+def test_lazy_session_backend_host_rejects_empty_factory_result_on_first_use(
+    process_services: ProcessServices,
+) -> None:
+    server = _new_lazy_server(
+        process_services, lambda _: cast(SessionBackendHost, None)
+    )
+
+    with pytest.raises(TypeError, match="must return a SessionBackendHost"):
+        _ = server._session_backend_host
 
 
 @pytest.mark.asyncio

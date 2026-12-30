@@ -3,127 +3,21 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from vibe.core.plugins._adapter import (
-    PluginSourceFormatUnsupportedError,
-    build_snapshot,
-    plugin_identity,
-)
-from vibe.core.plugins._canonical import (
-    NormalizedJson,
-    NormalizedStr,
-    PluginEncodingError,
-    canonical_json,
-    canonical_json_digest,
-    normalize_json,
-    normalize_nfc,
-)
-from vibe.core.plugins._compatibility import (
-    DetectedPluginFormat,
-    plugin_runtime_state_names,
-)
-from vibe.core.plugins._content import digest_plugin_tree
-from vibe.core.plugins._diagnostics import (
-    PluginComponent,
-    PluginDiagnostic,
-    PluginDiagnosticCode,
-    sort_diagnostics,
-    surviving_plugin_names,
-)
-from vibe.core.plugins._drift import (
-    PluginRouteKey,
-    PluginRouteStatus,
-    PluginSourceRef,
-    plugin_route_source,
-    reconcile_plugin_routes,
-    retain_pinned_tools,
-    route_key,
-)
-from vibe.core.plugins._enablement import (
-    USER_LAYER_NAMES,
-    PluginSwitchShadowedError,
-    PluginToggles,
-    is_library_switch_locked,
-    is_plugin_enabled,
-    is_required_plugin,
-    set_plugin_enabled,
-)
-from vibe.core.plugins._materialize import (
-    MaterializedPluginSet,
-    PluginMaterializer,
-    PluginToolCatalog,
-    PluginToolDefinition,
-    PluginToolGroup,
-    PluginToolRoute,
-)
-from vibe.core.plugins._naming import (
-    ToolGroupIdentity,
-    identifier_segment,
-    plugin_mcp_group_name,
-    resolve_tool_group_names,
-    tool_function_name,
-)
-from vibe.core.plugins._native import (
-    InstalledPlugin,
-    InstalledPluginStatus,
-    NativePluginResolver,
-    PluginAgentDefinition,
-    PluginConfigIssue,
-    PluginConnectorDefinition,
-    PluginDescriptor,
-    PluginKnowledgeDefinition,
-    PluginLibraryDefinition,
-    PluginMCPServerDefinition,
-    PluginResolver,
-    PluginUnsupportedComponent,
-    ResolvedPluginSet,
-    is_plugin_install_key,
-    plugin_install_key,
-    plugin_skill_runtime_path,
-    plugin_skill_translation,
-    user_facing_issues,
-)
-from vibe.core.plugins._paths import (
-    PluginPathOutsideRootError,
-    PluginPathRef,
-    plugin_path_ref,
-    resolve_plugin_path,
-)
-from vibe.core.plugins._redaction import (
-    PLUGIN_PLACEHOLDER,
-    REDACTED,
-    mcp_server_secrets,
-    redact_argv,
-    redact_failure,
-    redact_names,
-    redact_url,
-    redact_values,
-    sanitize_message,
-)
-from vibe.core.plugins._snapshot import (
-    HOST_HOOK_ENVIRONMENT,
-    PluginAgentSnapshot,
-    PluginConnectorSnapshot,
-    PluginHookSnapshot,
-    PluginKnowledgeSnapshot,
-    PluginLibrarySnapshot,
-    PluginSkillSnapshot,
-    PluginSnapshotEntry,
-    PluginSnapshotIdentityError,
-    PluginSourceFormat,
-    PluginSourceKind,
-    PluginToolExposure,
-    PluginToolGroupSnapshot,
-    PluginToolRouteSnapshot,
-    PluginToolSnapshot,
-    ResolvedPluginSnapshot,
-    build_plugin_snapshot,
-    hook_environment_names,
-    snapshot_bytes,
-    snapshot_digest,
-    validate_resolved_plugin_snapshot,
-)
-
 if TYPE_CHECKING:
+    from vibe.core.plugins._adapter import (
+        PluginSourceFormatUnsupportedError,
+        build_snapshot,
+        plugin_identity,
+    )
+    from vibe.core.plugins._canonical import (
+        NormalizedJson,
+        NormalizedStr,
+        PluginEncodingError,
+        canonical_json,
+        canonical_json_digest,
+        normalize_json,
+        normalize_nfc,
+    )
     from vibe.core.plugins._catalog import (
         PluginConnectorCatalog,
         PluginMCPAuthorizationRequired,
@@ -133,15 +27,215 @@ if TYPE_CHECKING:
         RegistryMCPDiscovery,
         build_tool_catalog,
     )
+    from vibe.core.plugins._compatibility import (
+        DetectedPluginFormat,
+        plugin_runtime_state_names,
+    )
+    from vibe.core.plugins._content import digest_plugin_tree
+    from vibe.core.plugins._diagnostics import (
+        PluginComponent,
+        PluginDiagnostic,
+        PluginDiagnosticCode,
+        sort_diagnostics,
+        surviving_plugin_names,
+    )
+    from vibe.core.plugins._drift import (
+        PluginRouteKey,
+        PluginRouteStatus,
+        PluginSourceRef,
+        plugin_route_source,
+        reconcile_plugin_routes,
+        retain_pinned_tools,
+        route_key,
+    )
+    from vibe.core.plugins._enablement import (
+        USER_LAYER_NAMES,
+        PluginSwitchShadowedError,
+        PluginToggles,
+        is_library_switch_locked,
+        is_plugin_enabled,
+        is_required_plugin,
+        set_plugin_enabled,
+    )
+    from vibe.core.plugins._materialize import (
+        MaterializedPluginSet,
+        PluginMaterializer,
+        PluginToolCatalog,
+        PluginToolDefinition,
+        PluginToolGroup,
+        PluginToolRoute,
+    )
+    from vibe.core.plugins._naming import (
+        ToolGroupIdentity,
+        identifier_segment,
+        plugin_mcp_group_name,
+        resolve_tool_group_names,
+        tool_function_name,
+    )
+    from vibe.core.plugins._native import (
+        InstalledPlugin,
+        InstalledPluginStatus,
+        NativePluginResolver,
+        PluginAgentDefinition,
+        PluginConfigIssue,
+        PluginConnectorDefinition,
+        PluginDescriptor,
+        PluginKnowledgeDefinition,
+        PluginLibraryDefinition,
+        PluginMCPServerDefinition,
+        PluginResolver,
+        PluginUnsupportedComponent,
+        ResolvedPluginSet,
+        is_plugin_install_key,
+        plugin_install_key,
+        plugin_skill_runtime_path,
+        plugin_skill_translation,
+        user_facing_issues,
+    )
+    from vibe.core.plugins._paths import (
+        PluginPathOutsideRootError,
+        PluginPathRef,
+        plugin_path_ref,
+        resolve_plugin_path,
+    )
+    from vibe.core.plugins._redaction import (
+        PLUGIN_PLACEHOLDER,
+        REDACTED,
+        mcp_server_secrets,
+        redact_argv,
+        redact_failure,
+        redact_names,
+        redact_url,
+        redact_values,
+        sanitize_message,
+    )
+    from vibe.core.plugins._snapshot import (
+        HOST_HOOK_ENVIRONMENT,
+        PluginAgentSnapshot,
+        PluginConnectorSnapshot,
+        PluginHookSnapshot,
+        PluginKnowledgeSnapshot,
+        PluginLibrarySnapshot,
+        PluginSkillSnapshot,
+        PluginSnapshotEntry,
+        PluginSnapshotIdentityError,
+        PluginSourceFormat,
+        PluginSourceKind,
+        PluginToolExposure,
+        PluginToolGroupSnapshot,
+        PluginToolRouteSnapshot,
+        PluginToolSnapshot,
+        ResolvedPluginSnapshot,
+        build_plugin_snapshot,
+        hook_environment_names,
+        snapshot_bytes,
+        snapshot_digest,
+        validate_resolved_plugin_snapshot,
+    )
 
 _LAZY = {
+    "HOST_HOOK_ENVIRONMENT": "_snapshot",
+    "PLUGIN_PLACEHOLDER": "_redaction",
+    "REDACTED": "_redaction",
+    "USER_LAYER_NAMES": "_enablement",
+    "DetectedPluginFormat": "_compatibility",
+    "InstalledPlugin": "_native",
+    "InstalledPluginStatus": "_native",
+    "MaterializedPluginSet": "_materialize",
+    "NativePluginResolver": "_native",
+    "NormalizedJson": "_canonical",
+    "NormalizedStr": "_canonical",
+    "PluginAgentDefinition": "_native",
+    "PluginAgentSnapshot": "_snapshot",
+    "PluginComponent": "_diagnostics",
+    "PluginConfigIssue": "_native",
     "PluginConnectorCatalog": "_catalog",
+    "PluginConnectorDefinition": "_native",
+    "PluginConnectorSnapshot": "_snapshot",
+    "PluginDescriptor": "_native",
+    "PluginDiagnostic": "_diagnostics",
+    "PluginDiagnosticCode": "_diagnostics",
+    "PluginEncodingError": "_canonical",
+    "PluginHookSnapshot": "_snapshot",
+    "PluginKnowledgeDefinition": "_native",
+    "PluginKnowledgeSnapshot": "_snapshot",
+    "PluginLibraryDefinition": "_native",
+    "PluginLibrarySnapshot": "_snapshot",
     "PluginMCPAuthorizationRequired": "_catalog",
     "PluginMCPDiscovery": "_catalog",
     "PluginMCPDiscoveryError": "_catalog",
+    "PluginMCPServerDefinition": "_native",
+    "PluginMaterializer": "_materialize",
+    "PluginPathOutsideRootError": "_paths",
+    "PluginPathRef": "_paths",
+    "PluginResolver": "_native",
+    "PluginRouteKey": "_drift",
+    "PluginRouteStatus": "_drift",
+    "PluginSkillSnapshot": "_snapshot",
+    "PluginSnapshotEntry": "_snapshot",
+    "PluginSnapshotIdentityError": "_snapshot",
+    "PluginSourceFormat": "_snapshot",
+    "PluginSourceFormatUnsupportedError": "_adapter",
+    "PluginSourceKind": "_snapshot",
+    "PluginSourceRef": "_drift",
+    "PluginSwitchShadowedError": "_enablement",
+    "PluginToggles": "_enablement",
+    "PluginToolCatalog": "_materialize",
+    "PluginToolDefinition": "_materialize",
+    "PluginToolExposure": "_snapshot",
+    "PluginToolGroup": "_materialize",
+    "PluginToolGroupSnapshot": "_snapshot",
+    "PluginToolRoute": "_materialize",
+    "PluginToolRouteSnapshot": "_snapshot",
+    "PluginToolSnapshot": "_snapshot",
+    "PluginUnsupportedComponent": "_native",
     "RegistryConnectorCatalog": "_catalog",
     "RegistryMCPDiscovery": "_catalog",
+    "ResolvedPluginSet": "_native",
+    "ResolvedPluginSnapshot": "_snapshot",
+    "ToolGroupIdentity": "_naming",
+    "build_plugin_snapshot": "_snapshot",
+    "build_snapshot": "_adapter",
     "build_tool_catalog": "_catalog",
+    "canonical_json": "_canonical",
+    "canonical_json_digest": "_canonical",
+    "digest_plugin_tree": "_content",
+    "hook_environment_names": "_snapshot",
+    "identifier_segment": "_naming",
+    "is_library_switch_locked": "_enablement",
+    "is_plugin_enabled": "_enablement",
+    "is_plugin_install_key": "_native",
+    "is_required_plugin": "_enablement",
+    "mcp_server_secrets": "_redaction",
+    "normalize_json": "_canonical",
+    "normalize_nfc": "_canonical",
+    "plugin_identity": "_adapter",
+    "plugin_install_key": "_native",
+    "plugin_mcp_group_name": "_naming",
+    "plugin_path_ref": "_paths",
+    "plugin_route_source": "_drift",
+    "plugin_runtime_state_names": "_compatibility",
+    "plugin_skill_runtime_path": "_native",
+    "plugin_skill_translation": "_native",
+    "reconcile_plugin_routes": "_drift",
+    "redact_argv": "_redaction",
+    "redact_failure": "_redaction",
+    "redact_names": "_redaction",
+    "redact_url": "_redaction",
+    "redact_values": "_redaction",
+    "resolve_plugin_path": "_paths",
+    "resolve_tool_group_names": "_naming",
+    "retain_pinned_tools": "_drift",
+    "route_key": "_drift",
+    "sanitize_message": "_redaction",
+    "set_plugin_enabled": "_enablement",
+    "snapshot_bytes": "_snapshot",
+    "snapshot_digest": "_snapshot",
+    "sort_diagnostics": "_diagnostics",
+    "surviving_plugin_names": "_diagnostics",
+    "tool_function_name": "_naming",
+    "user_facing_issues": "_native",
+    "validate_resolved_plugin_snapshot": "_snapshot",
 }
 
 
@@ -149,7 +243,9 @@ def __getattr__(name: str) -> object:
     module = _LAZY.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    return getattr(import_module(f"{__name__}.{module}"), name)
+    value = getattr(import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value
 
 
 __all__ = [

@@ -128,6 +128,10 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         # Starts admitted ahead whose Turn is not known yet: like the Turns in
         # ``_ahead_turns``, they hold the queue, even once resumed.
         self._ahead_starts = 0
+        # Steer retirements whose history entry still needs flushing before any
+        # subsequent queue publish can omit the retired item.
+        self._steer_flush_needed = 0
+        self._steer_flush_done = 0
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -476,7 +480,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                         if landed is None
                         else _errors.already_steered(queue_item_id, landed)
                     )
-                    if landed is not None:
+                    if landed is not None and not self._closed:
                         self._spawn(self._publish())
                     if cancelled is not None:
                         raise cancelled from error
@@ -491,11 +495,14 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                     if cancelled is not None:
                         raise cancelled from exc
                     raise
-            self._state.finish_steer(item, turn_id=expected_turn_id)
+            self._host.queued_steer_landed()
+            cancelled = await self._finish_steer_locked(
+                item, turn_id=expected_turn_id, cancelled=cancelled
+            )
             await self._save_quietly()
-        self._host.queued_steer_landed()
         if cancelled is not None:
-            self._spawn(self._publish())
+            if not self._closed:
+                self._spawn(self._publish())
             raise cancelled
         await self._publish()
         return expected_turn_id
@@ -661,7 +668,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         if (mark := self._state.unsettled_steer(head.id)) is not None:
             return await self._settle_unsettled_steer(mark)
         # The protocol's order: the Turn end, then the queue, then the start.
-        await self._host.wait_until_clients_saw_turn_end()
+        await self._host.flush_client_events()
         try:
             await self._host.settle_before_queued_turn(head)
         except Exception:
@@ -856,6 +863,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         )
         if landed is not None:
             self._state.finish_steer(item, turn_id=landed)
+            self._steer_flush_needed += 1
         elif checked and earlier == mark.steers:
             self._state.drop_unsettled_steer(item.id)
             self._state.abort_steer(item.id)
@@ -906,6 +914,7 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
             if paused:
                 await self._publish()
             return "stopped"
+        cancelled: asyncio.CancelledError | None = None
         async with self._lock:
             if self._state.unsettled_steer(queue_item_id) != mark:
                 return "context"
@@ -913,10 +922,14 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
                 self._state.drop_unsettled_steer(queue_item_id)
             else:
                 # Even if edited meanwhile: the prompt as steered already ran.
-                self._state.finish_steer(
+                cancelled = await self._finish_steer_locked(
                     self._state.require(queue_item_id), turn_id=turn_id
                 )
             await self._save_quietly()
+        if cancelled is not None:
+            if turn_id is not None and not self._closed:
+                self._spawn(self._publish())
+            raise cancelled
         if turn_id is not None:
             await self._publish()
         return "context"
@@ -987,7 +1000,43 @@ class PromptQueue(SessionFollowerConsumer):  # noqa: PLR0904 - one method per qu
         # A prompt queued while the Turn only waits joins that Turn.
         self._schedule_wait_steer()
 
+    async def _finish_steer_locked(
+        self,
+        item: QueuedItem,
+        *,
+        turn_id: str,
+        cancelled: asyncio.CancelledError | None = None,
+    ) -> asyncio.CancelledError | None:
+        """Flush steered history while ``item`` is still in the public queue,
+        then retire it. Call under ``self._lock``.
+        """
+        if cancelled is None:
+            try:
+                await self._flush_client_events_for_steer()
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        self._state.finish_steer(item, turn_id=turn_id)
+        if cancelled is not None:
+            self._steer_flush_needed += 1
+        return cancelled
+
+    async def _flush_client_events_for_steer(self) -> None:
+        if self._closed:
+            return
+        try:
+            await self._host.flush_client_events()
+        except Exception:
+            logger.warning(
+                "Could not flush steered history before publishing the queue",
+                extra={"session_id": self.session_id},
+                exc_info=True,
+            )
+
     async def _publish(self) -> None:
+        while not self._closed and self._steer_flush_done < self._steer_flush_needed:
+            target = self._steer_flush_needed
+            await self._flush_client_events_for_steer()
+            self._steer_flush_done = max(self._steer_flush_done, target)
         if not self._closed:
             await self._host.publish(self._state.public)
 

@@ -8,7 +8,6 @@ use crate::core::features::compaction::{
     CompactionBudgets, EstimateCorrection, reply_context_usage,
 };
 use crate::core::features::instructions;
-use crate::core::features::usage::CommittedTokenUsage;
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::hook_action_id;
 use crate::core::model_context::ModelContext;
@@ -28,14 +27,17 @@ use self::turn::{CheckpointTurnState, CompactionRestore};
 mod context;
 mod pending_input;
 mod program;
+mod program_calls;
 mod schema;
 mod tool;
 mod turn;
+mod usage;
+
+use usage::CheckpointTokenUsage;
 
 pub(super) const CHECKPOINT_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct CheckpointV1 {
     #[serde(rename = "checkpoint_version")]
     _checkpoint_version: u8,
@@ -55,11 +57,11 @@ pub(super) struct CheckpointV1 {
     /// Absent in checkpoints captured before Core counted committed usage,
     /// and until a committed call reports usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    committed_token_usage: Option<CommittedTokenUsage>,
+    committed_token_usage: Option<CheckpointTokenUsage>,
     /// Absent in checkpoints captured before Core counted a Turn's usage, and
     /// until the current or latest Turn reports usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn_token_usage: Option<CommittedTokenUsage>,
+    turn_token_usage: Option<CheckpointTokenUsage>,
     turn: CheckpointTurnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_finished_turn_id: Option<String>,
@@ -67,6 +69,9 @@ pub(super) struct CheckpointV1 {
     pending_input: CheckpointPendingInput,
     #[serde(default)]
     notifications: CheckpointNotifications,
+    /// Fields a newer build wrote on the checkpoint root, written back as they were (ADR 0044).
+    #[serde(flatten)]
+    unknown: crate::core::wire::message::UnknownFields,
 }
 
 impl CheckpointV1 {
@@ -84,12 +89,19 @@ impl CheckpointV1 {
             last_reported_context_tokens: state.last_reported_context_tokens,
             estimate_correction: state.estimate_correction.factor(),
             rebuilt_since_reply: state.rebuilt_since_reply,
-            committed_token_usage: state.committed_token_usage,
-            turn_token_usage: state.turn_token_usage,
+            committed_token_usage: state
+                .committed_token_usage
+                .as_ref()
+                .map(CheckpointTokenUsage::capture),
+            turn_token_usage: state
+                .turn_token_usage
+                .as_ref()
+                .map(CheckpointTokenUsage::capture),
             turn: CheckpointTurnState::capture(&state.turn)?,
             last_finished_turn_id: state.last_finished_turn_id.clone(),
             pending_input,
             notifications,
+            unknown: state.unknown.clone(),
         })
     }
 
@@ -114,8 +126,10 @@ impl CheckpointV1 {
         state.last_reported_context_tokens = self.last_reported_context_tokens;
         state.estimate_correction = EstimateCorrection::restore(self.estimate_correction)?;
         state.rebuilt_since_reply = self.rebuilt_since_reply;
-        state.committed_token_usage = self.committed_token_usage;
-        state.turn_token_usage = self.turn_token_usage;
+        state.committed_token_usage = self
+            .committed_token_usage
+            .map(CheckpointTokenUsage::restore);
+        state.turn_token_usage = self.turn_token_usage.map(CheckpointTokenUsage::restore);
         if let Some(previous) = moved_from {
             crate::core::move_from_settings(&mut state, previous)?;
         }
@@ -131,6 +145,7 @@ impl CheckpointV1 {
             &state.context,
             CompactionRestore {
                 generated_system,
+                conversation: state.context.messages(),
                 tools: state.resolved_tools().top_level_tools(),
                 budget: CompactionBudgets::from_settings(
                     &state.config().settings.context,
@@ -146,6 +161,7 @@ impl CheckpointV1 {
         let waiting_context = waiting_context.unwrap_or_else(|| legacy_waiting_context(&state));
         state.context.restore_waiting_context(waiting_context)?;
         state.last_finished_turn_id = self.last_finished_turn_id;
+        state.unknown = self.unknown;
         state.pending_input = self
             .pending_input
             .restore(legacy_steering, self.notifications)?;
@@ -204,7 +220,7 @@ fn recorded_waiting_context(state: &HarnessState) -> Option<usize> {
 /// A finished or committed-active Turn owns its latest group rather than leaving it waiting.
 fn legacy_waiting_context(state: &HarnessState) -> usize {
     match &state.turn {
-        TurnState::Idle | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
+        TurnState::Idle { .. } | TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
             state.context.legacy_waiting_context()
         }
         TurnState::Active(active) if active.is_awaiting_pre_agent_hook() => {
@@ -238,7 +254,8 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
         && !matches!(
             active.phase,
             ActivePhase::AwaitingHook {
-                pending: PendingLifecycleHook::PreAgentTurn { .. }
+                pending: PendingLifecycleHook::PreAgentTurn { .. },
+                ..
             }
         )
     {
@@ -264,14 +281,14 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
     if let Some(active) = state.active() {
         let mut pending_action_ids = HashSet::new();
         match &active.phase {
-            ActivePhase::AwaitingCompletion { action_id } => {
+            ActivePhase::AwaitingCompletion { action_id, .. } => {
                 insert_pending_action_id(&mut pending_action_ids, action_id)?;
             }
             ActivePhase::PostCompaction(hook) => {
                 validate_hook_binding_ids(&hook.bindings)?;
                 insert_pending_action_id(&mut pending_action_ids, &hook.id())?
             }
-            ActivePhase::AwaitingCompaction { pending } => {
+            ActivePhase::AwaitingCompaction { pending, .. } => {
                 let Some((turn_id, iterations)) = pending.in_turn_identity() else {
                     return Err(
                         "active compaction contains a between-turn continuation".to_string()
@@ -284,7 +301,7 @@ fn validate_restored_state(state: &HarnessState) -> Result<(), String> {
                 }
                 insert_pending_action_id(&mut pending_action_ids, pending.action_id())?;
             }
-            ActivePhase::AwaitingHook { pending } => {
+            ActivePhase::AwaitingHook { pending, .. } => {
                 validate_hook_binding_ids(pending.hook_binding_ids())?;
                 insert_pending_action_id(&mut pending_action_ids, pending.action_id())?;
             }
@@ -325,7 +342,7 @@ fn tool_batch_calls_from_context(context: &ModelContext) -> Result<Vec<ToolCall>
     let Some(stored) = context.messages().last() else {
         return Err("active tool batch checkpoint is missing its assistant message".to_string());
     };
-    let Message::Assistant { content } = &stored.message else {
+    let Message::Assistant { content, .. } = &stored.message else {
         return Err(
             "active tool batch checkpoint must follow its assistant tool-call message".to_string(),
         );
@@ -343,7 +360,7 @@ fn collect_tool_execution_action_ids(
 ) -> Result<(), String> {
     let actions = match &execution.state {
         ToolExecutionState::Direct(pending) => vec![pending.action(turn_id)],
-        ToolExecutionState::ProgramPending { execution } => {
+        ToolExecutionState::ProgramPending { execution, .. } => {
             let actions = execution.pending_actions(turn_id);
             if actions.is_empty() {
                 return Err(

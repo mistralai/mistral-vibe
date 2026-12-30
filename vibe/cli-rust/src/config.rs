@@ -22,7 +22,13 @@ pub use groups::{group_of, members, pane, selected as selected_group, Group, Pan
 pub use mouse::{handle_editor_mouse, handle_group_mouse, handle_mouse};
 pub use nav::open_group;
 
-pub fn open(app: &mut App, client: &Arc<Client>, tx: &mpsc::Sender<Loaded>) {
+pub fn open(
+    app: &mut App,
+    client: &Arc<Client>,
+    tx: &mpsc::Sender<Loaded>,
+    initial_path: Option<&'static str>,
+) {
+    app.config_screen.initial_path = initial_path;
     app.config_screen.fields.clear();
     app.config_screen.list.reset();
     app.config_screen.group_list.reset();
@@ -66,11 +72,20 @@ pub fn apply_loaded(app: &mut App, mut loaded: Loaded) {
     }
     voice_toggle::record(app, &loaded);
     let index = app.config_screen.list.selected();
-    let path = filtered(app).get(index).map(|field| field.path.clone());
+    let initial = app
+        .config_screen
+        .initial_path
+        .take()
+        .and_then(|path| loaded.fields.iter().find(|field| field.path == path));
+    let path = initial
+        .or_else(|| filtered(app).get(index).copied())
+        .map(|field| field.path.clone());
+    let group = initial
+        .map(|field| group_of(field).to_owned())
+        .or_else(|| groups::selected(app).map(|group| group.name.clone()));
     for field in &mut loaded.fields {
         dynamic::apply_choices(app, field);
     }
-    let group = groups::selected(app).map(|group| group.name.clone());
     let edit_layer = app
         .config_screen
         .edit

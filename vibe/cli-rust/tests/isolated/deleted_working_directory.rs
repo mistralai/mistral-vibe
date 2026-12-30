@@ -181,7 +181,8 @@ fn status_is_a_command_while_a_server_is_registered_with_the_flag_off() {
     let host = Host::current();
     let registration = serde_json::json!({
         "process_id": std::process::id(), "role": "cli-shared", "build": "3.2.0+r.abc",
-        "endpoint": home.path().join("gone.sock"), "startedAt": 0,
+        "endpoint": home.path().join("gone.sock"),
+        "startedAt": vibe_rs::shared_server::report::now_ms(),
         "machineId": host.machine_id, "bootId": host.boot_id,
     });
     fs::write(registry.join("a.json"), registration.to_string()).unwrap();

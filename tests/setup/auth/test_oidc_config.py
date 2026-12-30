@@ -7,9 +7,11 @@ import pytest
 
 from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
 from vibe.setup.auth._oidc_config import (
+    _CLI_REGISTRATIONS,
     OidcConfig,
     OidcError,
     RegisteredAudienceAlias,
+    declared_audience_aliases,
     has_graphical_display,
     is_explicit_oidc_flow,
     is_ssh_session,
@@ -58,18 +60,204 @@ def test_prod_regional_api_origins_are_subset_of_public_regional_mistral_hosts()
     }
 
 
-def test_staging_issuer_selects_dedicated_staging_registration(monkeypatch):
-    # Producer: sre-infra PR #10140, docs/runbooks/vibe-oidc/vibe-code-cli-staging.json.
-    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
-    config = OidcConfig.from_env()
-    assert config.issuer == "https://auth.globalaegis.net"
-    assert config.client_id == "3484b11e-2029-4a52-b289-dc826fc03c00"
-    assert config.audience == "https://api.globalaegis.net"
-    assert config.web_origins == (
-        "https://chat.globalaegis.net",
-        "https://console.globalaegis.net",
+def _configure_acme(monkeypatch) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "acme-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
+
+
+def test_no_staging_registration_is_built_in(monkeypatch):
+    assert list(_CLI_REGISTRATIONS) == ["https://auth.mistral.ai"]
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example")
+    assert oidc_enabled() is False
+    with pytest.raises(OidcError, match="CLIENT_ID"):
+        OidcConfig.from_env()
+
+
+def test_issuer_without_built_in_registration_takes_origins_from_env(monkeypatch):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_WEB_ORIGINS",
+        " https://chat.acme.example/ , HTTPS://CONSOLE.ACME.EXAMPLE:443,",
     )
-    assert config.regional_api_origins == ("https://api.eu.globalaegis.net",)
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.acme.example:8443"
+    )
+    config = OidcConfig.from_env()
+    assert config.issuer == "https://auth.acme.example"
+    assert config.client_id == "acme-cli"
+    assert config.audience == "https://api.acme.example"
+    assert config.web_origins == (
+        "https://chat.acme.example",
+        "https://console.acme.example",
+    )
+    assert config.regional_api_origins == ("https://api.eu.acme.example:8443",)
+
+
+def test_configured_origins_deduplicate_preserving_order(monkeypatch):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_WEB_ORIGINS",
+        " https://Chat.ACME.Example:443/ , https://console.acme.example , "
+        "https://chat.acme.example , https://[::1]:8443 , https://[::1]:8443/ ",
+    )
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS",
+        "https://api.eu.acme.example:443, https://API.EU.ACME.EXAMPLE/",
+    )
+    config = OidcConfig.from_env()
+    assert config.web_origins == (
+        "https://chat.acme.example",
+        "https://console.acme.example",
+        "https://[::1]:8443",
+    )
+    assert config.regional_api_origins == ("https://api.eu.acme.example",)
+
+
+@pytest.mark.parametrize(
+    "name", ["VIBE_CLI_OIDC_WEB_ORIGINS", "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS"]
+)
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        "https://chat.acme.example\n",
+        "https://chat.acme.example\r",
+        "https://chat.acme.example\t",
+        "\x01https://chat.acme.example",
+        "https://chat.acme.example\x7f",
+        "https://chat.acme.example\u00a0",
+    ],
+)
+def test_configured_origins_reject_control_chars_and_non_ascii_whitespace(
+    monkeypatch, name: str, raw_value: str
+):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv(name, raw_value)
+    with pytest.raises(OidcError):
+        OidcConfig.from_env()
+
+
+def test_origins_from_env_rejects_nul_control_char(monkeypatch):
+    from vibe.setup.auth._oidc_config import _origins_from_env
+
+    monkeypatch.setattr(
+        os, "environ", {"VIBE_CLI_OIDC_WEB_ORIGINS": "\x00https://chat.acme.example"}
+    )
+    with pytest.raises(OidcError, match="control characters"):
+        _origins_from_env("VIBE_CLI_OIDC_WEB_ORIGINS")
+
+
+def test_issuer_without_built_in_registration_has_no_origins_by_default(monkeypatch):
+    _configure_acme(monkeypatch)
+    config = OidcConfig.from_env()
+    assert config.web_origins == ()
+    assert config.regional_api_origins == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "match"),
+    [
+        ("VIBE_CLI_OIDC_WEB_ORIGINS", "http://chat.acme.example", "HTTPS"),
+        ("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.acme.example/app", "HTTPS"),
+        ("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.mistral.ai", "built-in"),
+        ("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.mistral.ai", "built-in"),
+        ("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.mistral.ai", "built-in"),
+    ],
+)
+def test_configured_origins_must_be_https_and_not_built_in(
+    monkeypatch, name: str, value: str, match: str
+):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv(name, value)
+    with pytest.raises(OidcError, match=match):
+        OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("audience", "match"),
+    [
+        ("https://api.acme.example/v1", "audience must be a bare HTTPS origin"),
+        ("https://api.mistral.ai", "audience must not be a built-in origin"),
+    ],
+)
+def test_configured_origins_error_names_the_audience_it_rejects(
+    monkeypatch, audience: str, match: str
+):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
+    monkeypatch.setenv("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.acme.example")
+    with pytest.raises(OidcError, match=match):
+        OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "origin", ["https://chat.acme.example", "https://chat.mistral.ai"]
+)
+def test_configured_origins_never_widen_the_built_in_registration(
+    monkeypatch, origin: str
+):
+    monkeypatch.setenv("VIBE_CLI_OIDC_WEB_ORIGINS", origin)
+    with pytest.raises(OidcError, match="VIBE_CLI_OIDC_WEB_ORIGINS and"):
+        OidcConfig.from_env()
+    # A trailing slash still names the built-in issuer.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.mistral.ai/")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "another-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
+    with pytest.raises(OidcError, match="no built-in registration"):
+        OidcConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "issuer", ["https://auth.mistral.ai/", "HTTPS://Auth.Mistral.AI:443"]
+)
+def test_built_in_issuer_however_spelled_keeps_its_registration(
+    monkeypatch, issuer: str
+):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", issuer)
+    for name in ("CLIENT_ID", "AUDIENCE", "WEB_ORIGINS", "REGIONAL_API_ORIGINS"):
+        monkeypatch.delenv(f"VIBE_CLI_OIDC_{name}", raising=False)
+    assert oidc_enabled() is True
+    config = OidcConfig.from_env()
+    # Spelled as discovery returns it: the client compares the exact string.
+    assert config.issuer == "https://auth.mistral.ai"
+    assert config.client_id == "829da7e7-628f-4795-829a-8cca609c76d4"
+    assert config.audience == "https://api.mistral.ai"
+    assert config.web_origins == (
+        "https://chat.mistral.ai",
+        "https://console.mistral.ai",
+    )
+    assert config.regional_api_origins == (
+        "https://api.eu.mistral.ai",
+        "https://api.us.mistral.ai",
+    )
+
+
+@pytest.mark.parametrize(
+    "issuer",
+    [
+        "https://user@auth.mistral.ai",
+        "https://auth.mistral.ai/?tenant=x",
+        "https://auth.mistral.ai/#x",
+        "https://auth.mistral.ai?",
+        "https://auth.mistral.ai#",
+        " https://auth.mistral.ai",
+        "http://auth.mistral.ai",
+    ],
+)
+def test_malformed_built_in_issuer_is_rejected_not_respelled(monkeypatch, issuer: str):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", issuer)
+    monkeypatch.delenv("VIBE_CLI_OIDC_CLIENT_ID", raising=False)
+    assert oidc_enabled() is False
+    with pytest.raises(OidcError, match="OIDC URLs"):
+        OidcConfig.from_env()
+
+
+def test_configured_origins_require_an_audience(monkeypatch):
+    _configure_acme(monkeypatch)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "")
+    monkeypatch.setenv("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.acme.example")
+    with pytest.raises(OidcError, match="AUDIENCE"):
+        OidcConfig.from_env()
 
 
 def test_explicit_registration_overrides_remain_available(monkeypatch):
@@ -182,15 +370,9 @@ def test_custom_audience_override_does_not_inherit_registration_aliases(
                 "https://auth.mistral.ai", "https://api.mistral.ai"
             ),
         ),
-        (
-            "https://api.eu.globalaegis.net",
-            RegisteredAudienceAlias(
-                "https://auth.globalaegis.net", "https://api.globalaegis.net"
-            ),
-        ),
         ("https://api.mistral.ai", None),
-        ("https://api.globalaegis.net", None),
-        ("https://api.us.globalaegis.net", None),
+        ("https://api.eu.acme.example", None),
+        ("https://chat.acme.example", None),
         ("https://api.ap.mistral.ai", None),
         ("https://api.acme.mistral.ai", None),
         ("https://api.custom.example", None),
@@ -208,12 +390,77 @@ def test_custom_audience_override_does_not_inherit_registration_aliases(
         ("https://api.eu.mistral.ai\t", None),
         ("https://api.eu.mistral.ai?x=1", None),
         ("https://api.eu.mistral.ai#frag", None),
+        ("https://api.eu.mistral.ai?", None),
+        ("https://api.eu.mistral.ai#", None),
     ],
 )
 def test_registered_audience_alias_maps_web_and_regional_api_origins(
     origin: str, expected: RegisteredAudienceAlias | None
 ):
     assert registered_audience_alias(origin) == expected
+
+
+ACME = RegisteredAudienceAlias("https://auth.acme.example", "https://api.acme.example")
+
+
+def test_declared_audience_aliases_extend_but_never_override_built_in_ones():
+    declared = declared_audience_aliases(
+        ACME.issuer,
+        ACME.audience,
+        ["https://chat.acme.example", "https://api.eu.acme.example/"],
+    )
+    assert registered_audience_alias("https://chat.acme.example", declared) == ACME
+    assert registered_audience_alias("HTTPS://API.EU.ACME.EXAMPLE:443", declared) == (
+        ACME
+    )
+    assert registered_audience_alias("https://chat.acme.example") is None
+    assert registered_audience_alias("https://api.acme.example", declared) is None
+    assert registered_audience_alias(
+        "https://chat.mistral.ai", declared
+    ) == RegisteredAudienceAlias("https://auth.mistral.ai", "https://api.mistral.ai")
+
+
+@pytest.mark.parametrize(
+    ("issuer", "audience", "origin", "match"),
+    [
+        (
+            "https://auth.mistral.ai",
+            "https://api.mistral.ai",
+            "https://chat.acme.example",
+            "built-in registration",
+        ),
+        (
+            "https://auth.mistral.ai/",
+            ACME.audience,
+            "https://chat.acme.example",
+            "built-in registration",
+        ),
+        (
+            "HTTPS://AUTH.MISTRAL.AI",
+            ACME.audience,
+            "https://chat.acme.example",
+            "built-in registration",
+        ),
+        (ACME.issuer, ACME.audience, "http://chat.acme.example", "HTTPS"),
+        (ACME.issuer, ACME.audience, "https://chat.acme.example/app", "HTTPS"),
+        (ACME.issuer, ACME.audience, "https://console.mistral.ai", "built-in origin"),
+        (ACME.issuer, ACME.audience, "https://api.mistral.ai", "built-in origin"),
+        (ACME.issuer, ACME.audience, "https://chat.mistral.ai.", "HTTPS"),
+        (ACME.issuer, "https://api.mistral.ai.", "https://chat.acme.example", "HTTPS"),
+        (
+            "http://auth.acme.example",
+            ACME.audience,
+            "https://chat.acme.example",
+            "HTTPS",
+        ),
+        (ACME.issuer, "http://api.acme.example", "https://chat.acme.example", "HTTPS"),
+    ],
+)
+def test_declared_audience_aliases_reject_unsafe_declarations(
+    issuer: str, audience: str, origin: str, match: str
+):
+    with pytest.raises(OidcError, match=match):
+        declared_audience_aliases(issuer, audience, [origin])
 
 
 @pytest.mark.parametrize(

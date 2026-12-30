@@ -25,7 +25,7 @@ def _no_real_oidc_issuer() -> Generator[None]:
     async def handle_async_request(
         self: httpcore2.AsyncConnectionPool, request: httpcore2.Request
     ) -> httpcore2.Response:
-        if request.url.host in {b"auth.mistral.ai", b"auth.globalaegis.net"}:
+        if request.url.host in {b"auth.mistral.ai", b"auth.acme.example"}:
             reached.append(request.url.host.decode())
             raise httpcore2.ConnectError("OIDC issuer request is not mocked")
         return await send(self, request)

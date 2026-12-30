@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 from threading import Event
@@ -47,6 +48,7 @@ from vibe.app_server.models import AccountPlanKind
 from vibe.app_server.protocol import ConnectorAuthRequiredParams, ProtocolErrorCode
 from vibe.core.config import (
     ConnectorConfig,
+    ProviderConfig,
     VibeConfigSchema,
     build_default_orchestrator,
 )
@@ -61,6 +63,7 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
 )
 from vibe.core.platform_auth._api_key import api_key_principal
+from vibe.core.types import Backend
 from vibe.setup.auth._auth_mechanism import AuthMechanism
 from vibe.setup.auth.whoami import (
     HttpAccountGateway,
@@ -1443,6 +1446,573 @@ def test_non_utf8_connector_cache_is_ignored_and_overwritten(tmp_path: Path) -> 
     assert cache.read("first", now=1_000) is not None
 
 
+def test_connector_cache_write_skips_rewrite_when_catalog_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A cache file already holding this account's current catalog.
+    *Do*: Write the same catalog again under a later ``stored_at``.
+    *Assert*: Nothing is written to the main file and no replace runs, but the
+    entry's reported ``stored_at`` still advances to the later write.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("fingerprint", "alias")
+    cache.write(catalog, stored_at=1_000)
+    before = cache_path.read_bytes()
+    rewrites: list[None] = []
+    original_write_entries = ConnectorCatalogCache._write_entries
+
+    def spy_write_entries(
+        self: ConnectorCatalogCache, entries: Mapping[str, object]
+    ) -> None:
+        rewrites.append(None)
+        original_write_entries(self, entries)
+
+    monkeypatch.setattr(ConnectorCatalogCache, "_write_entries", spy_write_entries)
+
+    # Do
+    written = cache.write(catalog, stored_at=2_000)
+
+    # Assert
+    assert written is True
+    assert rewrites == []
+    assert cache_path.read_bytes() == before
+    hit = cache.read("fingerprint", now=2_000)
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "alias"
+    assert hit.stored_at == 2_000
+
+
+def test_connector_cache_write_rewrites_when_catalog_changes(tmp_path: Path) -> None:
+    """*Prepare*: A cache file holding an earlier version of this account's catalog.
+    *Do*: Write a catalog whose content differs for the same fingerprint.
+    *Assert*: The file is rewritten and the new content is what is served back.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    fingerprint = "fingerprint"
+    cache.write(_cache_catalog(fingerprint, "alias-a"), stored_at=1_000)
+    before = cache_path.read_bytes()
+
+    # Do
+    written = cache.write(_cache_catalog(fingerprint, "alias-b"), stored_at=1_001)
+
+    # Assert
+    assert written is True
+    assert cache_path.read_bytes() != before
+    hit = cache.read(fingerprint, now=1_001)
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "alias-b"
+
+
+def test_connector_cache_skip_is_insensitive_to_bootstrap_wire_order(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Two bootstrap payloads naming the same connectors and tools
+    in a different wire order.
+    *Do*: Resolve and write both, back to back, for the same account.
+    *Assert*: ``_resolve_catalog`` already sorts connectors by id and tools by
+    name before either is cached, so the second write's equality check still
+    matches and the main file is left untouched.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    fingerprint = "fingerprint"
+    first_catalog = connector_catalog._resolve_catalog(
+        {
+            "connectors": [
+                _connector(connector_id="b", name="b-connector"),
+                _connector(connector_id="a", name="a-connector"),
+            ]
+        },
+        fingerprint,
+    )
+    second_catalog = connector_catalog._resolve_catalog(
+        {
+            "connectors": [
+                _connector(connector_id="a", name="a-connector"),
+                _connector(connector_id="b", name="b-connector"),
+            ]
+        },
+        fingerprint,
+    )
+    cache.write(first_catalog, stored_at=1_000)
+    before = cache_path.read_bytes()
+
+    # Do
+    written = cache.write(second_catalog, stored_at=2_000)
+
+    # Assert
+    assert written is True
+    assert cache_path.read_bytes() == before
+    hit = cache.read(fingerprint, now=2_000)
+    assert hit is not None
+    assert hit.stored_at == 2_000
+
+
+def test_a_json_type_only_change_still_rewrites_the_entry(tmp_path: Path) -> None:
+    """*Prepare*: An entry whose connector is ready (``True``).
+    *Do*: Write the same account again with ``ready=1`` -- a different JSON
+    type that Python's ``==`` treats as equal to ``True``.
+    *Assert*: The entry is rewritten with the new JSON type instead of being
+    left on disk under a merely bumped freshness marker.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    bool_catalog = _cache_catalog("acct", "alias")
+    cache.write(bool_catalog, stored_at=500)
+    int_catalog = replace(
+        bool_catalog,
+        connectors=(replace(bool_catalog.connectors[0], ready=cast(bool, 1)),),
+    )
+
+    # Do
+    cache.write(int_catalog, stored_at=1_000)
+
+    # Assert
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert raw["acct"]["payload"]["connectors"][0]["status"]["is_ready"] == 1
+    assert raw["acct"]["stored_at"] == 1_000
+
+
+def test_a_clock_correction_rewrites_a_future_dated_unchanged_entry(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A catalog is first written with a bad clock, far in the
+    future.
+    *Do*: The same (unchanged) catalog is written again after the clock is
+    corrected, at a much earlier timestamp.
+    *Assert*: The entry's own ``stored_at`` is corrected by a full rewrite,
+    not just a freshness bump: bumping freshness alone could never lower the
+    entry's effective floor below its own (still future) ``stored_at``, so a
+    read at the corrected time would otherwise stay an unservable miss.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    future_stored_at = 10_000_000
+    corrected_stored_at = 1_000
+    cache.write(catalog, stored_at=future_stored_at)
+
+    # Do
+    cache.write(catalog, stored_at=corrected_stored_at)
+
+    # Assert
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert raw["acct"]["stored_at"] == corrected_stored_at
+    hit = cache.read("acct", now=corrected_stored_at)
+    assert hit is not None
+    assert hit.stored_at == corrected_stored_at
+
+
+def test_a_malformed_stored_at_on_an_unchanged_entry_is_healed_by_a_rewrite(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An unchanged entry whose own ``stored_at`` was somehow
+    corrupted to a non-integer value on disk.
+    *Do*: Write the same (unchanged) catalog again.
+    *Assert*: The entry is rewritten with a valid integer ``stored_at``
+    instead of being left corrupted under a bumped freshness marker --
+    `_cache_entry_header` rejects a non-integer outright, so no freshness
+    value could ever heal it.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    cache.write(catalog, stored_at=500)
+    raw = json.loads(cache_path.read_text(encoding="utf-8"))
+    raw["acct"]["stored_at"] = "corrupted"
+    cache_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # Do
+    cache.write(catalog, stored_at=1_000)
+
+    # Assert
+    healed = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert healed["acct"]["stored_at"] == 1_000
+    hit = cache.read("acct", now=1_000)
+    assert hit is not None
+
+
+def _write_entry_without_freshness(
+    cache_path: Path, catalog: ResolvedConnectorCatalog, *, stored_at: int
+) -> None:
+    entries = json.loads(cache_path.read_text(encoding="utf-8"))
+    entries[catalog.provider_fingerprint] = connector_catalog._cache_entry(
+        catalog, stored_at=stored_at
+    )
+    cache_path.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def test_an_old_writers_older_entry_is_not_served_under_a_newer_confirmation(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Catalog v1 is written at 500 and confirmed unchanged at 1_000.
+    *Do*: A Vibe that predates the freshness marker saves v2 with an older
+    ``stored_at`` of 990, rewriting the main file without touching the marker.
+    *Assert*: The read serves v2 at its own 990, not at v1's confirmation.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=500)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=1_000)
+
+    # Do
+    _write_entry_without_freshness(
+        cache_path, _cache_catalog("acct", "v2"), stored_at=990
+    )
+
+    # Assert
+    hit = cache.read("acct", now=1_000)
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "v2"
+    assert hit.stored_at == 990
+
+
+def test_a_confirmation_for_other_content_with_the_same_stored_at_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Catalog v1 is written at 500 and confirmed unchanged at 1_000.
+    *Do*: An old writer replaces it with v2 under the same ``stored_at`` of 500.
+    *Assert*: The marker's digest no longer matches the entry, so the read
+    serves v2 at 500 instead of adopting v1's confirmation.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=500)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=1_000)
+
+    # Do
+    _write_entry_without_freshness(
+        cache_path, _cache_catalog("acct", "v2"), stored_at=500
+    )
+
+    # Assert
+    hit = cache.read("acct", now=1_000)
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "v2"
+    assert hit.stored_at == 500
+
+
+def test_a_crash_between_the_entry_and_marker_writes_does_not_age_in_new_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: Catalog v1 is written at 500 and confirmed unchanged at 1_000.
+    *Do*: v2 is written at 800, and the process dies right after the main file
+    is replaced, before the marker is touched.
+    *Assert*: The read serves v2 at its own 800, not at v1's 1_000.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=500)
+    cache.write(_cache_catalog("acct", "v1"), stored_at=1_000)
+
+    def crash(self: ConnectorCatalogCache, freshness: object) -> None:
+        raise OSError("crashed before the marker write")
+
+    monkeypatch.setattr(ConnectorCatalogCache, "_write_freshness", crash)
+
+    # Do
+    with pytest.raises(OSError, match="crashed"):
+        cache.write(_cache_catalog("acct", "v2"), stored_at=800)
+    monkeypatch.undo()
+
+    # Assert
+    hit = ConnectorCatalogCache(cache_path).read("acct", now=1_000)
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "v2"
+    assert hit.stored_at == 800
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="needs POSIX permissions that apply to the test user",
+)
+def test_a_read_only_cache_directory_still_serves_from_cache(tmp_path: Path) -> None:
+    """*Prepare*: A cache directory shipped read-only, with the cache and
+    marker files but no lock file (a prebuilt container image, for example).
+    *Do*: Read the cached account.
+    *Assert*: The read serves the entry; it never needs to create a lock file.
+    """
+    # Prepare
+    cache_dir = tmp_path / "vibe"
+    cache_dir.mkdir()
+    cache_path = cache_dir / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    cache.write(_cache_catalog("acct", "alias"), stored_at=500)
+    cache.write(_cache_catalog("acct", "alias"), stored_at=1_000)
+    (cache_dir / f".{cache_path.name}.lock").unlink()
+    for path in cache_dir.iterdir():
+        path.chmod(0o444)
+    cache_dir.chmod(0o555)
+
+    # Do
+    try:
+        hit = cache.read("acct", now=1_000)
+    finally:
+        cache_dir.chmod(0o755)
+
+    # Assert
+    assert hit is not None
+    assert hit.stored_at == 1_000
+
+
+def test_an_unchanged_refresh_prunes_an_expired_sibling(tmp_path: Path) -> None:
+    """*Prepare*: A sibling account written at 1 and this account written while
+    the sibling is still servable.
+    *Do*: Refresh this account with an unchanged catalog after the sibling has
+    expired.
+    *Assert*: The sibling's bytes are dropped from the main file and this
+    account's entry is still served at the refresh time.
+    """
+    # Prepare
+    max_age_s = int(connector_catalog.CONNECTOR_CATALOG_POLICY.max_age_s)
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    cache.write(_cache_catalog("sibling", "sibling"), stored_at=1)
+    cache.write(_cache_catalog("acct", "alias"), stored_at=max_age_s)
+
+    # Do
+    written = cache.write(_cache_catalog("acct", "alias"), stored_at=max_age_s + 10)
+
+    # Assert
+    assert written is True
+    assert set(json.loads(cache_path.read_text(encoding="utf-8"))) == {"acct"}
+    hit = cache.read("acct", now=max_age_s + 10)
+    assert hit is not None
+    assert hit.stored_at == max_age_s + 10
+
+
+def test_a_late_unchanged_save_neither_rewrites_nor_ages_the_entry(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: This account's catalog is on disk with ``stored_at=2_000``.
+    *Do*: An unchanged save whose fetch finished earlier (``stored_at=1_500``)
+    lands late, at ``now=2_100``.
+    *Assert*: The main file is untouched and the entry is still served at 2_000.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    cache.write(catalog, stored_at=2_000)
+    before = cache_path.read_bytes()
+
+    # Do
+    written = cache.write(catalog, stored_at=1_500, now=2_100)
+
+    # Assert
+    assert written is True
+    assert cache_path.read_bytes() == before
+    hit = cache.read("acct", now=2_100)
+    assert hit is not None
+    assert hit.stored_at == 2_000
+
+
+def test_an_older_confirmation_does_not_lower_a_newer_one(tmp_path: Path) -> None:
+    """*Prepare*: This account's catalog written at 500 and confirmed at 2_000.
+    *Do*: A late unchanged save confirms it again at 1_000.
+    *Assert*: The entry is still served at 2_000.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    cache.write(catalog, stored_at=500)
+    cache.write(catalog, stored_at=2_000)
+
+    # Do
+    cache.write(catalog, stored_at=1_000, now=2_100)
+
+    # Assert
+    hit = cache.read("acct", now=2_100)
+    assert hit is not None
+    assert hit.stored_at == 2_000
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        b"\xff\xfe not json",
+        b'{"acct": 1000}',
+        b'{"acct": {"confirmed_at": "1000", "entry_stored_at": 500}}',
+        b"[]",
+    ],
+)
+def test_a_corrupt_freshness_marker_falls_back_to_the_entry_stored_at(
+    tmp_path: Path, marker: bytes
+) -> None:
+    """*Prepare*: This account's catalog written at 500 and confirmed at 1_000.
+    *Do*: Replace the marker file with corrupt or foreign bytes, then read.
+    *Assert*: The read serves the entry at its own 500.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    cache.write(catalog, stored_at=500)
+    cache.write(catalog, stored_at=1_000)
+
+    # Do
+    (tmp_path / ".connectors.json.freshness").write_bytes(marker)
+    hit = cache.read("acct", now=1_000)
+
+    # Assert
+    assert hit is not None
+    assert hit.stored_at == 500
+
+
+def test_entry_digest_is_none_for_an_entry_that_cannot_be_canonically_encoded() -> None:
+    """*Prepare*: A raw entry holding a value ``json.dumps`` cannot encode.
+    *Do*: Digest it.
+    *Assert*: The digest is ``None``, not an empty string: two different
+    unencodable entries must not collide on the same digest.
+    """
+    raw_entry: dict[object, object] = {"stored_at": 500, "payload": {"bad": {1, 2, 3}}}
+
+    assert connector_catalog._entry_digest(raw_entry) is None
+
+
+def test_a_confirmation_never_vouches_for_an_entry_it_cannot_digest() -> None:
+    """*Prepare*: A confirmation left over from an older Vibe that stored an
+    empty-string digest for an entry it could not encode either.
+    *Do*: Ask whether it vouches for a different, also-unencodable entry
+    with the same ``stored_at``.
+    *Assert*: It does not: two unencodable entries must not vouch for each
+    other just because they both fail to digest the same way.
+    """
+    confirmation = connector_catalog._Confirmation(
+        confirmed_at=1_000, entry_stored_at=500, entry_digest=""
+    )
+    unencodable_entry = {"stored_at": 500, "payload": {"bad": {1, 2, 3}}}
+
+    assert confirmation.vouches_for(unencodable_entry) is False
+
+
+def test_confirming_an_undigestable_entry_writes_no_freshness_marker(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: An existing entry that cannot be canonically encoded.
+    *Do*: Confirm it unchanged at a later ``stored_at``.
+    *Assert*: No ``.freshness`` file is written: a confirmation that could
+    never be matched back on read would be worse than none.
+    """
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    existing = {"stored_at": 500, "payload": {"bad": {1, 2, 3}}}
+
+    cache._confirm("acct", existing, {}, 600, now=600)
+
+    assert not (tmp_path / ".connectors.json.freshness").exists()
+
+
+def test_a_confirmation_from_the_future_is_ignored_on_read(tmp_path: Path) -> None:
+    """*Prepare*: This account's catalog written at 500 and confirmed by a
+    process whose clock ran far ahead.
+    *Do*: Read it at the real time.
+    *Assert*: The read falls back to the entry's own 500 instead of missing.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    cache = ConnectorCatalogCache(cache_path)
+    catalog = _cache_catalog("acct", "alias")
+    cache.write(catalog, stored_at=500)
+    cache.write(catalog, stored_at=10_000_000)
+
+    # Do
+    hit = cache.read("acct", now=1_000)
+
+    # Assert
+    assert hit is not None
+    assert hit.stored_at == 500
+
+
+@pytest.mark.asyncio
+async def test_a_second_process_adopts_an_unchanged_catalogs_later_confirmation_without_fetching(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: Process A's ``RemoteCache`` fetches a catalog and writes it
+    to disk at ``t=0``. At ``t=first_refresh_age`` (past ``refresh_after_s``
+    since that write) A refreshes again with the same, unchanged catalog,
+    taking the skip-write path, which only bumps the on-disk freshness marker.
+    *Do*: Process B, a fresh ``RemoteCache`` over the same disk file, checks
+    the key at ``t=second_check_age``: within ``refresh_after_s`` of A's
+    second refresh, but well past it relative to A's first write.
+    *Assert*: B adopts A's confirmation as fresh and never live-fetches —
+    the cross-process freshness sharing ``RemoteCache._run`` relies on
+    survives the skip path. This fails against a ``stored_at`` frozen at the
+    first write, which by ``second_check_age`` looks stale on its own.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    fingerprint = "f" * 64
+    catalog = _cache_catalog(fingerprint, "alias")
+    now = [1_000_000.0]
+    started_at = now[0]
+    first_refresh_age = 150
+    second_check_age = first_refresh_age + 90
+    policy = replace(
+        connector_catalog.CONNECTOR_CATALOG_POLICY,
+        refresh_after_s=100,
+        max_age_s=10_000,
+    )
+    provider = connector_catalog._ConnectorProvider(
+        fingerprint=fingerprint,
+        base_url="https://api.mistral.ai",
+        credentials=_key("k"),
+    )
+
+    async def fetch_a(_key: object) -> ResolvedConnectorCatalog:
+        return catalog
+
+    cache_a = connector_catalog.RemoteCache(
+        "a",
+        policy,
+        fetch_a,
+        store=connector_catalog._DiskConnectorCatalogStore(cache_path, lambda: now[0]),
+        clock=lambda: now[0],
+    )
+    await cache_a.refresh(provider)
+
+    now[0] = started_at + first_refresh_age
+    await cache_a.refresh(provider)
+
+    fetch_calls_b = 0
+
+    async def fetch_b(_key: object) -> ResolvedConnectorCatalog:
+        nonlocal fetch_calls_b
+        fetch_calls_b += 1
+        return catalog
+
+    cache_b = connector_catalog.RemoteCache(
+        "b",
+        policy,
+        fetch_b,
+        store=connector_catalog._DiskConnectorCatalogStore(cache_path, lambda: now[0]),
+        clock=lambda: now[0],
+    )
+    now[0] = started_at + second_check_age
+
+    # Do
+    held = await cache_b.first(provider, timeout_s=1.0)
+    started_a_flight = await cache_b.settled(provider, timeout_s=1.0)
+
+    # Assert
+    assert held is not None
+    assert held.value.connectors[0].alias == "alias"
+    assert started_a_flight is False
+    assert fetch_calls_b == 0
+
+
 def test_concurrent_connector_cache_writers_preserve_account_entries(
     tmp_path: Path,
 ) -> None:
@@ -1483,6 +2053,113 @@ def test_concurrent_connector_cache_writers_preserve_account_entries(
     }
 
 
+def test_concurrent_connector_cache_writers_preserve_entries_when_one_skips_rewrite(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: "first"'s catalog is already on disk and unchanged, so its
+    writer takes the skip path; "second" is a brand-new account writing
+    concurrently.
+    *Do*: Run both writers at once, with "first" paused mid-lock right after
+    it reads the main entries file.
+    *Assert*: The shared file lock still serializes them (``second`` cannot
+    finish first), and both accounts' entries and freshness markers survive,
+    whichever writer took which path.
+    """
+    # Prepare
+    first_read = Event()
+    release_first = Event()
+    second_done = Event()
+    cache_path = tmp_path / "connectors.json"
+    first_catalog = _cache_catalog("first", "first")
+    ConnectorCatalogCache(cache_path).write(first_catalog, stored_at=900)
+
+    class PausingCache(ConnectorCatalogCache):
+        def _read_entries(self) -> dict[str, object]:
+            entries = super()._read_entries()
+            first_read.set()
+            assert release_first.wait(timeout=2)
+            return entries
+
+    def write_second() -> None:
+        ConnectorCatalogCache(cache_path).write(
+            _cache_catalog("second", "second"), stored_at=1_000
+        )
+        second_done.set()
+
+    # Do
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            PausingCache(cache_path).write, first_catalog, stored_at=1_000
+        )
+        assert first_read.wait(timeout=2)
+        second = executor.submit(write_second)
+        assert not second_done.wait(timeout=0.1)
+        release_first.set()
+        first.result(timeout=2)
+        second.result(timeout=2)
+
+    # Assert
+    assert set(json.loads(cache_path.read_text(encoding="utf-8"))) == {
+        "first",
+        "second",
+    }
+    cache = ConnectorCatalogCache(cache_path)
+    first_hit = cache.read("first", now=1_000)
+    second_hit = cache.read("second", now=1_000)
+    assert first_hit is not None
+    assert first_hit.stored_at == 1_000
+    assert second_hit is not None
+    assert second_hit.stored_at == 1_000
+
+
+def test_a_lock_free_reader_never_pairs_stale_entries_with_a_newer_confirmation(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: "first"'s catalog v1 is on disk at ``stored_at=500``.
+    *Do*: Pause a read right after it loads the main file. While it is paused,
+    one writer replaces the entry with v2 at 600 and another confirms v2 at
+    5_000; both finish because reads take no lock.
+    *Assert*: The read pairs v1's entry with v2's marker, sees that the marker
+    vouches for other content, and serves v1 at its own 500.
+    """
+    # Prepare
+    read_entries_done = Event()
+    release_read = Event()
+    cache_path = tmp_path / "connectors.json"
+    ConnectorCatalogCache(cache_path).write(
+        _cache_catalog("first", "first"), stored_at=500
+    )
+
+    class PausingCache(ConnectorCatalogCache):
+        def _read_entries(self) -> dict[str, object]:
+            entries = super()._read_entries()
+            read_entries_done.set()
+            assert release_read.wait(timeout=5)
+            return entries
+
+    second_catalog = _cache_catalog("first", "second-alias")
+
+    def write_second() -> None:
+        ConnectorCatalogCache(cache_path).write(second_catalog, stored_at=600)
+        ConnectorCatalogCache(cache_path).write(second_catalog, stored_at=5_000)
+
+    # Do
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        read = executor.submit(PausingCache(cache_path).read, "first", now=5_000)
+        assert read_entries_done.wait(timeout=2)
+        writer = executor.submit(write_second)
+        try:
+            writer.result(timeout=2)
+        finally:
+            release_read.set()
+        hit = read.result(timeout=2)
+
+    # Assert
+    assert hit is not None
+    assert hit.catalog.connectors[0].alias == "first"
+    assert hit.stored_at == 500
+
+
 @pytest.mark.parametrize(
     "entry",
     [
@@ -1509,6 +2186,41 @@ def test_connector_cache_rejects_unsafe_records(
 
     # Assert
     assert result is None
+
+
+def test_connector_cache_keeps_a_malformed_current_format_sibling_across_writes(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A current-format (``format=3``) sibling entry whose payload
+    is structurally broken in a way only full validation catches
+    (``connectors`` is not a list) — the same record as the "malformed" case
+    above, but written as a bystander to a different account's writes.
+    *Do*: Write several unrelated accounts' catalogs, one per call.
+    *Assert*: ``write``'s cheap per-entry check cannot tell this apart from a
+    healthy entry without doing exactly the validation this cache now skips,
+    so it is not pruned by any of those writes; ``read`` for its own
+    fingerprint still refuses to ever serve it. This is the documented
+    tradeoff, not a regression: it already held before the freshness fix.
+    """
+    # Prepare
+    cache_path = tmp_path / "connectors.json"
+    malformed_fingerprint = "m" * 64
+    cache_path.write_text(
+        json.dumps({malformed_fingerprint: _v2_entry({"connectors": "not-a-list"})}),
+        encoding="utf-8",
+    )
+    cache = ConnectorCatalogCache(cache_path)
+
+    # Do
+    for index in range(3):
+        cache.write(
+            _cache_catalog(f"other-{index}", f"alias-{index}"), stored_at=1_000 + index
+        )
+
+    # Assert
+    entries = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert malformed_fingerprint in entries
+    assert cache.read(malformed_fingerprint, now=1_100) is None
 
 
 def test_connector_cache_drops_faulty_connector_but_keeps_siblings(
@@ -3425,6 +4137,40 @@ async def test_resolving_without_a_credential_reports_only_an_expired_cli_sign_i
     else:
         assert await service.resolve_catalog(_orchestrator()) is None
     assert fetches == 0
+
+
+@pytest.mark.parametrize("enable_connectors", [True, False])
+@pytest.mark.asyncio
+async def test_resolving_without_a_mistral_provider_says_why_when_connectors_are_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, enable_connectors: bool
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "key")
+    fetch = AsyncMock(side_effect=AssertionError("must not fetch"))
+    service = _service(cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch)
+    orchestrator = FakeConfigOrchestrator(
+        build_test_vibe_config(
+            enable_connectors=enable_connectors,
+            experimental_enable_mistral_mcp_connector=True,
+            providers=[
+                ProviderConfig(
+                    name="mistral",
+                    api_base="https://api.mistral.ai/v1",
+                    api_key_env_var="MISTRAL_API_KEY",
+                    backend=Backend.GENERIC,
+                )
+            ],
+        )
+    )
+
+    if enable_connectors:
+        with pytest.raises(
+            ConnectorCatalogUnavailableError,
+            match=r"^Connectors need a provider with the Mistral backend\.$",
+        ):
+            await service.resolve_catalog(orchestrator)
+    else:
+        assert await service.resolve_catalog(orchestrator) is None
+    fetch.assert_not_awaited()
 
 
 @pytest.mark.asyncio

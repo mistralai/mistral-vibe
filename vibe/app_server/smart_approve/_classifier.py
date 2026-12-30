@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import time
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -22,6 +22,7 @@ from vibe.app_server.smart_approve._request import (
     classifier_user_message,
     parse_classification,
 )
+from vibe.core.config._defaults import DEFAULT_SMART_APPROVE_CLASSIFIER_TIMEOUT
 from vibe.core.llm.completion import (
     CompletionTransport,
     ProviderRetry,
@@ -29,6 +30,7 @@ from vibe.core.llm.completion import (
     UtilityCompletionError,
     complete_once,
 )
+from vibe.core.llm.reasoning import written_reasoning_levels
 from vibe.core.types import LLMMessage, Role
 from vibe.observability.logging import logger
 from vibe.utils.http import with_user_agent
@@ -48,7 +50,7 @@ if TYPE_CHECKING:
 # The gate blocks the tool on this call, and a Session's calls are classified one
 # at a time, so a Turn with N classified tools pays up to N of these back to back.
 # A timeout asks the user: a slow classifier degrades to a prompt, not a hang.
-CLASSIFY_TIMEOUT_S = 10.0
+CLASSIFY_TIMEOUT_S = DEFAULT_SMART_APPROVE_CLASSIFIER_TIMEOUT
 _MAX_ERROR_DETAIL_CHARS = 200
 
 
@@ -78,6 +80,7 @@ class ClassifierRoute:
     session_reasoning: ReasoningSupport | None
     """The reasoning levels compiled for the Session's model, catalogue included."""
     completion_backend: UtilityCompletionBackend | None = None
+    timeout_s: float = CLASSIFY_TIMEOUT_S
 
 
 class ClassifierReports(Protocol):
@@ -106,15 +109,10 @@ class ModelClassifier:
     """Classifies with a model: the route the Session chose, today's settings."""
 
     def __init__(
-        self,
-        route: Callable[[], ClassifierRoute],
-        reports: ClassifierReports,
-        *,
-        timeout_s: float = CLASSIFY_TIMEOUT_S,
+        self, route: Callable[[], ClassifierRoute], reports: ClassifierReports
     ) -> None:
         self._route = route
         self._reports = reports
-        self._timeout_s = timeout_s
 
     async def classify(self, request: ClassificationRequest) -> Classification:
         route = self._route()
@@ -183,7 +181,12 @@ class ModelClassifier:
                         ],
                         max_tokens=route.max_tokens,
                         metadata=self._reports.request_metadata(),
-                        transport=route.transport,
+                        # The stream's first-output wait must not end the call
+                        # before its budget.
+                        transport=replace(
+                            route.transport,
+                            timeout_s=max(route.transport.timeout_s, route.timeout_s),
+                        ),
                         temperature=None if on_session_model else 0.0,
                         request_thinking="lowest",
                         credentials=credentials,
@@ -199,14 +202,14 @@ class ModelClassifier:
                         completion_backend=route.completion_backend,
                     ),
                 ),
-                timeout=self._timeout_s,
+                timeout=route.timeout_s,
             )
         except TimeoutError as error:
-            raise ClassifierTimeout(self._timeout_s, retries) from error
+            raise ClassifierTimeout(route.timeout_s, retries) from error
         except Exception as error:
             # A stalled stream is a timeout too, whichever side noticed it.
             if isinstance(error.__cause__, TimeoutError):
-                raise ClassifierTimeout(self._timeout_s, retries) from error.__cause__
+                raise ClassifierTimeout(route.timeout_s, retries) from error.__cause__
             raise
         latency_ms = (time.perf_counter() - start) * 1000
         return parse_classification(
@@ -282,7 +285,7 @@ def _classifier_reasoning(
     route: ClassifierRoute,
 ) -> ReasoningSupport | None | Literal["model"]:
     # The Session's levels belong to the Session's model, as compiled for it;
-    # another model uses its own known levels, or none.
+    # another model uses its known row's levels, else the levels its config lists.
     if route.model.name == route.session_model.name:
         return route.session_reasoning
     if route.completion_backend is not None:
@@ -290,7 +293,9 @@ def _classifier_reasoning(
     from mistralai_vibe_local_harness.vibe.completion_profile import find_known_model
 
     known = find_known_model(route.model.name)
-    return None if known is None else known.reasoning
+    if known is not None and known.reasoning is not None:
+        return known.reasoning
+    return written_reasoning_levels(route.model)
 
 
 def _error_reason(error: BaseException, described: str) -> str:

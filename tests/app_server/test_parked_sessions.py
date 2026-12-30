@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 import fcntl
+import inspect
 import json
+import logging
 from pathlib import Path
 import threading
 import time
@@ -51,8 +53,6 @@ from vibe.core.config.vibe_schema import VibeConfigSchema
 from vibe.core.git.worktree import ManagedWorktree, WorktreeRepository
 from vibe.core.git.worktree.record import WorktreeRecoveryRecord
 from vibe.core.trusted_folders import trusted_folders_manager
-
-_WAIT_S = 5
 
 _QUESTION_CALL = {
     "id": "question-1",
@@ -95,12 +95,17 @@ def _id_token(subject: str) -> str:
 class _Multiplex:
     """Plays Desktop main over one multiplexed stream: requests per channel,
     and every frame the server sends, kept by channel.
+
+    Each wait lasts until what it awaits arrives, however slow the server is,
+    and fails at once when the server can no longer send it: the stream ended
+    or ``server``, the task serving the other end, ended.
     """
 
-    def __init__(self, transport: JsonRpcTransport) -> None:
+    def __init__(self, transport: JsonRpcTransport, server: asyncio.Task[None]) -> None:
         self._transport = transport
+        self._server = server
         self._next_id = 0
-        self._answers: dict[tuple[str, int], asyncio.Future[dict[str, Any]]] = {}
+        self._answers: dict[tuple[str, int], dict[str, Any]] = {}
         self.received: dict[str, list[Frame]] = {}
         self._arrived = asyncio.Condition()
         # The token each channel lends; None answers ``transient``.
@@ -108,32 +113,111 @@ class _Multiplex:
         # Channels that lend an ID token, by the organization they name.
         self.id_token_orgs: dict[str, str] = {}
         self._reader = asyncio.create_task(self._read())
+        self._server_end = asyncio.create_task(self._wake_when_done(server))
 
     async def _read(self) -> None:
-        async for frame in self._transport.messages():
-            channel = frame["channelId"]
-            message = frame["message"]
-            async with self._arrived:
-                self.received.setdefault(channel, []).append(message)
-                self._arrived.notify_all()
-            if (
-                message is not None
-                and message.get("method") == "platformCredentials/resolve"
-            ):
-                await self._lend(channel, message)
-                continue
-            if message is None or "method" in message:
-                continue
-            answer = self._answers.pop((channel, message.get("id")), None)
-            if answer is not None and not answer.done():
-                answer.set_result(message)
+        try:
+            async for frame in self._transport.messages():
+                channel = frame["channelId"]
+                message = frame["message"]
+                async with self._arrived:
+                    self.received.setdefault(channel, []).append(message)
+                    if message is not None and "method" not in message:
+                        self._answers[channel, message.get("id")] = message
+                    self._arrived.notify_all()
+                if (
+                    message is not None
+                    and message.get("method") == "platformCredentials/resolve"
+                ):
+                    await self._lend(channel, message)
+        finally:
+            await self._wake()
+
+    async def _wake_when_done(self, task: asyncio.Task[None]) -> None:
+        await asyncio.wait({task})
+        await self._wake()
+
+    async def _wake(self) -> None:
+        async with self._arrived:
+            self._arrived.notify_all()
+
+    def _gone(self) -> str | None:
+        """Why the server can send nothing more, or None while it can."""
+        if self._server.done():
+            if self._server.cancelled():
+                return "the server task was cancelled"
+            error = self._server.exception()
+            return (
+                f"the server task ended ({error!r})"
+                if error
+                else "the server task ended"
+            )
+        if self._reader.done():
+            error = None if self._reader.cancelled() else self._reader.exception()
+            return (
+                f"reading the stream failed ({error!r})"
+                if error
+                else "the stream closed"
+            )
+        return None
+
+    def _check_running(self, what: str, operation: asyncio.Task[Any] | None) -> None:
+        if operation is not None and operation.done():
+            if operation.cancelled():
+                raise AssertionError(f"No {what}: operation cancelled")
+            raise AssertionError(
+                f"No {what}: operation returned {operation.result()!r}"
+            )
+        if (gone := self._gone()) is not None:
+            raise AssertionError(f"No {what}: {gone}")
+
+    async def wait_for_frames(
+        self, channel: str, what: str, ready: Callable[[], bool]
+    ) -> None:
+        async with self._arrived:
+            while not ready():
+                if None in self.received.get(channel, []):
+                    raise AssertionError(f"No {what}: channel {channel} closed")
+                self._check_running(f"{what} on channel {channel}", None)
+                await self._arrived.wait()
+
+    async def until(
+        self, event: asyncio.Event, what: str, operation: asyncio.Task[Any]
+    ) -> None:
+        """The operation must reach the event, not finish or fail before it."""
+        setting = asyncio.create_task(event.wait())
+        try:
+            await asyncio.wait(
+                {setting, self._reader, self._server, operation},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not event.is_set():
+                self._check_running(what, operation)
+        finally:
+            setting.cancel()
+            await asyncio.gather(setting, return_exceptions=True)
+
+    async def poll(
+        self,
+        check: Callable[[], bool | Awaitable[bool]],
+        what: str,
+        operation: asyncio.Task[Any] | None = None,
+    ) -> None:
+        """For state with no notification, e.g. a file lock or a model request."""
+        while True:
+            result = check()
+            if inspect.isawaitable(result):
+                result = await result
+            if result:
+                return
+            self._check_running(what, operation)
+            await asyncio.sleep(0.05)
 
     async def call(
         self, channel: str, method: str, params: dict[str, Any]
     ) -> dict[str, Any]:
         self._next_id += 1
-        answer = asyncio.get_running_loop().create_future()
-        self._answers[channel, self._next_id] = answer
+        key = (channel, self._next_id)
         await self._transport.send({
             "channelId": channel,
             "message": {
@@ -143,12 +227,10 @@ class _Multiplex:
                 "params": params,
             },
         })
-        try:
-            return await asyncio.wait_for(answer, _WAIT_S)
-        except TimeoutError:
-            raise AssertionError(
-                f"No answer to {method} on channel {channel}"
-            ) from None
+        await self.wait_for_frames(
+            channel, f"answer to {method}", lambda: key in self._answers
+        )
+        return self._answers.pop(key)
 
     async def request(
         self, channel: str, method: str, params: dict[str, Any]
@@ -243,18 +325,17 @@ class _Multiplex:
     async def wait_for(
         self, channel: str, what: str, predicate: Callable[[Frame], bool]
     ) -> Frame:
-        async def find() -> Frame:
-            async with self._arrived:
-                while True:
-                    for message in self.received.get(channel, []):
-                        if predicate(message):
-                            return message
-                    await self._arrived.wait()
+        found: list[Frame] = []
 
-        try:
-            return await asyncio.wait_for(find(), _WAIT_S)
-        except TimeoutError:
-            raise AssertionError(f"No {what} on channel {channel}") from None
+        def ready() -> bool:
+            for message in self.received.get(channel, []):
+                if predicate(message):
+                    found.append(message)
+                    return True
+            return False
+
+        await self.wait_for_frames(channel, what, ready)
+        return found[0]
 
     async def wait_for_method(self, channel: str, method: str) -> dict[str, Any]:
         message = await self.wait_for(
@@ -275,7 +356,8 @@ class _Multiplex:
     async def aclose(self) -> None:
         await self._transport.close()
         self._reader.cancel()
-        await asyncio.gather(self._reader, return_exceptions=True)
+        self._server_end.cancel()
+        await asyncio.gather(self._reader, self._server_end, return_exceptions=True)
 
 
 @pytest.fixture
@@ -315,7 +397,7 @@ async def multiplex(
         StdioJsonRpcTransport, "from_standard_streams", lambda: transport
     )
     serving = asyncio.create_task(serve_stdio(multiplex=True))
-    client = _Multiplex(peer)
+    client = _Multiplex(peer, serving)
     try:
         yield client
     finally:
@@ -416,6 +498,7 @@ async def _park_while_compacting(
     model.mock(side_effect=summary)
     request = asyncio.create_task(multiplex.call("1", "session/compact", session))
     try:
+        await multiplex.until(started, "summary request", request)
         added = await multiplex.wait_for(
             "1",
             "compaction start",
@@ -428,7 +511,6 @@ async def _park_while_compacting(
         assert added is not None
         running = added["params"]["entry"]
         assert running["generationStatus"] == "in_progress"
-        await asyncio.wait_for(started.wait(), timeout=_WAIT_S)
         await _close(multiplex, "1")
         yield running, release
         assert model.call_count == calls_before_compact + 1  # No second summarizer.
@@ -543,13 +625,11 @@ async def test_attaching_with_an_attachments_folder_does_not_wait_for_compaction
     model.mock(return_value=_sse("Received"))
     # The checkpoint update can arrive before the detached summary releases
     # the queue. Retry only an explicit busy refusal, never an accepted image.
-    async with asyncio.timeout(_WAIT_S):
-        while True:
-            queued = await multiplex.call("2", "session/turn/enqueue", params)
-            if "error" not in queued:
-                break
-            assert queued["error"]["code"] == "conflict", queued
-            await asyncio.sleep(0.01)
+    while "error" in (
+        queued := await multiplex.call("2", "session/turn/enqueue", params)
+    ):
+        assert queued["error"]["code"] == "conflict", queued
+        await asyncio.sleep(0.01)
     assert queued["result"]["queueItemId"]
 
 
@@ -567,7 +647,7 @@ async def test_parked_compaction_refuses_delete_then_releases_its_lease(
 
         # No channel reattaches until the parked job has finished and closed.
         release.set()
-        await _released(lease)
+        await _released(lease, multiplex)
         resumed = await multiplex.request("2", "session/resume", session)
         assert [
             (entry["id"], entry["generationStatus"], entry["message"])
@@ -709,14 +789,15 @@ async def test_a_shared_server_stops_the_turn_of_a_client_that_disconnects(
                     "message": [{"type": "text", "text": "ask me"}],
                 },
             )
-            async with asyncio.timeout(_WAIT_S):
-                async for message in client.incoming():
-                    if isinstance(message, ServerRequest):
-                        assert message.method == "callback/call"
-                        params = cast(dict[str, Any], message.params)
-                        callback = params["callback"]["callbackId"]
-                        await client.respond(message.id, {"callbackId": callback})
-                        break
+            async for message in client.incoming():
+                if isinstance(message, ServerRequest):
+                    assert message.method == "callback/call"
+                    params = cast(dict[str, Any], message.params)
+                    callback = params["callback"]["callbackId"]
+                    await client.respond(message.id, {"callbackId": callback})
+                    break
+            else:
+                raise AssertionError("No callback/call: the stream closed")
 
             # Do: the client goes without session/stop.
             await client_side.close()
@@ -747,7 +828,7 @@ async def test_a_parked_session_stops_once_its_turn_ends(
     await _close(multiplex, "2")
 
     # Assert: its lease is released, and a new channel opens it from the store.
-    await _released(_lease(tmp_path, session_id))
+    await _released(_lease(tmp_path, session_id), multiplex)
     await multiplex.initialize("3")
     resumed = await multiplex.request("3", "session/resume", {"sessionId": session_id})
     assert resumed["state"]["turns"][-1]["status"] == "completed"
@@ -757,12 +838,12 @@ def _lease(tmp_path: Path, session_id: str) -> Path:
     return tmp_path / "sessions" / "active" / f"{session_id}.lock"
 
 
-async def _released(lock: Path, timeout_s: float = 5) -> None:
-    for _ in range(int(timeout_s * 10)):
-        if not _held(lock):
-            return
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"{lock.name} is still held")
+async def _released(lock: Path, client: _Multiplex | None = None) -> None:
+    if client is not None:
+        await client.poll(lambda: not _held(lock), f"release of {lock.name}")
+        return
+    while _held(lock):
+        await asyncio.sleep(0.05)
 
 
 def _held(lock: Path) -> bool:
@@ -852,7 +933,7 @@ async def test_a_parked_turn_borrows_its_account_s_sign_in_from_another_channel(
 
     # Do: her chat closes.
     await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
     # Assert: the turn called the model with the catalogue's sign-in and ended.
     assert set(_bearers(signed_in_model)) == {"Bearer alice-token"}
@@ -871,7 +952,7 @@ async def test_a_parked_turn_with_no_channel_of_its_account_waits_then_fails(
 
     # Do: her chat closes, and nothing of hers comes back within the wait.
     await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
     # Assert: bob never lent to her; the turn failed without calling the model.
     assert signed_in_model.call_count == 0
@@ -898,7 +979,7 @@ async def test_a_parked_turn_borrows_an_id_token_only_for_its_organization(
 
     # Do: her chat closes.
     await _close(multiplex, "2")
-    await _released(_lease(tmp_path, session_id), timeout_s=15)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
     # Assert: only a token of the account's organization reached the model.
     assert (signed_in_model.call_count > 0) is called
@@ -963,7 +1044,7 @@ async def test_a_parked_session_whose_failed_turn_left_a_queue_stops(
     await _close(multiplex, "1")
 
     # Assert: the failed turn pauses the queue; the session stops all the same.
-    await _released(_lease(tmp_path, session_id), timeout_s=8)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
 
 @pytest.mark.asyncio
@@ -1132,7 +1213,9 @@ async def test_an_interrupt_that_fails_for_another_reason_fails_the_attach() -> 
 
 
 @pytest.mark.asyncio
-async def test_an_interrupt_settles_once_its_turn_ends_not_the_queue_after_it() -> None:
+async def test_an_interrupt_settles_once_its_turn_ends_not_the_queue_after_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     from vibe.app_server._parked_sessions import interrupt_running_turn
 
     class _QueuedFollowUp:
@@ -1153,7 +1236,11 @@ async def test_an_interrupt_settles_once_its_turn_ends_not_the_queue_after_it() 
 
     session = _QueuedFollowUp()
 
-    await asyncio.wait_for(interrupt_running_turn(cast(Any, session)), 1)
+    with caplog.at_level(logging.WARNING, logger="vibe.app_server._parked_sessions"):
+        await interrupt_running_turn(cast(Any, session))
+
+    # Waiting on the queued turn would end only at its bound, as unsettled.
+    assert not [r for r in caplog.records if "did not settle" in r.getMessage()]
 
 
 class _IdleRootWithASubagentTurn:
@@ -1352,11 +1439,11 @@ async def test_two_attaches_racing_through_their_checks_attach_it_once(
     first = asyncio.create_task(
         multiplex.call("2", "session/resume", {"sessionId": parked_id})
     )
-    await asyncio.wait_for(checking.wait(), _WAIT_S)
-    won = await asyncio.wait_for(
-        multiplex.call("3", "session/resume", {"sessionId": parked_id}), _WAIT_S
-    )
-    release.set()
+    try:
+        await multiplex.until(checking, "held attach check", first)
+        won = await multiplex.call("3", "session/resume", {"sessionId": parked_id})
+    finally:
+        release.set()
     lost = await first
 
     # Assert: channel 3 holds the running session; channel 2 finds it taken.
@@ -1588,15 +1675,25 @@ async def test_a_resume_waiting_on_a_failed_attach_attaches_the_session(
     multiplex: _Multiplex, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from vibe.app_server import _parked_sessions
+    from vibe.app_server._open_sessions import OpenSessions
 
-    # Prepare: a parked session, and an interrupt that fails after a while.
+    # Fail the first attach only when the other resume is waiting on it.
     session_id = await _start_waiting_on_a_question(multiplex, "1")
     await _close(multiplex, "1")
     interrupting = asyncio.Event()
+    waiting = asyncio.Event()
+    wait_stopped = OpenSessions.wait_stopped
+
+    async def observe_wait(self: OpenSessions, target: str) -> None:
+        if target == session_id:
+            waiting.set()
+        await wait_stopped(self, target)
+
+    monkeypatch.setattr(OpenSessions, "wait_stopped", observe_wait)
 
     async def fail_later(root: Any) -> None:
         interrupting.set()
-        await asyncio.sleep(0.3)
+        await waiting.wait()
         raise RuntimeError("read failed")
 
     monkeypatch.setattr(_parked_sessions, "interrupt_running_turn", fail_later)
@@ -1609,8 +1706,15 @@ async def test_a_resume_waiting_on_a_failed_attach_attaches_the_session(
             "2", "session/resume", {"sessionId": session_id, "interruptLeftTurn": True}
         )
     )
-    await asyncio.wait_for(interrupting.wait(), _WAIT_S)
-    resumed = await multiplex.request("3", "session/resume", {"sessionId": session_id})
+    try:
+        await multiplex.until(interrupting, "interrupt of the left turn", failing)
+        second = asyncio.create_task(
+            multiplex.request("3", "session/resume", {"sessionId": session_id})
+        )
+        await multiplex.until(waiting, "resume waiting on attach", second)
+    finally:
+        waiting.set()
+    resumed = await second
 
     # Assert: channel 3 attached the running session.
     assert "error" in await failing
@@ -1709,7 +1813,7 @@ async def test_a_parked_session_runs_its_queued_prompts_then_stops(
     await _close(multiplex, "2")
 
     # Assert
-    await _released(_lease(tmp_path, session_id), timeout_s=10)
+    await _released(_lease(tmp_path, session_id), multiplex)
     queued = [prompt for prompt in prompts if "queued" in prompt]
     assert len(queued) == 2
     assert "first queued" in queued[0]
@@ -1742,7 +1846,7 @@ async def test_a_session_whose_queue_is_paused_stops_when_its_channel_closes(
     await _close(multiplex, "1")
 
     # Assert
-    await _released(_lease(tmp_path, session_id), timeout_s=10)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
 
 @pytest.mark.asyncio
@@ -1804,7 +1908,7 @@ async def test_session_api_reopen_preserves_projected_queue_item_id_from_direct_
     await multiplex.wait_for_method("1", "turn/completed")
     await multiplex.wait_for_method("1", "turn/completed")
     await _close(multiplex, "1")
-    await _released(_lease(tmp_path, session_id), timeout_s=10)
+    await _released(_lease(tmp_path, session_id), multiplex)
 
     # Do
     monkeypatch.setenv("VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API", "true")
@@ -1867,11 +1971,11 @@ async def test_does_not_grant_resume_while_a_running_session_is_being_deleted(
     )
     closing: asyncio.Task[None] | None = None
     try:
-        await asyncio.wait_for(deleting.wait(), _WAIT_S)
+        await multiplex.until(deleting, "held delete", pending)
 
         # Do
-        closing = asyncio.create_task(multiplex.close_channel("1"))
-        await asyncio.wait_for(close_started.wait(), _WAIT_S)
+        closing = asyncio.create_task(_close(multiplex, "1"))
+        await multiplex.until(close_started, "close of channel 1", closing)
         answer = await multiplex.call("2", "session/resume", {"sessionId": session_id})
 
         # Assert
@@ -1933,11 +2037,11 @@ async def test_a_running_session_is_parked_while_another_session_is_being_delete
     )
     closing: asyncio.Task[None] | None = None
     try:
-        await asyncio.wait_for(deleting.wait(), _WAIT_S)
+        await multiplex.until(deleting, "held delete", pending)
 
         # Do
-        closing = asyncio.create_task(multiplex.close_channel("1"))
-        await asyncio.wait_for(close_started.wait(), _WAIT_S)
+        closing = asyncio.create_task(_close(multiplex, "1"))
+        await multiplex.until(close_started, "close of channel 1", closing)
         resumed = await multiplex.request(
             "2", "session/resume", {"sessionId": session_id}
         )
@@ -2157,21 +2261,21 @@ async def _parked_sender(multiplex: _Multiplex, cwd: Path | None = None) -> str:
     return session_id
 
 
-async def _tool_results(model: _PeerModel, count: int) -> list[Any]:
-    for _ in range(300):
+async def _tool_results(client: _Multiplex, model: _PeerModel, count: int) -> list[Any]:
+    results: list[Any] = []
+
+    def received() -> bool:
+        nonlocal results
         results = model.tool_results()
         if len(results) >= count:
-            return results
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"Only these tool results: {model.tool_results()}")
+            return True
+        # Channel 2 may already have closed: its parked turn continues. A
+        # completed turn, unlike a closed channel, cannot call the model again.
+        assert "turn/completed" not in client.methods("2"), results
+        return False
 
-
-async def _until(check: Callable[[], Any], what: str, timeout_s: float = 15) -> None:
-    for _ in range(int(timeout_s * 10)):
-        if await check() if asyncio.iscoroutinefunction(check) else check():
-            return
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"Never: {what}")
+    await client.poll(received, f"{count} tool results")
+    return results
 
 
 async def _stored_state(
@@ -2183,9 +2287,14 @@ async def _stored_state(
     return read["state"]
 
 
-def _history_texts(state: dict[str, Any]) -> str:
+def _history_texts(state: dict[str, Any]) -> list[str]:
     """What the session's next turn reads: a queued message waits in its context."""
-    return json.dumps(state.get("history") or [])
+    return [
+        block["text"]
+        for entry in state["history"]
+        for block in entry.get("content", [])
+        if block.get("type") == "text"
+    ]
 
 
 def _no_client_peer_requests(multiplex: _Multiplex) -> None:
@@ -2214,14 +2323,14 @@ async def test_a_parked_turn_queues_a_message_in_a_closed_session(
 
     # Do: the parked turn sends to a session no channel holds.
     await _parked_sender(multiplex)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert: delivered by the server, queued for the target's next turn, and
     # no turn started there.
     assert sent.get("session_id") == target, sent
     assert sent.get("queued") is True, sent
     _no_client_peer_requests(multiplex)
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     state = await _stored_state(multiplex, "4", target)
     assert "Go" in _history_texts(state)
     assert len(state["turns"]) == 1
@@ -2249,13 +2358,13 @@ async def test_a_parked_turn_starts_a_turn_in_a_closed_session(
 
     # Do
     await _parked_sender(multiplex)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert: the target ran a turn on the message, parked, then closed.
     assert sent.get("session_id") == target, sent
     assert sent.get("queued") is False, sent
-    await _until(lambda: peer_model.received("Go"), "the target's turn on Go")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await multiplex.poll(lambda: peer_model.received("Go"), "turn on Go")
+    await _released(_lease(tmp_path, target), multiplex)
     state = await _stored_state(multiplex, "4", target)
     assert [
         (entry["role"], entry["content"][0]["text"]) for entry in state["history"]
@@ -2340,7 +2449,7 @@ async def test_a_closed_session_a_message_opens_leaves_out_withdrawn_folders(
     )
     await multiplex.wait_for_method("2", "turn/started")
     await _close(multiplex, "2")
-    await _until(lambda: peer_model.received("Go"), "the target's turn on Go")
+    await multiplex.poll(lambda: peer_model.received("Go"), "turn on Go")
 
     roots = _extra_roots_told_on(peer_model, "Go")
     assert f" - {own}" in roots
@@ -2411,7 +2520,7 @@ async def test_a_message_reaches_a_session_whose_earlier_worktree_is_being_remov
     """
     # Prepare
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     earlier = _earlier_worktree(tmp_path, target)
     claim = ManagedWorktree.at(earlier)
     assert claim is not None
@@ -2426,13 +2535,13 @@ async def test_a_message_reaches_a_session_whose_earlier_worktree_is_being_remov
     with claim.claim.removing() as acquired:
         assert acquired
         await _parked_sender(multiplex)
-        [sent] = await _tool_results(peer_model, 1)
+        [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert
     assert sent.get("session_id") == target, sent
     assert sent.get("queued") is (delivery == "queue"), sent
     assert "stored" not in sent, sent
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     assert "Go" in _history_texts(await _stored_state(multiplex, "4", target))
 
 
@@ -2445,7 +2554,7 @@ async def test_a_message_to_an_archived_or_unknown_session_names_the_reason(
 ) -> None:
     # Prepare
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     await multiplex.initialize("4", account="alice", lends=None)
     await multiplex.request(
         "4", "session/archive", {"sessionId": target, "archived": True}
@@ -2474,7 +2583,7 @@ async def test_a_message_to_an_archived_or_unknown_session_names_the_reason(
 
     # Do
     await _parked_sender(multiplex)
-    archived, *unknown = await _tool_results(peer_model, 4)
+    archived, *unknown = await _tool_results(multiplex, peer_model, 4)
 
     # Assert
     assert archived["result"]["error"]["details"] == {"reason": "session_archived"}
@@ -2505,13 +2614,14 @@ async def _stored_session_in_a_worktree(
     )
     target = started["state"]["session"]["id"]
     cwd = project
-    for _ in range(400):
+
+    async def in_its_worktree() -> bool:
+        nonlocal cwd
         read = await multiplex.request("3", "session/read", {"sessionId": target})
         cwd = Path(read["state"]["session"]["cwd"])
-        if cwd != project:
-            break
-        await asyncio.sleep(0.1)
-    assert cwd != project
+        return cwd != project
+
+    await multiplex.poll(in_its_worktree, "worktree checkout")
     await multiplex.request(
         "3",
         "turn/start",
@@ -2519,7 +2629,7 @@ async def _stored_session_in_a_worktree(
     )
     await multiplex.wait_for_method("3", "turn/completed")
     await _close(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     return project, target, cwd
 
 
@@ -2563,7 +2673,7 @@ async def test_a_message_reaches_a_session_whose_worktree_removal_starts_as_it_o
 
     # Do
     await _parked_sender(multiplex, project)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert
     assert sent.get("session_id") == target, sent
@@ -2629,7 +2739,7 @@ async def test_a_message_to_a_session_that_cannot_be_opened_is_queued_at_its_nex
 
     # Do
     await _parked_sender(multiplex, project)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert
     assert sent.get("session_id") == target, sent
@@ -2640,9 +2750,7 @@ async def test_a_message_to_a_session_that_cannot_be_opened_is_queued_at_its_nex
     Repo(project).git.update_ref("refs/vibe/reaped/missing", base)
     await multiplex.initialize("5", account="alice", lends="alice-token")
     await multiplex.request("5", "session/resume", {"sessionId": target})
-    await _until(
-        lambda: not _stored_messages(tmp_path, target), "the open queueing the message"
-    )
+    await multiplex.poll(lambda: not _stored_messages(tmp_path, target), "empty inbox")
     state = await _stored_state(multiplex, "5", target)
     assert [
         entry["content"][0]["text"]
@@ -2661,7 +2769,7 @@ async def test_a_stored_message_this_build_cannot_read_stays_and_the_open_succee
 ) -> None:
     # Prepare: a stored session with a message a newer build stored.
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     meta = tmp_path / "sessions" / "unified" / target / "meta.json"
     messages = [{"idempotencyKey": "new", "unknown": True}]
     _store_inbox(meta, messages)
@@ -2685,29 +2793,34 @@ async def test_a_stored_message_stays_in_front_of_one_enqueued_with_the_open(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """*Prepare*: A stored message whose queueing is slow.
-    *Do*: A client opens the session and enqueues its own message at once.
-    *Assert*: The open answers without waiting for the stored message, and
+    """*Prepare*: A stored message whose queueing is held until the test
+        releases it.
+    *Do*: A client opens the session, then, once the open has answered,
+        enqueues its own message and releases the stored one.
+    *Assert*: The open answers while the stored message is still held, and
         the client's message is queued after it.
     """
     # Prepare
     from vibe.app_server import _unified_harness_backend_adapter as adapter
 
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     queued: list[str] = []
+    live_entered = asyncio.Event()
     enqueue = adapter.UnifiedHarnessBackendAdapter.enqueue_turn
 
-    async def slow_enqueue(self: Any, params: Any) -> Any:
+    async def held_enqueue(self: Any, params: Any) -> Any:
         text = params.user_entry.content[0].text
         if text == "old":
-            await asyncio.sleep(1)
+            await live_entered.wait()
+        elif text == "live":
+            live_entered.set()
         result = await enqueue(self, params)
         queued.append(text)
         return result
 
     monkeypatch.setattr(
-        adapter.UnifiedHarnessBackendAdapter, "enqueue_turn", slow_enqueue
+        adapter.UnifiedHarnessBackendAdapter, "enqueue_turn", held_enqueue
     )
     meta = tmp_path / "sessions" / "unified" / target / "meta.json"
     messages = [
@@ -2729,28 +2842,30 @@ async def test_a_stored_message_stays_in_front_of_one_enqueued_with_the_open(
 
     # Do
     await multiplex.initialize("5", account="alice", lends="alice-token")
-    started = time.monotonic()
+    # Only the live enqueue can release the stored one, after the open answers.
     await multiplex.request("5", "session/resume", {"sessionId": target})
-    opened_in = time.monotonic() - started
-    await multiplex.request(
-        "5",
-        "session/turn/enqueue",
-        {
-            "sessionId": target,
-            "idempotencyKey": "live",
-            "entries": [
-                {
-                    "role": "user",
-                    "entryId": "live",
-                    "content": [{"type": "text", "text": "live"}],
-                    "annotations": {},
-                }
-            ],
-        },
-    )
+    assert queued == []
+    try:
+        await multiplex.request(
+            "5",
+            "session/turn/enqueue",
+            {
+                "sessionId": target,
+                "idempotencyKey": "live",
+                "entries": [
+                    {
+                        "role": "user",
+                        "entryId": "live",
+                        "content": [{"type": "text", "text": "live"}],
+                        "annotations": {},
+                    }
+                ],
+            },
+        )
+    finally:
+        live_entered.set()
 
     # Assert
-    assert opened_in < 1
     assert queued == ["old", "live"]
 
 
@@ -2782,7 +2897,7 @@ async def test_a_stored_message_invoking_a_skill_starts_its_turn_at_the_next_ope
         encoding="utf-8",
     )
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     meta = tmp_path / "sessions" / "unified" / target / "meta.json"
     messages = [
         {
@@ -2807,9 +2922,11 @@ async def test_a_stored_message_invoking_a_skill_starts_its_turn_at_the_next_ope
 
     # Assert: a message naming a skill can only start a turn, so it does; any
     # other waits in the session without one.
-    await _until(lambda: not _stored_messages(tmp_path, target), "the message queued")
+    await multiplex.poll(lambda: not _stored_messages(tmp_path, target), "empty inbox")
     if starts_a_turn:
-        await _until(lambda: peer_model.received(text), "the turn on the message")
+        await multiplex.poll(
+            lambda: peer_model.received(text), "turn on the stored message"
+        )
     else:
         await asyncio.sleep(1)
         assert not peer_model.received(text)
@@ -2838,7 +2955,7 @@ async def test_a_stored_message_naming_a_skill_waits_for_the_skills_the_open_res
     from vibe.core.utils.fetch_wait import FetchWait
 
     target = await _stored_session(multiplex, "3")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     seen: list[str] = []
 
     def start_registry_sync(self: Any) -> None:
@@ -2886,7 +3003,7 @@ async def test_a_stored_message_naming_a_skill_waits_for_the_skills_the_open_res
     await multiplex.request("5", "session/resume", {"sessionId": target})
 
     # Assert
-    await _until(lambda: not _stored_messages(tmp_path, target), "the inbox settled")
+    await multiplex.poll(lambda: not _stored_messages(tmp_path, target), "empty inbox")
     assert seen == ["one", "restored", "/zzcloud the repo", "two"]
 
 
@@ -2912,7 +3029,7 @@ async def test_a_message_to_an_archived_session_that_cannot_be_opened_is_refused
 
     # Do
     await _parked_sender(multiplex, project)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert
     assert sent["result"]["error"]["details"] == {"reason": "session_archived"}, sent
@@ -2927,8 +3044,9 @@ async def test_a_send_to_a_target_slow_to_open_answers_while_it_still_opens(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Prepare: the target is released as an idle one in Desktop is, then takes
-    # 21 s to open, as a large session does; the send waits 2 s of it.
+    # Prepare: the target is released as an idle one in Desktop is, then opens
+    # only once the test lets it, as a large session takes a while to; the send
+    # waits 2 s of it.
     from vibe.app_server import _idle_release, _session_peers
     from vibe.app_server.server import AppServer
 
@@ -2943,9 +3061,10 @@ async def test_a_send_to_a_target_slow_to_open_answers_while_it_still_opens(
     await multiplex.request("5", "session/resume", {"sessionId": target})
     await multiplex.wait_for_method("5", "session/released")
     await _close(multiplex, "5")
-    await _released(_lease(tmp_path, target))
+    await _released(_lease(tmp_path, target), multiplex)
     own_channel_request = AppServer._own_channel_request
-    opened: list[str] = []
+    opening: list[asyncio.Task[Any]] = []
+    open_target = asyncio.Event()
 
     def slow_own_channel_request(self: Any) -> Any:
         request = own_channel_request(self)
@@ -2954,8 +3073,10 @@ async def test_a_send_to_a_target_slow_to_open_answers_while_it_still_opens(
 
         async def slow(session_id: str, method: str, params: dict[str, Any]) -> Any:
             if session_id == target:
-                await asyncio.sleep(21)
-                opened.append(target)
+                delivery = asyncio.current_task()
+                assert delivery is not None
+                opening.append(delivery)
+                await open_target.wait()
             return await request(session_id, method, params)
 
         return slow
@@ -2984,14 +3105,18 @@ async def test_a_send_to_a_target_slow_to_open_answers_while_it_still_opens(
             "message": [{"type": "text", "text": _ORCHESTRATE}],
         },
     )
-    [sent] = await _tool_results(peer_model, 1)
-
     # Assert: taken while the target still opens, then delivered, not dropped.
-    assert sent.get("queued") is True, sent
-    assert sent.get("target_opening") is True, sent
-    assert opened == [], sent
-    await _until(lambda: opened == [target], "the target's open", timeout_s=40)
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    try:
+        [sent] = await _tool_results(multiplex, peer_model, 1)
+        assert sent.get("queued") is True, sent
+        assert sent.get("target_opening") is True, sent
+        [delivery] = opening
+        assert not delivery.done(), sent
+    finally:
+        open_target.set()
+    # Before the request acquires its lease the lock can look free too.
+    await delivery
+    await _released(_lease(tmp_path, target), multiplex)
     assert "Go" in _history_texts(await _stored_state(multiplex, "4", target))
 
 
@@ -3028,14 +3153,14 @@ async def test_a_parked_turn_reaches_a_session_another_channel_holds(
 
     # Do
     await _parked_sender(multiplex)
-    queued, started = await _tool_results(peer_model, 2)
+    queued, started = await _tool_results(multiplex, peer_model, 2)
 
     # Assert: the queued one waits; the other starts a turn the viewing
     # channel sees, as when Desktop enqueued it.
     assert queued.get("queued") is True, queued
     assert started.get("queued") is False, started
     await multiplex.wait_for_method("5", "turn/started")
-    await _until(lambda: peer_model.received("Go"), "the target's turn on Go")
+    await multiplex.poll(lambda: peer_model.received("Go"), "turn on Go")
     _no_client_peer_requests(multiplex)
 
 
@@ -3058,7 +3183,7 @@ async def test_a_parked_turn_lists_reads_and_archives_other_sessions(
 
     # Do
     sender = await _parked_sender(multiplex)
-    listed, read, archived = await _tool_results(peer_model, 3)
+    listed, read, archived = await _tool_results(multiplex, peer_model, 3)
 
     # Assert
     assert [s["session_id"] for s in listed.get("sessions", [])] == [target], listed
@@ -3102,10 +3227,10 @@ async def test_a_parked_session_stops_when_its_turn_end_never_comes(
 
     # Do
     sender = await _parked_sender(multiplex)
-    await _tool_results(peer_model, 1)
+    await _tool_results(multiplex, peer_model, 1)
 
     # Assert: it does not stay open for an archive that will not come.
-    await _released(_lease(tmp_path, sender), timeout_s=15)
+    await _released(_lease(tmp_path, sender), multiplex)
 
 
 async def _cleared_session(multiplex: _Multiplex, channel: str) -> tuple[str, str]:
@@ -3168,7 +3293,7 @@ async def test_an_id_from_before_a_clear_names_the_conversation_it_started(
 
     # Do
     await _parked_sender(multiplex)
-    listed, read, sent = await _tool_results(peer_model, 3)
+    listed, read, sent = await _tool_results(multiplex, peer_model, 3)
 
     # Assert: only the conversation the clear started is a peer, and the
     # earlier id reaches it.
@@ -3203,7 +3328,7 @@ async def test_a_change_to_a_cleared_session_is_announced_with_its_earlier_ids(
 
     # Do
     await _parked_sender(multiplex)
-    (archived,) = await _tool_results(peer_model, 1)
+    (archived,) = await _tool_results(multiplex, peer_model, 1)
 
     # Assert
     assert [s["session_id"] for s in archived["archived"]] == [after], archived
@@ -3252,7 +3377,7 @@ async def test_a_cleared_session_taken_up_again_is_its_own_again(
 
     # Do
     await _parked_sender(multiplex)
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert: its id names it, not the conversation its clear started.
     assert sent["session_id"] == before, sent
@@ -3324,7 +3449,7 @@ async def test_a_parked_turn_reaches_a_session_another_process_holds(
     # Do
     try:
         await _parked_sender(multiplex)
-        [sent] = await _tool_results(peer_model, 1)
+        [sent] = await _tool_results(multiplex, peer_model, 1)
     finally:
         await other.close()
 
@@ -3365,7 +3490,7 @@ async def test_a_session_another_app_holds_and_that_cannot_be_asked_is_busy(
 
     # Do
     await _parked_sender(multiplex)
-    listed, refused = await _tool_results(peer_model, 2)
+    listed, refused = await _tool_results(multiplex, peer_model, 2)
 
     # Assert: listed as working elsewhere; the send names the holder.
     [summary] = listed["sessions"]
@@ -3394,7 +3519,7 @@ async def test_a_sender_with_no_account_starts_a_turn_in_a_closed_session(
     await multiplex.wait_for_method("3", "turn/completed")
     await _close(multiplex, "3")
     # Closed, not parked: a parked session borrows no sign-in without an account.
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await _released(_lease(tmp_path, target), multiplex)
     peer_model.calls = [
         {
             "name": "send_to_session",
@@ -3419,12 +3544,12 @@ async def test_a_sender_with_no_account_starts_a_turn_in_a_closed_session(
             "message": [{"type": "text", "text": _ORCHESTRATE}],
         },
     )
-    [sent] = await _tool_results(peer_model, 1)
+    [sent] = await _tool_results(multiplex, peer_model, 1)
 
     # Assert: the target opened, ran the turn on its own, then closed.
     assert sent.get("queued") is False, sent
-    await _until(lambda: peer_model.received("Go"), "the target's turn on Go")
-    await _released(_lease(tmp_path, target), timeout_s=15)
+    await multiplex.poll(lambda: peer_model.received("Go"), "turn on Go")
+    await _released(_lease(tmp_path, target), multiplex)
 
 
 @pytest.mark.asyncio
@@ -3462,8 +3587,8 @@ async def test_a_parked_turn_archives_its_own_session_once_it_ends(
 
     # Do: the parked turn asks to archive its own session, then ends.
     sender = await _parked_sender(multiplex)
-    await _tool_results(peer_model, 1)
-    await _released(_lease(tmp_path, sender), timeout_s=15)
+    await _tool_results(multiplex, peer_model, 1)
+    await _released(_lease(tmp_path, sender), multiplex)
 
     # Assert: the server archived it, with no client to ask.
     state = await _stored_state(multiplex, "4", sender)

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use vibe_rs::shared_server::hello::SharedSession;
+use vibe_rs::shared_server::report::now_ms;
 use vibe_rs::shared_server::status::status;
 use vibe_rs::shared_server::stop::{stop, StopOptions, StopTimings};
 
@@ -96,13 +97,41 @@ async fn status_lists_each_server_and_its_sessions() {
 }
 
 #[tokio::test]
+async fn status_lists_the_sessions_of_a_server_draining_after_an_update() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("old", 4040, 0);
+    let answer = json!({"vibeHello": 1, "ok": true, "build": "3.2.0+r.abc", "pid": 4040,
+        "startedAt": 0, "clients": 1, "draining": "install_changed",
+        "sessions": [session("s1", "working")]});
+    let mut out = Vec::new();
+
+    let (shown, _) = tokio::join!(
+        status(&fixture.scope, &mut out),
+        answer_each(fixture.listen("old"), vec![answer], lock)
+    );
+
+    assert!(shown.unwrap());
+    let out = printed(out);
+    assert!(
+        out.contains(
+            ", 1 client, draining after an update: takes no new client, stops once idle\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("  working           s1  Title s1  /work\n"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
 async fn status_says_when_none_runs_or_one_does_not_answer() {
     let fixture = Fixture::new();
     let mut out = Vec::new();
     assert!(status(&fixture.scope, &mut out).await.unwrap());
     assert_eq!(printed(out), "No shared app server is running.\n");
 
-    let closed = fixture.register("closed", 4242, 0);
+    let closed = fixture.register("closed", 4242, now_ms());
     let mut out = Vec::new();
     status(&fixture.scope, &mut out).await.unwrap();
     let out = printed(out);
@@ -112,6 +141,17 @@ async fn status_says_when_none_runs_or_one_does_not_answer() {
     );
     assert!(!out.contains("--force"), "{out}");
     drop(closed);
+
+    let draining = fixture.register("draining", 4141, 0);
+    let mut out = Vec::new();
+    status(&fixture.scope, &mut out).await.unwrap();
+    let out = printed(out);
+    assert!(
+        out.contains("(pid 4141), up ") && out.contains("Its sessions cannot be listed."),
+        "{out}"
+    );
+    assert!(!out.contains("--force"), "{out}");
+    drop(draining);
 
     let _silent = fixture.register("silent", 4343, 0);
     let listener = fixture.listen("silent");
@@ -292,7 +332,7 @@ async fn stop_with_yes_asks_nothing_and_an_idle_server_just_stops() {
 async fn stop_reports_a_refusal_and_a_server_that_does_not_answer() {
     let fixture = Fixture::new();
     let lock = fixture.register("a", 5151, 0);
-    let _silent = fixture.register("b", 4242, 1);
+    let _silent = fixture.register("b", 4242, now_ms());
     let refused =
         json!({"vibeHello": 1, "ok": false, "error": "not_allowed", "reason": "not_vibe_cli"});
 
@@ -417,6 +457,56 @@ async fn stop_says_a_server_whose_check_failed_did_not_stop_and_ends_nothing() {
         out,
         "Shared app server 3.2.0+r.abc (pid 5151) failed while checking this CLI, a bug in the \
          server (see vibe.log), so it did not stop.\n"
+    );
+}
+
+const CHECK_TIMED_OUT: &str = r#"{"vibeHello":1,"ok":false,"error":"check_timed_out"}"#;
+
+#[tokio::test]
+async fn status_says_a_server_whose_check_timed_out_took_too_long_not_a_refusal() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let timed_out: Value = serde_json::from_str(CHECK_TIMED_OUT).unwrap();
+    let mut out = Vec::new();
+
+    let (shown, _) = tokio::join!(
+        status(&fixture.scope, &mut out),
+        answer_each(fixture.listen("a"), vec![timed_out], lock)
+    );
+
+    assert!(shown.unwrap());
+    assert_eq!(
+        printed(out),
+        "Shared app server 3.2.0+r.abc (pid 5151) took too long to check this CLI (see \
+         vibe.log). Try again in a moment.\n"
+    );
+}
+
+#[tokio::test]
+async fn stop_says_a_server_whose_check_timed_out_did_not_stop_and_ends_nothing() {
+    let fixture = Fixture::new();
+    let lock = fixture.register("a", 5151, 0);
+    let timed_out: Value = serde_json::from_str(CHECK_TIMED_OUT).unwrap();
+
+    // It answered: even `--force` leaves it running.
+    let (stopped, out, heard, asked) = run_stop(
+        &fixture,
+        StopOptions {
+            yes: true,
+            force: true,
+        },
+        true,
+        answer_each(fixture.listen("a"), vec![timed_out], lock),
+    )
+    .await;
+
+    assert!(!stopped);
+    assert_eq!(asked, 0);
+    assert_eq!(heard.len(), 1);
+    assert_eq!(
+        out,
+        "Shared app server 3.2.0+r.abc (pid 5151) took too long to check this CLI (see \
+         vibe.log), so it did not stop. Run `vibe stop` again in a moment.\n"
     );
 }
 

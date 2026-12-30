@@ -26,6 +26,8 @@ mod approval_outside_scope;
 mod approval_outside_scope_resize;
 #[path = "units/approval_resolved.rs"]
 mod approval_resolved;
+#[path = "units/approval_shell.rs"]
+mod approval_shell;
 #[path = "units/argument_hint.rs"]
 mod argument_hint;
 #[path = "units/artifacts.rs"]
@@ -188,8 +190,16 @@ mod effect_entry;
 mod effect_output;
 #[path = "units/emacs_line_keys.rs"]
 mod emacs_line_keys;
+#[path = "units/event_loop_reconnect.rs"]
+mod event_loop_reconnect;
+#[path = "units/event_loop_reconnect_watch.rs"]
+mod event_loop_reconnect_watch;
 #[path = "units/execution_control_flags.rs"]
 mod execution_control_flags;
+#[path = "units/export_command.rs"]
+mod export_command;
+#[path = "units/export_history.rs"]
+mod export_history;
 #[path = "units/external_editor.rs"]
 mod external_editor;
 #[path = "units/feedback_echo.rs"]
@@ -200,6 +210,8 @@ mod feedback_support;
 mod fence_copy;
 #[path = "units/file_autocomplete_gate.rs"]
 mod file_autocomplete_gate;
+#[path = "units/file_index_cap.rs"]
+mod file_index_cap;
 #[path = "units/file_index_events.rs"]
 mod file_index_events;
 #[path = "units/file_index_feed.rs"]
@@ -522,6 +534,8 @@ mod question_app_other_bar;
 mod question_app_paste;
 #[path = "units/question_app_prefix_chrome.rs"]
 mod question_app_prefix_chrome;
+#[path = "units/question_app_settled.rs"]
+mod question_app_settled;
 #[path = "units/question_app_space_toggle.rs"]
 mod question_app_space_toggle;
 #[path = "units/question_app_stopped_subagent.rs"]
@@ -678,22 +692,34 @@ mod setup_wire;
 mod shared_server_client;
 #[path = "units/shared_server_commands.rs"]
 mod shared_server_commands;
+#[path = "units/shared_server_env.rs"]
+mod shared_server_env;
 #[path = "units/shared_server_hello.rs"]
 mod shared_server_hello;
 #[path = "units/shared_server_host_ids.rs"]
 mod shared_server_host_ids;
+#[path = "units/shared_server_mode.rs"]
+mod shared_server_mode;
 #[path = "units/shared_server_paths.rs"]
 mod shared_server_paths;
 #[path = "units/shared_server_private_paths.rs"]
 mod shared_server_private_paths;
+#[path = "units/shared_server_reconnect.rs"]
+mod shared_server_reconnect;
+#[path = "units/shared_server_reconnect_drive.rs"]
+mod shared_server_reconnect_drive;
 #[path = "units/shared_server_registry.rs"]
 mod shared_server_registry;
 #[path = "units/shared_server_report.rs"]
 mod shared_server_report;
+#[path = "units/shared_server_spawn_failure.rs"]
+mod shared_server_spawn_failure;
 #[path = "units/shared_server_support.rs"]
 mod shared_server_support;
 #[path = "units/shared_server_windows_client.rs"]
 mod shared_server_windows_client;
+#[path = "units/shell_beside_turn.rs"]
+mod shell_beside_turn;
 #[path = "units/shell_submission.rs"]
 mod shell_submission;
 #[path = "units/shell_syntax.rs"]
@@ -824,6 +850,8 @@ mod trust_folder_margin;
 mod trust_folder_selection;
 #[path = "units/trust_folder_small_terminal.rs"]
 mod trust_folder_small_terminal;
+#[path = "units/turn_tokens.rs"]
+mod turn_tokens;
 #[path = "units/whats_new_dismiss.rs"]
 mod whats_new_dismiss;
 #[path = "units/worktree.rs"]

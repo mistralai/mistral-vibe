@@ -7,7 +7,6 @@ import os
 
 from vibe.core.config import DEFAULT_MISTRAL_API_ENV_KEY, ProviderConfig
 from vibe.core.config._defaults import DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL
-from vibe.core.types import Backend
 from vibe.setup.auth.onboarding_context import resolve_browser_auth_urls
 from vibe.utils.api_keys import ApiKeySource, api_key_sources, env_file_value
 from vibe.utils.keyring import get_api_key_from_keyring
@@ -99,11 +98,12 @@ def targets_default_mistral_console(provider: ProviderConfig) -> bool:
 
 
 def _has_cli_oidc_provider_shape(provider: ProviderConfig) -> bool:
-    """Whether ``provider`` is a first-party Mistral provider using the default
-    API key variable and default Mistral console URLs.
+    """Whether ``provider`` is a first-party Mistral provider using the Mistral
+    connection credential, default API key variable, and default Mistral console
+    URLs.
     """
     if (
-        provider.backend != Backend.MISTRAL
+        not provider.uses_mistral_connection
         or provider.api_key_env_var != DEFAULT_MISTRAL_API_ENV_KEY
         or provider.browser_auth_allow_origin_rewrite
     ):
@@ -259,7 +259,7 @@ def assess_auth_state(
     oidc_session: bool | None = None,
 ) -> AuthState:
     env_key = provider.api_key_env_var
-    if not env_key:
+    if not env_key or provider.uses_credential_command:
         return _auth_state(
             AuthStateKind.AUTH_NOT_REQUIRED, can_use_active_provider=True
         )

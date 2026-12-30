@@ -2,35 +2,44 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::CheckpointContent;
-use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
+use crate::core::wire::message::UnknownFields;
+use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult, ToolResultUnknown};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointProtocolError {
     code: String,
     message: String,
     retryable: bool,
     #[serde(default)]
     details: Value,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointProtocolError {
-    pub(in crate::core::checkpoint::v1) fn capture(error: &ProtocolError) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(
+        error: &ProtocolError,
+        kept: &UnknownFields,
+    ) -> Self {
         Self {
             code: error.code.clone(),
             message: error.message.clone(),
             retryable: error.retryable,
             details: error.details.clone(),
+            unknown: kept.clone(),
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self) -> ProtocolError {
-        ProtocolError {
-            code: self.code,
-            message: self.message,
-            retryable: self.retryable,
-            details: self.details,
-        }
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> (ProtocolError, UnknownFields) {
+        (
+            ProtocolError {
+                code: self.code,
+                message: self.message,
+                retryable: self.retryable,
+                details: self.details,
+            },
+            self.unknown,
+        )
     }
 }
 
@@ -83,7 +92,7 @@ impl<'de> Deserialize<'de> for CheckpointStructuredContent {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub(in crate::core::checkpoint::v1) enum CheckpointToolResult {
     Success {
         #[serde(default)]
@@ -95,6 +104,8 @@ pub(in crate::core::checkpoint::v1) enum CheckpointToolResult {
         structured_content: CheckpointStructuredContent,
         #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<Map<String, Value>>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Failure {
         #[serde(default)]
@@ -107,11 +118,16 @@ pub(in crate::core::checkpoint::v1) enum CheckpointToolResult {
         #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<Map<String, Value>>,
         error: CheckpointProtocolError,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 impl CheckpointToolResult {
-    pub(in crate::core::checkpoint::v1) fn capture(result: &ToolResult) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(
+        result: &ToolResult,
+        kept: &ToolResultUnknown,
+    ) -> Self {
         match result {
             ToolResult::Success {
                 content,
@@ -121,6 +137,7 @@ impl CheckpointToolResult {
                 content: CheckpointContent::capture(content),
                 structured_content: CheckpointStructuredContent::capture(structured_content),
                 meta: meta.clone(),
+                unknown: kept.result.clone(),
             },
             ToolResult::Failure {
                 content,
@@ -131,7 +148,8 @@ impl CheckpointToolResult {
                 content: CheckpointContent::capture(content),
                 structured_content: CheckpointStructuredContent::capture(structured_content),
                 meta: meta.clone(),
-                error: CheckpointProtocolError::capture(error),
+                error: CheckpointProtocolError::capture(error, &kept.error),
+                unknown: kept.result.clone(),
             },
         }
     }
@@ -140,28 +158,45 @@ impl CheckpointToolResult {
     pub(in crate::core::checkpoint::v1) fn restore(
         self,
         container: &str,
-    ) -> Result<ToolResult, String> {
+    ) -> Result<(ToolResult, ToolResultUnknown), String> {
         Ok(match self {
             Self::Success {
                 content,
                 structured_content,
                 meta,
-            } => ToolResult::Success {
-                content: content.restore(container)?,
-                structured_content: structured_content.restore(),
-                meta,
-            },
+                unknown,
+            } => (
+                ToolResult::Success {
+                    content: content.restore(container)?,
+                    structured_content: structured_content.restore(),
+                    meta,
+                },
+                ToolResultUnknown {
+                    result: unknown,
+                    error: UnknownFields::new(),
+                },
+            ),
             Self::Failure {
                 content,
                 structured_content,
                 meta,
                 error,
-            } => ToolResult::Failure {
-                content: content.restore(container)?,
-                structured_content: structured_content.restore(),
-                meta,
-                error: error.restore(),
-            },
+                unknown,
+            } => {
+                let (error, error_unknown) = error.restore();
+                (
+                    ToolResult::Failure {
+                        content: content.restore(container)?,
+                        structured_content: structured_content.restore(),
+                        meta,
+                        error,
+                    },
+                    ToolResultUnknown {
+                        result: unknown,
+                        error: error_unknown,
+                    },
+                )
+            }
         })
     }
 }

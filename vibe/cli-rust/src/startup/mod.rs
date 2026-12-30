@@ -57,15 +57,18 @@ fn entrypoint() -> &'static str {
 }
 
 pub use crate::utils::startup_cache::read_skills;
-pub use attach::{continue_params, nothing_to_continue, resume_params, start_kind};
+pub use attach::{
+    continue_params, nothing_to_continue, resume_params, start_kind, start_session, StartError,
+};
 pub use launch::{
     agent_ready_duration_ms, first_frame_duration_ms, launch_from_env, mark_first_draw,
     resolve_launch, resolve_launch_cwd, StartupRecorder,
 };
 pub use reads::{
     read_ask_confirmation_on_exit, read_collapse_turn_details, read_enable_sticky_prompt,
-    read_enable_user_hints, read_pr_monitoring, read_show_subagent_status_list,
-    read_show_thinking_nodes, read_tokens, read_vim_keybindings, ConfigRead,
+    read_enable_user_hints, read_pr_monitoring, read_sandbox_available,
+    read_show_subagent_status_list, read_show_thinking_nodes, read_tokens, read_vim_keybindings,
+    ConfigRead,
 };
 
 pub enum StartupEvent {
@@ -100,7 +103,7 @@ pub enum Attach {
 
 /// What the handshake hands the UI once the startup RPCs settle.
 pub struct Ready {
-    /// Authoritative first-frame values from `runtime/read`, also re-cached to disk.
+    /// Authoritative first-frame values from `runtime/read`; their settings are re-cached to disk.
     pub startup_cache: StartupConfig,
     /// The live `config/read` values; never cached, unlike `startup_cache`.
     pub config: ConfigRead,

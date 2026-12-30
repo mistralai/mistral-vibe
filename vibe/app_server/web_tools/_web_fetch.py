@@ -5,31 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 import ssl
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin
 import zlib
 
-import brotli
-import httpx2
-
 from vibe import __version__
-from vibe.app_server.web_tools._html import (
-    decode_bytes,
-    format_text_body,
-    html_to_markdown,
-    is_binary_media_type,
-    is_html_media_type,
-    parse_media_type,
-    sniff_binary_type,
-    sniff_full_body_binary,
-    wrap_untrusted_web_content,
-)
-from vibe.app_server.web_tools._ssrf import (
-    DnsResolver,
-    PinnedWebFetchTransport,
-    SSRFError,
-    resolve_and_validate_host,
-)
 from vibe.core.tools.builtins.web_fetch import (
     ValidatedUrl,
     WebFetchArgs,
@@ -40,7 +20,12 @@ from vibe.core.tools.builtins.web_fetch import (
     parse_and_validate_url,
     parse_web_fetch_config,
 )
-from vibe.utils.http import VibeAsyncHTTPClient
+
+if TYPE_CHECKING:
+    import httpx2
+
+    from vibe.app_server.web_tools._ssrf import DnsResolver, PinnedWebFetchTransport
+    from vibe.utils.http import VibeAsyncHTTPClient
 
 WEB_FETCH_TOOL_NAME = "web_fetch"
 
@@ -102,6 +87,8 @@ def _should_attempt_https_upgrade(
 
 
 def _upgrade_url_to_https(url: str) -> str:
+    import httpx2
+
     return str(httpx2.URL(url).copy_with(scheme="https", port=None))
 
 
@@ -169,6 +156,8 @@ class _BoundedBodyBuffer:
         return bytes(self._body)
 
     def _check_binary(self, *, partial: bool) -> None:
+        from vibe.app_server.web_tools._html import sniff_binary_type
+
         binary_mime = sniff_binary_type(
             bytes(self._body), charset=self._declared_charset
         )
@@ -186,6 +175,8 @@ def _create_decompressor(encoding: str) -> tuple[str, Any]:
     if encoding in {"gzip", "x-gzip", "deflate"}:
         return "zlib", zlib.decompressobj(_ZLIB_ANY_HEADER)
     if encoding == "br":
+        import brotli
+
         return "brotli", brotli.Decompressor()
     raise WebFetchError(
         f"Unsupported Content-Encoding {encoding!r}; expected identity, gzip, or br."
@@ -219,6 +210,8 @@ async def _read_bounded_body(
     response: httpx2.Response, *, max_download_bytes: int, declared_charset: str | None
 ) -> bytes:
     """Stream response bytes with bounded decompression, wire cap, and early binary sniffing."""
+    import brotli
+
     encoding = response.headers.get("content-encoding", "identity").strip().lower()
     mode, decoder = _create_decompressor(encoding)
     buf = _BoundedBodyBuffer(
@@ -287,6 +280,8 @@ def _parse_redirect(
         raise WebFetchError(f"Redirect target rejected: {error}") from error
 
     if not _is_auto_follow_redirect(current, target):
+        from vibe.app_server.web_tools._html import wrap_untrusted_web_content
+
         notice = (
             f"Redirected to a different origin ({target.url}). "
             "Cross-origin redirects are not followed automatically; "
@@ -308,6 +303,14 @@ def _parse_redirect(
 def _decode_and_render_sync(
     raw_bytes: bytes, *, url: str, media_type: str, declared_charset: str | None
 ) -> tuple[str, str]:
+    from vibe.app_server.web_tools._html import (
+        decode_bytes,
+        format_text_body,
+        html_to_markdown,
+        is_html_media_type,
+        sniff_full_body_binary,
+    )
+
     if raw_bytes:
         binary_mime = sniff_full_body_binary(raw_bytes, charset=declared_charset)
         if binary_mime is not None:
@@ -327,6 +330,8 @@ def _decode_and_render_sync(
 async def _render_fetched_body(
     raw_bytes: bytes, *, url: str, media_type: str, declared_charset: str | None
 ) -> WebFetchResult:
+    from vibe.app_server.web_tools._html import wrap_untrusted_web_content
+
     try:
         async with asyncio.timeout(_HTML_PARSE_TIMEOUT_S):
             body, output_type = await asyncio.to_thread(
@@ -350,6 +355,8 @@ async def _render_fetched_body(
 def _validate_response_headers(
     response: httpx2.Response, *, config: WebFetchConfig
 ) -> str:
+    from vibe.app_server.web_tools._html import is_binary_media_type, parse_media_type
+
     if response.status_code >= _HTTP_ERROR_MIN:
         raise WebFetchError(_format_http_error(response.status_code))
     content_length = _parse_content_length(response.headers)
@@ -376,6 +383,10 @@ async def _fetch_with_redirects(
     dns_resolver: DnsResolver | None,
     allow_initial_fallback: bool = False,
 ) -> WebFetchResult:
+    import httpx2
+
+    from vibe.app_server.web_tools._ssrf import resolve_and_validate_host
+
     current = initial_validated
     headers = _request_headers()
 
@@ -453,6 +464,11 @@ async def run_web_fetch(
     http_transport: httpx2.AsyncBaseTransport | None = None,
 ) -> WebFetchResult:
     """Execute a hardened local HTTP(S) fetch with SSRF protection and DNS pinning."""
+    import httpx2
+
+    from vibe.app_server.web_tools._ssrf import PinnedWebFetchTransport, SSRFError
+    from vibe.utils.http import VibeAsyncHTTPClient
+
     try:
         validated = parse_and_validate_url(args.url, allowed_ports=config.allowed_ports)
     except ValueError as error:

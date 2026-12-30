@@ -85,6 +85,7 @@ _TOOL_GRANT_SUBJECTS_BY_KIND: Mapping[ToolEffectKind, str] = {
 _TOOL_GRANT_SUBJECTS_BY_NAME: Mapping[str, str] = {
     "vibe.web_search": "web search",
     "web_search": "web search",
+    "bash": "bash",
 }
 
 

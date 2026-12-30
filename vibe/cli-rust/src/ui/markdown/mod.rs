@@ -14,6 +14,7 @@ mod parse_list;
 mod parse_table;
 mod plain;
 mod render;
+mod spans;
 mod table;
 mod table_layout;
 #[cfg(test)]

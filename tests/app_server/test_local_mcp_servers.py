@@ -4,7 +4,7 @@ starts a server: the servers' state comes from a snapshot the test makes.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -58,6 +58,8 @@ def _project(
     *servers: MCPServer | tuple[MCPServer, LocalMCPServerOrigin, str | None],
     snapshot: MCPRouteSnapshot | None = None,
     waited: bool = False,
+    enabled_tools: Sequence[str] = (),
+    disabled_tools: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     entries: list[tuple[MCPServer, LocalMCPServerOrigin, str | None]] = [
         server if isinstance(server, tuple) else (server, "user", None)
@@ -65,7 +67,13 @@ def _project(
     ]
     return [
         server.model_dump(mode="json", by_alias=True)
-        for server in project_local_mcp_servers(entries, snapshot, waited=waited)
+        for server in project_local_mcp_servers(
+            entries,
+            snapshot,
+            waited=waited,
+            enabled_tools=enabled_tools,
+            disabled_tools=disabled_tools,
+        )
     ]
 
 
@@ -463,3 +471,53 @@ async def test_a_list_with_nothing_to_run_stops_the_servers_it_ran(
     await client.request("mcp_local/servers/list", {"wait": True})
 
     assert dropped == ["dropped"]
+
+
+@pytest.mark.parametrize(
+    ("enabled_tools", "disabled_tools", "waited", "seen"),
+    [
+        (["clientsrv_*"], [], False, None),
+        (["clientsrv_*"], [], True, MCPSourceState(name="docs", status="disabled")),
+        ([], ["docs_*"], True, MCPSourceState(name="docs", status="disabled")),
+        (["clientsrv_*"], [], False, MCPSourceState(name="docs", status="connected")),
+    ],
+)
+def test_a_filter_excluded_server_is_projected_as_disabled_not_starting(
+    enabled_tools: list[str],
+    disabled_tools: list[str],
+    waited: bool,
+    seen: MCPSourceState | None,
+) -> None:
+    [listed] = _project(
+        _stdio("docs"),
+        snapshot=None if seen is None else _snapshot(seen),
+        waited=waited,
+        enabled_tools=enabled_tools,
+        disabled_tools=disabled_tools,
+    )
+
+    assert (listed["status"], listed["error"]) == ("disabled", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("ready_servers")
+async def test_waited_list_reports_filter_excluded_server_as_disabled(
+    client: AppServerClient, config_dir: Path
+) -> None:
+    _write_user_config(
+        config_dir,
+        enabled_tools=["clientsrv_*"],
+        mcp_servers=[{**SERVER, "name": "usersrv"}, {**SERVER, "name": "clientsrv"}],
+    )
+
+    before_wait = await client.request("mcp_local/servers/list", {})
+    after_wait = await client.request("mcp_local/servers/list", {"wait": True})
+
+    assert [
+        (server["name"], server["status"], server["error"])
+        for server in before_wait["servers"]
+    ] == [("usersrv", "disabled", None), ("clientsrv", "starting", None)]
+    assert [
+        (server["name"], server["status"], server["error"])
+        for server in after_wait["servers"]
+    ] == [("usersrv", "disabled", None), ("clientsrv", "connected", None)]

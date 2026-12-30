@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import replace
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mistralai_vibe_local_harness.session_protocol import (
     SessionReadParams as HarnessSessionReadParams,
@@ -21,6 +21,9 @@ from mistralai_vibe_local_harness.session_protocol import (
 from mistralai_vibe_local_harness.vibe import (
     HarnessReplayDivergenceError,
     HarnessSessionListItem,
+)
+from mistralai_vibe_local_harness.vibe._hook_config import (
+    CompiledHooks as LocalCompiledHooks,
 )
 from mistralai_vibe_local_harness.vibe._projection import with_session_preview
 from mistralai_vibe_local_harness.vibe._recovery_attempts import recovery_exhausted
@@ -94,13 +97,14 @@ class LocalRuntimeHost:
         context = request.context
         if prepare_context:
             context = await self._prepare_context(context, True) or context
+        local_hooks = cast(LocalCompiledHooks, context.hooks)
         session = await harness_call(
             self.host.start(
                 HarnessSessionStartParams(history_limit=request.history_limit),
                 cwd=request.cwd,
                 ephemeral=True,
-                hook_bindings=context.hooks.bindings,
-                hook_handlers=context.hooks.handlers,
+                hook_bindings=local_hooks.bindings,
+                hook_handlers=local_hooks.handlers,
                 plugin_lock=request.plugin_lock,
                 started_by_session_id=request.started_by_session_id,
                 session_id=request.session_id,
@@ -125,14 +129,15 @@ class LocalRuntimeHost:
         self, source_id: str, request: OpenRequest, *, entry_id: str | None
     ) -> tuple[OpenedSession, UnifiedRuntimeDerivation]:
         context, derivation = request.context, request.derivation
+        local_hooks = cast(LocalCompiledHooks, context.hooks)
         result = await harness_call(
             self.host.fork(
                 source_id,
                 entry_id=entry_id,
                 history_limit=request.history_limit,
                 session_config=derivation.session_config,
-                hook_bindings=context.hooks.bindings,
-                hook_handlers=context.hooks.handlers,
+                hook_bindings=local_hooks.bindings,
+                hook_handlers=local_hooks.handlers,
             )
         )
         if (fork_local := result.session.adapter_config) is not None:
@@ -165,11 +170,12 @@ class LocalRuntimeHost:
         async def resume(
             context: UnifiedSessionContext,
         ) -> UnifiedHarnessSessionBackend:
+            local_hooks = cast(LocalCompiledHooks, context.hooks)
             return await self.host.resume(
                 session_id,
                 history_limit=request.history_limit,
-                hook_bindings=context.hooks.bindings,
-                hook_handlers=context.hooks.handlers,
+                hook_bindings=local_hooks.bindings,
+                hook_handlers=local_hooks.handlers,
                 owner=self._client_owner(),
                 interrupt_left_turn=request.interrupt_left_turn,
                 interrupt_unrecoverable_left_turn=(
@@ -412,9 +418,10 @@ def _verify_local_resume_client_hooks(
     """Refuse local resume when registered client hooks differ from saved active bindings."""
     if not has_active_work:
         return
+    local_hooks = cast(LocalCompiledHooks, context.hooks)
     requested_client_bindings = [
         (binding.id, binding.point, binding.selector)
-        for binding in context.hooks.bindings
+        for binding in local_hooks.bindings
         if binding.id.startswith("client:")
     ]
     persisted_client_bindings = [

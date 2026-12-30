@@ -15,6 +15,7 @@ use crate::session_exit;
 use crate::startup::StartupEvent;
 use crate::voice::VoiceEvent;
 
+mod arms;
 mod deadlines;
 mod external_editor;
 mod handoff;
@@ -24,6 +25,7 @@ pub(crate) mod keys;
 pub use keys::{handle_resize, route_key};
 pub mod notifications;
 mod paste;
+pub mod reconnect;
 #[doc(hidden)]
 pub use paste::route as route_paste;
 mod steady;

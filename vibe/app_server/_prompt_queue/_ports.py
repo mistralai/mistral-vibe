@@ -116,7 +116,7 @@ class QueueHost(Protocol):
         """
         ...
 
-    async def wait_until_clients_saw_turn_end(self) -> None:
+    async def flush_client_events(self) -> None:
         """Until every subscribed client received the events published so far."""
         ...
 

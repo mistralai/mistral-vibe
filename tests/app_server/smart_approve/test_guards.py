@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from pydantic import JsonValue
@@ -149,7 +150,7 @@ def test_a_powershell_line_the_rules_allow_is_still_held_for_an_outside_write() 
 
 def test_a_write_the_runtime_resolved_to_a_protected_file_is_guarded() -> None:
     guard = guard_of(
-        _write("notes.toml"), _rules(), resolved_path="/work/.vibe/hooks.toml"
+        replace(_write("notes.toml"), resolved_path="/work/.vibe/hooks.toml"), _rules()
     )
 
     assert guard == Guard(_HOOKS)
@@ -157,7 +158,8 @@ def test_a_write_the_runtime_resolved_to_a_protected_file_is_guarded() -> None:
 
 def test_a_resolved_path_does_not_guard_a_shell_line() -> None:
     assert (
-        guard_of(_bash("ls"), _rules(), resolved_path="/work/.vibe/hooks.toml") is None
+        guard_of(replace(_bash("ls"), resolved_path="/work/.vibe/hooks.toml"), _rules())
+        is None
     )
 
 
@@ -175,7 +177,7 @@ def test_a_resolved_path_does_not_guard_a_shell_line() -> None:
 def test_a_protected_write_may_never_be_remembered(
     call: GatedCall, resolved_path: str | None
 ) -> None:
-    guard = guard_of(call, _rules(), resolved_path=resolved_path)
+    guard = guard_of(replace(call, resolved_path=resolved_path), _rules())
 
     assert guard is not None
     assert not guard.can_remember

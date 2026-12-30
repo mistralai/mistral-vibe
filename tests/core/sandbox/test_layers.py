@@ -122,12 +122,12 @@ async def test_a_user_rule_cannot_reopen_a_file_under_an_admin_blocked_folder(
 
 
 @pytest.mark.asyncio
-async def test_any_layer_can_unlock_the_project_git_dir(config_dir: Path) -> None:
+async def test_a_user_rule_cannot_unlock_the_project_git_dir(config_dir: Path) -> None:
     _write_user_config(config_dir, _rules({".git": "read-write"}))
 
     policy = _policy(await _orchestrator())
 
-    assert access(policy, REPO / ".git" / "config") is READ_WRITE
+    assert access(policy, REPO / ".git" / "config") is READ
 
 
 @pytest.mark.asyncio

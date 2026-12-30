@@ -1,4 +1,6 @@
-//! Where a `callback/call` is answered, and the `callback/result` outputs.
+//! Where a `callback/call` is answered, the `callback/result` outputs, and which callbacks settled.
+
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +42,72 @@ impl CallbackAddress {
             "result": {"callbackId": self.callback_id, "output": output},
         }))
     }
+}
+
+/// A history entry the server no longer holds open, read as a callback that settled.
+pub struct SettledCallback<'a> {
+    pub callback_id: &'a str,
+    /// Its `state`, absent when only `generationStatus` says it settled.
+    pub state: Option<&'a Value>,
+    status: Option<&'a str>,
+}
+
+impl<'a> SettledCallback<'a> {
+    /// Read an added or stored `entry`, else the `history/entryUpdated` `params` patch.
+    pub fn read(entry: Option<&'a Value>, params: &'a Value) -> Option<Self> {
+        let callback_id = entry
+            .and_then(|value| value.get("callbackId"))
+            .and_then(Value::as_str)
+            .or_else(|| params.get("entryId").and_then(Value::as_str))?;
+        let state = entry
+            .and_then(|value| value.get("state"))
+            .or_else(|| patch_value(params, "/state"));
+        // A diffed patch replaces the status alone.
+        let status = state
+            .and_then(|value| value.get("status"))
+            .or_else(|| patch_value(params, "/state/status"))
+            .and_then(Value::as_str);
+        let completed = entry
+            .and_then(|value| value.get("generationStatus"))
+            .and_then(Value::as_str)
+            == Some("completed")
+            || patch_value(params, "/generationStatus").and_then(Value::as_str)
+                == Some("completed")
+            || status.is_some_and(|status| status != "open");
+        completed.then_some(Self {
+            callback_id,
+            state,
+            status,
+        })
+    }
+
+    /// `answered`, `cancelled` or `expired`, when the state or the patch says.
+    pub fn status(&self) -> Option<&'a str> {
+        self.status
+    }
+}
+
+/// The ids of a snapshot's `activeCallbacks` that are still open.
+pub fn open_callback_ids(active_callbacks: &[Value]) -> HashSet<&str> {
+    active_callbacks
+        .iter()
+        .filter(|cb| {
+            cb.pointer("/state/status")
+                .and_then(Value::as_str)
+                .is_none_or(|status| status == "open")
+        })
+        .filter_map(|cb| {
+            cb.get("callbackId")
+                .or_else(|| cb.get("id"))
+                .and_then(Value::as_str)
+        })
+        .collect()
+}
+
+fn patch_value<'a>(params: &'a Value, path: &str) -> Option<&'a Value> {
+    params.get("patch")?.as_array()?.iter().find_map(|op| {
+        (op.get("path").and_then(Value::as_str) == Some(path)).then(|| op.get("value"))?
+    })
 }
 
 /// A `callback/result` output, one variant per advertised callback kind.

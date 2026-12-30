@@ -8,8 +8,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 pub const HELLO_VERSION: u32 = 1;
 /// How long a client waits for the server's answer before it treats the server as not answering.
 /// The protocol reference asks for longer than the server's access checks plus its session
-/// reads: 5 s before the hello, 5 s for the intent, then about 2 s to read the sessions. That is
-/// 12 s at worst, so the client waits 3 s more.
+/// reads: 5 s before the hello, 5 s for the intent, each with the 0.1 s the server gives a late
+/// answer, then about 2 s to read the sessions. The client sends its hello as it connects, so the
+/// server's 5 s for reading it never adds up. That is 12.2 s at worst, so the client waits 2.8 s
+/// more.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest answer line read: a `status` lists every open session.
 const MAX_ANSWER_BYTES: u64 = 8 * 1024 * 1024;
@@ -19,6 +21,9 @@ pub const OVERLOADED: &str = "overloaded";
 /// The hello error of a server whose access check failed, a bug in the server. It says nothing
 /// about the peer, and its log says why.
 pub const CHECK_FAILED: &str = "check_failed";
+/// The hello error of a server whose access check itself did not end in time, as when an OS read
+/// hangs. It says nothing about the peer either.
+pub const CHECK_TIMED_OUT: &str = "check_timed_out";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,8 +84,8 @@ pub struct SharedSession {
 pub struct HelloAnswer {
     pub vibe_hello: u32,
     pub ok: bool,
-    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `check_failed`, `busy`, or a
-    /// later one.
+    /// `bad_hello`, `build_mismatch`, `not_allowed`, `overloaded`, `check_failed`,
+    /// `check_timed_out`, `busy`, or a later one.
     #[serde(default)]
     pub error: Option<String>,
     /// Why `not_allowed`.
@@ -102,6 +107,10 @@ pub struct HelloAnswer {
     pub sessions: Vec<SharedSession>,
     #[serde(default)]
     pub stopping: bool,
+    /// `status` only: why the server no longer takes connections (`install_changed` after an
+    /// update, or a later reason); absent while it does.
+    #[serde(default)]
+    pub draining: Option<String>,
 }
 
 /// Why no answer came: the server is not answering.

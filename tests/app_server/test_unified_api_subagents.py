@@ -1683,56 +1683,65 @@ async def test_reused_child_program_without_capture_does_not_inherit_old_model(
         for a in runtime._replayed_transition.next.directives
         if getattr(a, "action", None) is not None and a.action.type == "llm_call"
     )
-    runtime._pending_tool_models[(pending.turn_id, "program")] = "old-model-A"
-    runtime._active_tool_models[(pending.turn_id, "program")] = "old-model-A"
-    runtime._completion_models.pop(pending.action_id, None)
-    event = model_answer(
-        pending,
-        [
-            RustCompletionResultToolCallPart(
-                id="program",
-                name="run_typescript",
-                arguments_json=json.dumps({
-                    "code": "async function main() { return await tools.file_system.read_file({path: 'missing.txt'}); }"
-                }),
-            )
-        ],
-        finish_reason="tool_call",
-    )
-    before = len(telemetry_events)
+    # The child's own driver records this call's model when it sends the call, then waits
+    # in the held model. Wait for that record, so it is not written again after the pop
+    # below. The held call is released at the end, as the root's close waits on it.
+    held_model = cast(_RootSpawnsHeldChild, _local_actions.execute_completion)
+    while pending.action_id not in runtime._completion_models:
+        await asyncio.sleep(0.01)
+    try:
+        runtime._pending_tool_models[(pending.turn_id, "program")] = "old-model-A"
+        runtime._active_tool_models[(pending.turn_id, "program")] = "old-model-A"
+        runtime._completion_models.pop(pending.action_id, None)
+        event = model_answer(
+            pending,
+            [
+                RustCompletionResultToolCallPart(
+                    id="program",
+                    name="run_typescript",
+                    arguments_json=json.dumps({
+                        "code": "async function main() { return await tools.file_system.read_file({path: 'missing.txt'}); }"
+                    }),
+                )
+            ],
+            finish_reason="tool_call",
+        )
+        before = len(telemetry_events)
 
-    async with runtime._lock:
-        transition = await runtime._apply_core_input(event)
-    assert (pending.turn_id, "program") not in runtime._pending_tool_models
-    assert (pending.turn_id, "program") not in runtime._active_tool_models
+        async with runtime._lock:
+            transition = await runtime._apply_core_input(event)
+        assert (pending.turn_id, "program") not in runtime._pending_tool_models
+        assert (pending.turn_id, "program") not in runtime._active_tool_models
 
-    async def answer(action: Any, *args: Any, **kwargs: Any) -> Any:
-        return model_answer(action, [RustTextContentBlock(text="done")])
+        async def answer(action: Any, *args: Any, **kwargs: Any) -> Any:
+            return model_answer(action, [RustTextContentBlock(text="done")])
 
-    monkeypatch.setattr(_local_actions, "execute_completion", answer)
-    await runtime.drive_transition(transition)
-    read, extensions = await api._read(child_id, 100)
-    state.reset(read, extensions)
-    entries = state.history_projection.raw_entries
-    fresh_tools = [
-        tool
-        for entry in entries
-        if (tool := _terminal_tool_effect(entry)) is not None
-        and tool.effect_id not in recorded
-    ]
-    api._record_child_telemetry(state, entries)
-    await _flush_child_telemetry(root.adapter)
+        monkeypatch.setattr(_local_actions, "execute_completion", answer)
+        await runtime.drive_transition(transition)
+        read, extensions = await api._read(child_id, 100)
+        state.reset(read, extensions)
+        entries = state.history_projection.raw_entries
+        fresh_tools = [
+            tool
+            for entry in entries
+            if (tool := _terminal_tool_effect(entry)) is not None
+            and tool.effect_id not in recorded
+        ]
+        api._record_child_telemetry(state, entries)
+        await _flush_child_telemetry(root.adapter)
 
-    assert [tool.tool_name for tool in fresh_tools] == ["read_file"]
-    assert {tool.effect_id for tool in fresh_tools} <= api._child_telemetry[
-        child_id
-    ].recorded
-    assert not [
-        e
-        for e in telemetry_events[before:]
-        if e["event_name"] == "vibe.tool_call_finished"
-        and e["properties"].get("session_id") == child_id
-    ]
+        assert [tool.tool_name for tool in fresh_tools] == ["read_file"]
+        assert {tool.effect_id for tool in fresh_tools} <= api._child_telemetry[
+            child_id
+        ].recorded
+        assert not [
+            e
+            for e in telemetry_events[before:]
+            if e["event_name"] == "vibe.tool_call_finished"
+            and e["properties"].get("session_id") == child_id
+        ]
+    finally:
+        held_model.release.set()
 
 
 @pytest.mark.asyncio

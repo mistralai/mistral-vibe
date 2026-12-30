@@ -11,10 +11,11 @@ import math
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._http_transport import checked_egress_proxy_url
 from mistralai_vibe_local_harness.vibe._mcp_before_call import BeforeCallStep
 from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
@@ -188,6 +189,16 @@ class MCPRemoteToolDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class MCPToolListing:
+    """The tools and the start of the stdio request that read them, shared
+    by every waiter even when the list cannot be saved to disk.
+    """
+
+    descriptors: tuple[MCPRemoteToolDescriptor, ...]
+    started: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
 class MCPDescriptorCachePolicy:
     ttl_s: float = 86_400.0
     # A cached-only open still routes descriptors this old, and leaves them
@@ -218,6 +229,9 @@ class MCPHTTPTransportPolicy:
     pre_call_max_retries: int = 3
     pre_call_retry_base_delay_s: float = 0.25
     pre_call_retry_max_delay_s: float = 2.0
+    # Every request goes through this proxy, whatever the proxy environment says;
+    # None routes by the environment.
+    egress_proxy_url: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         base, cap = self.pre_call_retry_base_delay_s, self.pre_call_retry_max_delay_s
@@ -236,6 +250,8 @@ class MCPHTTPTransportPolicy:
                 "pre_call_retry_max_delay_s must be finite and at least "
                 "pre_call_retry_base_delay_s"
             )
+        if self.egress_proxy_url is not None:
+            checked_egress_proxy_url(self.egress_proxy_url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +262,8 @@ class McpStdioPoolPolicy:
     crash_backoff_max_s: float = 30.0
     circuit_reset_seconds: float = 60.0
     shutdown_timeout_s: float = 5.0
+    # Cooldowns and tool changes remembered after the last lease is released.
+    max_released_states: int = 512
 
     def __post_init__(self) -> None:
         if self.idle_ttl_seconds is not None and not (
@@ -254,6 +272,12 @@ class McpStdioPoolPolicy:
             raise ValueError(
                 "idle_ttl_seconds must be None or a positive finite number"
             )
+        if (
+            isinstance(self.max_released_states, bool)
+            or not isinstance(self.max_released_states, int)
+            or self.max_released_states < 1
+        ):
+            raise ValueError("max_released_states must be a positive integer")
         if self.max_consecutive_crashes < 1:
             raise ValueError("max_consecutive_crashes must be at least 1")
         if not (
@@ -430,8 +454,18 @@ class MCPCommandNotFound(MCPRuntimeFailure):
 
 
 class MCPTransportDisconnected(MCPRuntimeFailure):
-    def __init__(self, message: str) -> None:
-        super().__init__("mcp_transport_disconnected", message, retryable=True)
+    """The connection to the server ended.
+
+    ``retryable`` unless the caller says otherwise: the stdio pool does, for a
+    request that may have reached its process, as the tool may have run.
+    """
+
+    def __init__(
+        self, message: str, *, retryable: bool = True, retry_after_s: int | None = None
+    ) -> None:
+        # When the server can be tried again, if known.
+        self.retry_after_s = retry_after_s
+        super().__init__("mcp_transport_disconnected", message, retryable=retryable)
 
 
 class MCPHTTPStatusFailure(MCPRuntimeFailure):
@@ -453,6 +487,32 @@ class MCPClientConnection(Protocol):
     async def read_resource(self, uri: str, *, timeout_s: float) -> JsonObject: ...
 
     async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class MCPWatchedConnection(MCPClientConnection, Protocol):
+    """A connection that reports, on its own, that its server ended it or
+    changed its tools.
+    """
+
+    @property
+    def lost(self) -> bool:
+        """Whether the server ended the connection, its process having exited:
+        no request reaches it any more. False after the connection's own
+        ``aclose``.
+        """
+        ...
+
+    def observe(
+        self, *, on_lost: Callable[[], None], on_tools_changed: Callable[[], None]
+    ) -> None:
+        """Call ``on_lost`` once the server ends the connection, never for the
+        connection's own ``aclose``, and ``on_tools_changed`` each time the
+        server says its tools changed.
+
+        Either may already have happened: it is reported at once.
+        """
+        ...
 
 
 type MCPSamplingCallback = Callable[[object, object], Awaitable[object]]
@@ -529,9 +589,11 @@ __all__ = [
     "MCPToolDescriptor",
     "MCPToolFilter",
     "MCPToolGroup",
+    "MCPToolListing",
     "MCPToolRoute",
     "MCPTransportDisconnected",
     "MCPTransportFactory",
+    "MCPWatchedConnection",
     "McpStdioPoolPolicy",
     "ResolvedMCPCatalog",
     "ResolvedMCPServerConfig",

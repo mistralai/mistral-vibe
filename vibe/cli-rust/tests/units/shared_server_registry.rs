@@ -160,9 +160,10 @@ fn only_a_lock_that_is_ones_own_can_vouch_for_a_signal() {
 
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
-        let reason = signal_lock_state(std::path::Path::new("/etc/x.lock")).unwrap_err();
+        // `/`, root's and never a link (`/etc` is one on macOS).
+        let reason = signal_lock_state(std::path::Path::new("/x.lock")).unwrap_err();
         assert!(
-            reason.starts_with("its registry /etc belongs to another user"),
+            reason.starts_with("its registry /: it belongs to another user"),
             "{reason}"
         );
     }
@@ -179,4 +180,206 @@ fn a_symlinked_lock_is_not_followed() {
     let link = dir.path().join("link.lock");
     std::os::unix::fs::symlink(&own, &link).unwrap();
     assert!(matches!(lock_state(&link), LockState::Unknown(_)));
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_others_may_only_enter_is_made_owner_only_and_listed() {
+    // As builds before the check left it.
+    let fixture = Fixture::new();
+    set_mode(&fixture.scope.registry, 0o755);
+    let _live = fixture.register("live", 20, 0);
+
+    let registry = shared_servers(&fixture.scope.registry, &fixture.scope.host).unwrap();
+
+    assert_eq!(registry.servers.len(), 1);
+    assert_eq!(mode(&fixture.scope.registry), 0o700);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_others_may_write_in_is_refused_and_left_as_it_is() {
+    let fixture = Fixture::new();
+    set_mode(&fixture.scope.registry, 0o777);
+    let _planted = fixture.register("planted", 20, 0);
+
+    let error = shared_servers(&fixture.scope.registry, &fixture.scope.host).unwrap_err();
+
+    assert!(
+        error.to_string().contains("others may have written in it"),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .ends_with("Remove it; Vibe makes a new one when it restarts"),
+        "{error}"
+    );
+    assert_eq!(mode(&fixture.scope.registry), 0o777);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_that_is_a_link_is_refused() {
+    let fixture = Fixture::new();
+    let _planted = fixture.register("planted", 20, 0);
+    let elsewhere = fixture.dir.path().join("elsewhere");
+    std::fs::rename(&fixture.scope.registry, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &fixture.scope.registry).unwrap();
+
+    let error = shared_servers(&fixture.scope.registry, &fixture.scope.host).unwrap_err();
+
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_registry_of_another_user_is_refused() {
+    use vibe_rs::shared_server::registry::{check_registry_dir, REGISTRY_FIX};
+
+    let fixture = Fixture::new();
+    set_mode(&fixture.scope.registry, 0o700);
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+
+    let error = check_registry_dir(&fixture.scope.registry, euid + 1).unwrap_err();
+
+    assert!(
+        error.to_string().contains("it belongs to another user"),
+        "{error}"
+    );
+    assert!(error.to_string().ends_with(REGISTRY_FIX), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_in_a_registry_others_may_write_in_or_a_linked_one_vouches_for_nothing() {
+    // The same check as the listing's, so a registry refused there never vouches for a signal.
+    use vibe_rs::shared_server::terminate::signal_lock_state;
+
+    let fixture = Fixture::new();
+    let _held = fixture.register("live", 20, 0);
+    let lock = fixture.scope.registry.join("live.lock");
+    set_mode(&fixture.scope.registry, 0o777);
+    let reason = signal_lock_state(&lock).unwrap_err();
+    assert!(
+        reason.ends_with("others may have written in it"),
+        "{reason}"
+    );
+
+    set_mode(&fixture.scope.registry, 0o700);
+    let elsewhere = fixture.dir.path().join("elsewhere");
+    std::fs::rename(&fixture.scope.registry, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &fixture.scope.registry).unwrap();
+    let reason = signal_lock_state(&lock).unwrap_err();
+    assert!(reason.ends_with("it is a symbolic link"), "{reason}");
+}
+
+#[test]
+fn a_registration_whose_file_is_not_the_users_is_not_trusted() {
+    // Windows, where the registry directory is not checked: a registration someone else put
+    // there names no server, and counts as one that cannot be read while its lock is held.
+    use vibe_rs::shared_server::registry::shared_servers_owned;
+
+    let fixture = Fixture::new();
+    let _live = fixture.register("live", 20, 0);
+    let _planted = fixture.register("planted", 30, 0);
+    let planted = fixture.scope.registry.join("planted.json");
+    let owned = |path: &std::path::Path| {
+        if path == planted {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "it belongs to S-1-5-21-2, not to S-1-5-21-1: remove it",
+            ));
+        }
+        Ok(())
+    };
+
+    let registry =
+        shared_servers_owned(&fixture.scope.registry, &fixture.scope.host, &owned).unwrap();
+
+    let pids: Vec<u32> = registry.servers.iter().map(|entry| entry.pid).collect();
+    assert_eq!(pids, [20]);
+    assert_eq!(registry.unreadable.len(), 1);
+    assert_eq!(registry.unreadable[0].path, planted);
+}
+
+#[test]
+fn only_shared_servers_registrations_go_through_the_owner_check() {
+    // Desktop's, a multiplexed server's, or another machine's registration is skipped, as
+    // before, not reported as one that cannot be read.
+    use std::cell::RefCell;
+    use vibe_rs::shared_server::registry::shared_servers_owned;
+
+    let fixture = Fixture::new();
+    let _live = fixture.register("live", 20, 0);
+    let _desktop = fixture.write(
+        "desktop",
+        &json!({"process_id": 50, "port": 1, "token": "t", "role": "desktop",
+            "machineId": "M", "bootId": "B"}),
+    );
+    let _plain = fixture.write("plain", &json!({"process_id": 60, "port": 1, "token": "t"}));
+    let _other_machine = fixture.write(
+        "machine",
+        &json!({"process_id": 70, "port": 1, "token": "t", "role": "cli-shared",
+            "endpoint": "/x.sock", "startedAt": 1, "machineId": "OTHER", "bootId": "B"}),
+    );
+    let asked = RefCell::new(Vec::new());
+    let owned = |path: &std::path::Path| {
+        asked.borrow_mut().push(path.to_path_buf());
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "it belongs to S-1-5-21-2, not to S-1-5-21-1: remove it",
+        ))
+    };
+
+    let registry =
+        shared_servers_owned(&fixture.scope.registry, &fixture.scope.host, &owned).unwrap();
+
+    let live = fixture.scope.registry.join("live.json");
+    assert_eq!(*asked.borrow(), std::slice::from_ref(&live));
+    assert!(registry.servers.is_empty());
+    let unreadable: Vec<_> = registry.unreadable.iter().map(|u| u.path.clone()).collect();
+    assert_eq!(unreadable, [live]);
+}
+
+#[test]
+fn only_a_registration_file_the_user_owns_passes_the_windows_owner_check() {
+    use vibe_rs::shared_server::registry::windows_owner_check;
+
+    const USER: &str = "S-1-5-21-1";
+    assert!(windows_owner_check(Ok(USER.to_owned()), USER).is_ok());
+
+    let error = windows_owner_check(Ok("S-1-5-32-544".to_owned()), USER).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        error.to_string(),
+        "it belongs to S-1-5-32-544, not to S-1-5-21-1: remove it"
+    );
+
+    // An owner that cannot be read vouches for nothing either.
+    let error = windows_owner_check(
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        USER,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }

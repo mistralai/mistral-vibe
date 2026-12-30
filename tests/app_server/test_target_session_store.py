@@ -14,6 +14,8 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from mistralai.vibe.harness.runtime.capabilities import CapabilitySourceNotFoundError
+from mistralai.vibe.harness.runtime.capabilities.models import McpToolCallSucceeded
+from mistralai.vibe.harness.runtime.errors import ToolNameCollisionError
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session import models as api_m
@@ -720,7 +722,14 @@ async def test_target_session_bind_preserves_each_windows_clients_derived_shell_
             context=lambda: cast(
                 Any,
                 SimpleNamespace(
-                    hooks=None, client_hook_outcomes=None, session_start_contexts=None
+                    hooks=None,
+                    client_hook_outcomes=None,
+                    session_start_contexts=None,
+                    config_orchestrator=SimpleNamespace(
+                        config=SimpleNamespace(
+                            experimental_enable_bash_descriptions=True
+                        )
+                    ),
                 ),
             ),
             derived=derived,
@@ -1216,7 +1225,12 @@ async def test_bind_isolates_filesystem_handler_and_strips_payload_extra_roots(
     ctx = cast(
         Any,
         SimpleNamespace(
-            hooks=None, client_hook_outcomes=None, session_start_contexts=None
+            hooks=None,
+            client_hook_outcomes=None,
+            session_start_contexts=None,
+            config_orchestrator=SimpleNamespace(
+                config=SimpleNamespace(experimental_enable_bash_descriptions=True)
+            ),
         ),
     )
     cur: list[tuple[Path, ...]] = [(cwd, ex)]
@@ -1375,7 +1389,11 @@ def _bash_env_store(tmp_path: Path) -> tuple[Any, Any]:
         cast(Any, SimpleNamespace()), tmp_path / "sessions"
     )
     config_orchestrator = SimpleNamespace(
-        config=SimpleNamespace(providers=_PROVIDERS, enable_telemetry=False)
+        config=SimpleNamespace(
+            providers=_PROVIDERS,
+            enable_telemetry=False,
+            experimental_enable_bash_descriptions=True,
+        )
     )
     context = SimpleNamespace(
         hooks=None,
@@ -1420,7 +1438,8 @@ async def _bind_bash_tool(
         else SimpleNamespace(
             definition=_store.SessionDefinition(
                 session_id=root_id, agent_config=agent_config
-            )
+            ),
+            bash=_store.core_protocol.BashSettings(),
         )
     )
     binding = await store._bind(
@@ -1778,7 +1797,7 @@ async def test_target_http_wiring_and_selective_relist(tmp_path, monkeypatch):
     wp = replace(w2, prompt="be brief")
     await rc("r2", (w2, docs))
     await rc("r2b", (wp, docs))
-    ctx.config_orchestrator.config.enabled_tools = ("web_*",)
+    ctx.config_orchestrator.config.enabled_tools = ("*_echo",)
     await rc("r2c", (wp, docs))
     st = m._http_states["web"]
     m._http_states["web"] = replace(st, fetched_at=1.0, refresh_due=True)
@@ -1828,7 +1847,11 @@ async def test_resume_unreadable_pins_http_and_host_placeholders(tmp_path):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text("{corrupt", encoding="utf-8")
     store = _store.TargetSessionStore(cast(Any, SimpleNamespace()), sdir)
-    mcp, _, _ = mcp_t._http_mcp(tmp_path, http_t._srv("mem", "none", disabled=True))
+    mcp, _, _ = mcp_t._http_mcp(
+        tmp_path,
+        http_t._srv("mem", "none", disabled=True),
+        http_t._srv("mem_http", "none", disabled=True),
+    )
     cat = port.ResolvedMCPCatalog("r2", ())
     await mcp.reconfigure(mcp._catalog, force_remote_discovery=False, port_catalog=cat)
     obs, prep = cast(Any, object()), store._prepare_resumed_mcp
@@ -1841,6 +1864,9 @@ async def test_resume_unreadable_pins_http_and_host_placeholders(tmp_path):
         "skip": http.model_construct(id="x", name="x", namespace="", url=u),
         "local": host(id="l", name="l", namespace="mcp_local_s", source_ref="local"),
         "mem": host(id="m", name="m", namespace="mcp_mem_s", source_ref="mem"),
+        "mem_http": http.model_construct(
+            id="mem_http", name="mem_http", namespace="mcp_mem_http_s", url=""
+        ),
     }
     restore(cast(Any, SimpleNamespace(mcps=mcps)))
     assert mcp.api_sources() == {}
@@ -1852,7 +1878,8 @@ async def test_resume_unreadable_pins_http_and_host_placeholders(tmp_path):
     assert {k: val(v) for k, v in wm.call_args.args[0].items()} == {
         "web": (H, u, "mcp_web_s"),
         "fb": (H, u, "mcp_fb"),
-        "mem": (H, http_t.URL, "mcp_mem_s"),
+        "mem": (S, "mem", "mcp_mem_s"),
+        "mem_http": (H, http_t.URL, "mcp_mem_http_s"),
         "local": (S, "local", "mcp_local_s"),
     }
     assert _store._mcp_namespaces_from_config(None) == {}
@@ -1989,7 +2016,10 @@ async def test_target_process_base_env_subagent_and_closed(tmp_path: Path) -> No
     cfg, sd = _store.AgentConfig(workdir=str(tmp_path)), _store.SessionDefinition
     adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=base, env={"P": "v1"})
     await _bind_bash_tool(store, ctx, tmp_path, "a", lambda: adapter)
-    root = SimpleNamespace(definition=sd(session_id="a", agent_config=cfg))
+    root = SimpleNamespace(
+        definition=sd(session_id="a", agent_config=cfg),
+        bash=_store.core_protocol.BashSettings(),
+    )
     sub = await store._bind(sd(session_id="s", agent_config=cfg), cast(Any, root))
     adapter = LocalRuntimeAdapterConfig.at(cwd=tmp_path, base_env=base, env={"P": "v2"})
     cast(Any, store._manager)._sessions = SimpleNamespace(records={"a": 1})
@@ -2020,3 +2050,202 @@ async def test_target_process_base_env_subagent_and_closed(tmp_path: Path) -> No
             assert not e.value.retryable
     finally:
         await gw.dispose_session(_p.ProcessDisposeRequest(session_id="s", targets={}))
+
+
+def _collision_error(name="web", url=http_t.URL, old="", new=""):
+    left, right = old or f"host source {name!r}", new or f"http source {url!r}"
+    msg = f"tool namespace 'mcp_{name}' cannot hold tools of {left} and of {right}: x"
+    return ToolNameCollisionError(msg)
+
+
+def _saved_host_cfg(name="web", ns=""):
+    return _store.McpHostSourceConfiguration(
+        id=name, name=name, namespace=ns or f"mcp_{name}", source_ref=name
+    )
+
+
+async def _resume_mcp(store, sid: str, mcp, mcps=None, *, fresh_fork=False):
+    obs = cast(Any, object())
+    pins, saved, restore = await store._prepare_resumed_mcp(
+        sid, observations=obs, mcp=mcp, create=False, fresh_fork=fresh_fork
+    )
+    assert restore is not None
+    restore(cast(Any, SimpleNamespace(mcps=mcps or {})))
+    sess = mcp_t._http_session(store._sessions, mcp, sid=sid, pins=pins, obs=obs)
+    return sess, pins, saved
+
+
+def _empty_store(tmp_path: Path) -> Any:
+    mgr: Any = SimpleNamespace(_sessions=SimpleNamespace(records={}, tree=lambda _: ()))
+    return _store.TargetSessionStore(mgr, tmp_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_turn", [False, True])
+async def test_legacy_host_http_idle_and_left_turn_resume(
+    tmp_path, monkeypatch, left_turn
+):
+    ctor = MagicMock(side_effect=AssertionError("MCPRuntime"))
+    monkeypatch.setattr(_target_mcp, "MCPRuntime", ctor)
+    mcp, methods, _ = mcp_t._http_mcp(
+        tmp_path, http_t._srv("web", "none"), tools=("ok",)
+    )
+    sess, pins, saved = await _resume_mcp(
+        _empty_store(tmp_path), "s-leg", mcp, {"web": _saved_host_cfg()}
+    )
+    sess.write_mcps = write_mcps = AsyncMock()
+    host_src = mcp_t._host_source("web")
+    if left_turn:
+        await mcp.discover_pending()
+    else:
+        await _store._sync_resumed_mcps(
+            sess, mcp=mcp, pins=pins, saved_mcps=saved, write_mcps=write_mcps
+        )
+        assert [tool.name for tool in (await mcp.list_tools(host_src)).tools] == ["ok"]
+    result = await mcp.call_tool(mcp_t._call_request(host_src, tool="ok"))
+    assert isinstance(result, McpToolCallSucceeded) and "tools/call" in methods
+    if left_turn:
+        await sess._sync_mcps()
+    written = write_mcps.call_args.args[0]["web"]
+    assert isinstance(written, api_m.McpHostSourceConfiguration)
+    await mcp.aclose()
+    ctor.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_legacy_host_collision_fallback_ordering_auth_and_multi_http(
+    tmp_path, monkeypatch
+):
+    http_cls = api_m.McpHttpSourceConfiguration
+    host_cls = api_m.McpHostSourceConfiguration
+    urls = {"web": "https://a.test/mcp", "docs": "https://b.test/mcp"}
+    servers = tuple(http_t._srv(name, "static", url=url) for name, url in urls.items())
+    make_mcp = lambda: mcp_t._http_mcp(
+        tmp_path, *servers, allow_legacy_host_fallback=True
+    )[0]
+    pair = lambda srcs: (type(srcs["web"]), type(srcs["docs"]))
+    mcp, reopened, auth_mcp = make_mcp(), make_mcp(), make_mcp()
+    store, events, history, saved_cfg = _empty_store(tmp_path), [], [], {}
+    sess, pins, saved = await _resume_mcp(store, "s-col", mcp)
+
+    async def write_mcps(sources):
+        history.append(pair(sources))
+        for name, url in urls.items():
+            if isinstance(sources[name], http_cls):
+                raise _collision_error(name, url)
+        events.append("mcps")
+        for name, cfg in sources.items():
+            saved_cfg[name] = _saved_host_cfg(name, cfg.namespace)
+
+    limits = AsyncMock(side_effect=lambda *_, **__: events.append("limits"))
+    monkeypatch.setattr(_store, "_sync_context_limits", limits)
+    before_write = lambda: _store._sync_resumed_mcps(
+        sess, mcp=mcp, pins=pins, saved_mcps=saved, write_mcps=write_mcps
+    )
+    opts = {"turn_limit": None, "left_turn": None, "ended_left_turn": False}
+    await store._sync_or_verify_resume_config_after_reopen(
+        None, "s-col", None, None, **opts, before_config_write=before_write
+    )
+    assert history == [(http_cls, http_cls), (host_cls, http_cls), (host_cls, host_cls)]
+    assert events == ["mcps", "limits"]
+    await _resume_mcp(store, "s-col", reopened, saved_cfg)
+    assert pair(reopened.api_sources()) == (host_cls, host_cls)
+
+    auth_pins = await _store.TargetSessionPins.load(tmp_path / "s-rel", create=True)
+    await auth_pins.save_started(mcp_namespaces={"web": "mcp_web", "docs": "mcp_docs"})
+    auth_sess, _, _ = await _resume_mcp(store, "s-rel", auth_mcp)
+    auth_sess.note_core_mcps({"web", "docs"})
+    relist_calls = []
+
+    async def relist_mcps(names):
+        relist_calls.append(frozenset(names))
+        if "web" in names:
+            raise _collision_error("web", urls["web"])
+        return True
+
+    auth_sess.write_mcps, auth_sess.relist_mcps = AsyncMock(), relist_mcps
+    auth_sess._queue_http_relist(("web", "docs"))
+    await auth_sess.authorization_changed(name="web", descriptor_revision="d2")
+    assert relist_calls == [frozenset({"web", "docs"}), frozenset({"docs"})]
+    assert pair(auth_sess.write_mcps.call_args.args[0]) == (host_cls, http_cls)
+    bad = _collision_error(
+        "docs", old=f"http source {urls['docs']!r}", new="http source 'https://x'"
+    )
+    auth_sess.write_mcps = AsyncMock(side_effect=bad)
+    with pytest.raises(ToolNameCollisionError, match="https://x"):
+        await auth_sess._sync_mcps()
+    await asyncio.gather(mcp.aclose(), reopened.aclose(), auth_mcp.aclose())
+
+
+@pytest.mark.asyncio
+async def test_fork_and_create_disable_legacy_host_fallback(tmp_path, monkeypatch):
+    store = _empty_store(tmp_path)
+    mcp_ctor = MagicMock(side_effect=RuntimeError("stop"))
+    monkeypatch.setattr(_store, "TargetSessionMCP", mcp_ctor)
+    monkeypatch.setattr(store, "_prepare_open", AsyncMock(return_value=(None, None)))
+    ns = SimpleNamespace
+    ctx = ns(http_transport_pool=None, plugin_provider=None, plugin_store=None)
+    deriv = ns(adapter_config=ns(), core_config=ns(system_instructions=None))
+    req = ns(
+        cwd=str(tmp_path), options=ns(max_turns=None), context=ctx, derivation=deriv
+    )
+    cases = ((True, False, False), (False, True, False), (False, False, True))
+    for create, fresh_fork, expected in cases:
+        with pytest.raises(RuntimeError, match="stop"):
+            await store._open_locked("s", req, create=create, fresh_fork=fresh_fork)
+        assert mcp_ctor.call_args.kwargs["allow_legacy_host_fallback"] is expected
+
+    open_spy = AsyncMock(return_value="ok")
+    fork_src = ns(state=ns(session=ns(id="fk")))
+    monkeypatch.setattr(store, "_fork_source", AsyncMock(return_value=fork_src))
+    monkeypatch.setattr(store, "_open_locked", open_spy)
+    hooks = "_copy_host_effects _unload_session _take_lease _release_lease_if_closed"
+    for attr in hooks.split():
+        monkeypatch.setattr(store, attr, AsyncMock())
+    assert await store.fork("s", req, entry_id=None) == "ok"
+    open_spy.assert_awaited_once_with("fk", req, create=False, fresh_fork=True)
+
+    mcp = mcp_t._http_mcp(tmp_path, http_t._srv("web", "none"))[0]
+    sess, _, _ = await _resume_mcp(
+        store, "fk", mcp, {"web": _saved_host_cfg()}, fresh_fork=True
+    )
+    assert isinstance(mcp.api_sources()["web"], api_m.McpHttpSourceConfiguration)
+    sess.write_mcps = AsyncMock(side_effect=_collision_error())
+    with pytest.raises(ToolNameCollisionError):
+        await sess._sync_mcps()
+    assert sess.write_mcps.await_count == 1
+    await mcp.aclose()
+
+
+def test_bash_settings_resolves_root_then_open_state_then_default() -> None:
+    """*Prepare*: Root workspaces and open states with enabled and disabled bash descriptions.
+    *Do*: Resolve `_bash_settings(open_state, root)` across each combination.
+    *Assert*: A root workspace's `bash` wins over live `open_state`, `open_state` drives new roots, and `(None, None)` defaults to disabled.
+    """
+    enabled = _store.core_protocol.BashSettings(
+        descriptions=_store.core_protocol.EnabledRuntimeToolFeature()
+    )
+    disabled = _store.core_protocol.BashSettings()
+
+    def _open_state(flag: bool) -> Any:
+        return SimpleNamespace(
+            context=lambda: SimpleNamespace(
+                config_orchestrator=SimpleNamespace(
+                    config=SimpleNamespace(experimental_enable_bash_descriptions=flag)
+                )
+            )
+        )
+
+    assert _store._bash_settings(_open_state(True), None) == enabled
+    assert _store._bash_settings(_open_state(False), None) == disabled
+    # Root workspace wins over a reloaded open_state and works after client detach.
+    assert (
+        _store._bash_settings(
+            _open_state(True), cast(Any, SimpleNamespace(bash=disabled))
+        )
+        == disabled
+    )
+    assert (
+        _store._bash_settings(None, cast(Any, SimpleNamespace(bash=enabled))) == enabled
+    )
+    assert _store._bash_settings(None, None) == disabled

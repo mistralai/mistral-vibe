@@ -330,20 +330,11 @@ async def test_the_bound_selection_reaches_host_reads(
         await client.close()
 
 
-def _signed_in_cli(monkeypatch) -> None:
-    """A stored CLI sign-in with an explicit organization: no network."""
-    from vibe.setup.auth import _cli_oidc_platform_credentials as cli_oidc
-    from vibe.setup.auth._auth_mechanism import (
-        AuthMechanism,
-        write_persisted_auth_mechanism,
-    )
+def _cli_tokens() -> OidcTokens:
     from vibe.setup.auth._oidc_config import OidcConfig
 
-    write_persisted_auth_mechanism(AuthMechanism.OIDC)
-    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
-    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
     config = OidcConfig.from_env()
-    tokens = OidcTokens(
+    return OidcTokens(
         issuer=config.issuer,
         client_id=config.client_id,
         audience=config.audience,
@@ -354,19 +345,160 @@ def _signed_in_cli(monkeypatch) -> None:
         id_token_expires_at=time.time() + 3600,
         expires_at=time.time() + 3600,
     )
+
+
+def _signed_in_cli(monkeypatch) -> None:
+    """A stored CLI sign-in with an explicit organization: no network."""
+    from vibe.setup.auth import _cli_oidc_platform_credentials as cli_oidc
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        write_persisted_auth_mechanism,
+    )
+
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    tokens = _cli_tokens()
     monkeypatch.setattr(cli_oidc, "_fresh_id_token", lambda: "cli-id-token")
     monkeypatch.setattr(cli_oidc, "_stored_tokens", lambda: tokens)
 
 
-async def _cli_connection(process: HarnessProcess) -> tuple[Any, AppServerClient]:
+async def _cli_connection(
+    process: HarnessProcess, *, entrypoint: AgentEntrypoint = "cli"
+) -> tuple[Any, AppServerClient]:
     client_transport, server_transport = memory_transport_pair()
     server = await create_harness_server(
         server_transport, transport_kind="in_process", process=process
     )
     client = AppServerClient(client_transport, run_peer=server.serve)
-    await client.initialize(_client("cli"), ClientCapabilities())
+    await client.initialize(_client(entrypoint), ClientCapabilities())
     await client.notify("initialized")
     return server, client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entrypoint", "scenario"),
+    [
+        ("cli", "new_sign_in"),
+        ("cli", "locked"),
+        ("cli", "already_signed_in"),
+        ("vscode", "new_sign_in"),
+        ("vscode", "api_key"),
+        ("acp", "new_sign_in"),
+    ],
+)
+async def test_session_start_rechecks_only_cached_signed_out_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    entrypoint: AgentEntrypoint,
+    scenario: str,
+) -> None:
+    import asyncio
+    import threading
+
+    from tests.stubs.slow_oidc_keyring import SlowOidcKeyring
+    from vibe.app_server.protocol import (
+        AppServerResponseError,
+        SessionStartParams,
+        SessionStartResponse,
+    )
+    from vibe.setup.auth import _oidc_credentials
+    from vibe.setup.auth._oidc_runtime import read_stored_oidc_tokens
+    from vibe.utils.api_keys import process_keyring_reads
+    from vibe.utils.keyring_reads import after_keyring_reads
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setattr(_oidc_credentials, "is_windows", lambda: False)
+    tokens = _cli_tokens()
+    if scenario == "api_key":
+        monkeypatch.setenv(AUTH_MECHANISM_ENV_VAR, "api_key")
+        monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    initial = tokens if scenario == "already_signed_in" else None
+    keyring = SlowOidcKeyring(initial, delay_s=0).install(monkeypatch)
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        assert await asyncio.to_thread(read_stored_oidc_tokens) == initial
+        keyring.store(tokens)
+        keyring.failing = scenario == "locked"
+        assert await after_keyring_reads(read_stored_oidc_tokens) == initial
+        assert len(keyring.read_threads) == 1
+
+        _, client = await _cli_connection(
+            HarnessProcess(services=process_services), entrypoint=entrypoint
+        )
+        try:
+            if scenario == "locked":
+                for _ in range(2):
+                    with pytest.raises(
+                        AppServerResponseError, match="Unlock the system keyring"
+                    ):
+                        await client.request("session/start", SessionStartParams())
+            else:
+                started = await client.request("session/start", SessionStartParams())
+                assert SessionStartResponse.model_validate(started).state.session.id
+        finally:
+            await client.close()
+
+    expected_reads = 1 if scenario in {"already_signed_in", "api_key"} else 2
+    assert len(keyring.read_threads) == expected_reads
+    assert threading.current_thread() not in keyring.read_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_session_start_reads_a_new_file_sign_in_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices, invalid: bool
+) -> None:
+    import threading
+
+    from vibe.app_server.protocol import (
+        AppServerResponseError,
+        SessionStartParams,
+        SessionStartResponse,
+    )
+    from vibe.setup.auth import _oidc_credentials
+    from vibe.utils.api_keys import process_keyring_reads
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "org")
+    monkeypatch.setenv("VIBE_TOKEN_STORE", "file")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    file = _oidc_credentials._OIDC_LOCAL_STORE.file
+    if invalid:
+        file.set(_oidc_credentials._KEYRING_ENTRY, "invalid")
+    reads: list[threading.Thread] = []
+    get = file.get
+
+    def record_read(key: str, *, warn_fallback: bool = False) -> str | None:
+        reads.append(threading.current_thread())
+        return get(key, warn_fallback=warn_fallback)
+
+    monkeypatch.setattr(file, "get", record_read)
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        _, first = await _cli_connection(HarnessProcess(services=process_services))
+        try:
+            expected = (
+                "Stored OIDC credentials are invalid"
+                if invalid
+                else "sign-in has expired"
+            )
+            with pytest.raises(AppServerResponseError, match=expected):
+                await first.request("session/start", SessionStartParams())
+        finally:
+            await first.close()
+
+        file.set(_oidc_credentials._KEYRING_ENTRY, _cli_tokens().model_dump_json())
+        reads.clear()
+        _, client = await _cli_connection(HarnessProcess(services=process_services))
+        try:
+            started = await client.request("session/start", SessionStartParams())
+            assert SessionStartResponse.model_validate(started).state.session.id
+        finally:
+            await client.close()
+
+    assert reads and threading.current_thread() not in reads
 
 
 @pytest.mark.asyncio
@@ -1299,6 +1431,43 @@ async def test_desktop_lazy_available_tools_read_no_credential(
 
 
 @pytest.mark.asyncio
+async def test_mcp_keeps_the_cli_connections_bound_sign_in(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    from vibe.core.config import MCPHttp, MCPStaticAuth
+    from vibe.core.paths import GLOBAL_ENV_FILE
+    from vibe.utils.api_keys import current_api_key_policy, using_api_key_policy
+
+    for name in (
+        "MISTRAL_API_KEY",
+        "VIBE_EXTENSION_KEY_FALLBACK",
+        AUTH_MECHANISM_ENV_VAR,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    process = HarnessProcess(services=process_services)
+    _, client = await _cli_connection(process)
+    try:
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        GLOBAL_ENV_FILE.path.write_text(
+            "MISTRAL_API_KEY=other-connection\n", encoding="utf-8"
+        )
+        server = MCPHttp(
+            name="mistral",
+            transport="http",
+            url="https://api.mistral.ai/mcp",
+            auth=MCPStaticAuth(api_key_env="MISTRAL_API_KEY"),
+        )
+        with process._session_api_key_policy("cli"):
+            policy = current_api_key_policy()
+        with using_api_key_policy(policy):
+            assert server.http_headers() == {}
+    finally:
+        await client.close()
+        await process.close()
+
+
+@pytest.mark.asyncio
 async def test_bound_api_key_cli_runtime_policy_disables_cli_oidc_off_request_context(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
@@ -2076,3 +2245,102 @@ async def test_extension_oidc_precedence_is_bound_at_init_and_rebinds_only_expli
     rebound_from_disk = api_key_selection("MISTRAL_API_KEY")
     assert isinstance(rebound_from_disk, ExtensionCredentialProvider)
     assert rebound_from_disk.prefers_oidc_for(target.base_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_var", "env_value"),
+    [
+        (AUTH_MECHANISM_ENV_VAR, "api_key"),
+        ("VIBE_CUSTOM_CONSOLE_URL", "https://console.corp.internal"),
+    ],
+)
+async def test_extension_refuses_oidc_fallback_under_api_key_override_or_pinned_console(
+    monkeypatch: pytest.MonkeyPatch, env_var: str, env_value: str
+) -> None:
+    """Neither ``VIBE_AUTH_MECHANISM=api_key`` nor ``VIBE_CUSTOM_CONSOLE_URL``
+    may fall back to a stored CLI OIDC session across resolve, has_credential,
+    telemetry, snapshot, or principal lookups — including via SessionEnvironment.
+    """
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+    _signed_in_cli(monkeypatch)
+    write_persisted_auth_mechanism(
+        AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+    )
+
+    target = PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    with using_session_environment(SessionEnvironment(vars={env_var: env_value})):
+        provider = _select("vscode")
+        assert isinstance(provider, ExtensionCredentialProvider)
+        assert not provider.prefers_oidc_for(target.base_url)
+        assert provider.has_credential() is False
+        assert provider.auth_telemetry() is None
+        assert provider.auth_telemetry_for(target.base_url) is None
+        assert provider.cached_principal() is None
+        assert provider.cached_principal_for(target.base_url) is None
+        snapshot = provider.auth_telemetry_snapshot(target.base_url)
+        assert snapshot.telemetry is None
+        assert snapshot.selected_credential_presence is False
+        assert snapshot.oidc_presence_applicable is False
+        resolved = await provider.resolve(target)
+        assert resolved == PlatformCredentialRequired(reason="missing")
+
+
+@pytest.mark.asyncio
+async def test_extension_auth_telemetry_snapshot_respects_custom_api_base_when_api_key_preferred(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``self._prefer_oidc`` is False (unmigrated or API-key-preferred
+    VS Code) and no API key exists, ``auth_telemetry_snapshot`` for a custom
+    ``api_base`` must not falsely report stored SaaS OIDC as authenticated.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+    _signed_in_cli(monkeypatch)
+    write_persisted_auth_mechanism(
+        AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+    )
+
+    provider = _select("vscode")
+    assert isinstance(provider, ExtensionCredentialProvider)
+    custom_url = "https://api.corp.internal/v1"
+    snapshot = provider.auth_telemetry_snapshot(custom_url)
+    assert snapshot.telemetry is None
+    assert snapshot.selected_credential_presence is False
+    assert snapshot.oidc_presence_applicable is False
+    assert provider.auth_telemetry_for(custom_url) is None
+    assert provider.cached_principal_for(custom_url) is None
+    resolved = await provider.resolve(PlatformCredentialTarget(base_url=custom_url))
+    assert resolved == PlatformCredentialRequired(reason="missing")
+
+
+@pytest.mark.asyncio
+async def test_extension_invalid_oidc_config_disables_fallback_even_without_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid ``VIBE_CLI_OIDC_*`` override disables OIDC fallback even for
+    ``base_url=None`` (consistent with explicit targets).
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+    _signed_in_cli(monkeypatch)
+    write_persisted_auth_mechanism(
+        AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+    )
+
+    provider = _select("vscode")
+    assert isinstance(provider, ExtensionCredentialProvider)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "http://insecure.example")
+    snapshot_none = provider.auth_telemetry_snapshot(None)
+    assert snapshot_none.telemetry is None
+    assert snapshot_none.oidc_presence_applicable is False
+    assert provider.has_credential() is False

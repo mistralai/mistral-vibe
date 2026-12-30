@@ -19,7 +19,7 @@ pub fn started(
     let mut events = Held::default();
     for event in absorbed {
         events.bytes += json_len(&event.params);
-        events.events.push(event);
+        events.events.push((event, false));
     }
     let Gate::Starting { held, resync } = &mut app.session.resync else {
         return replay(app, client, events);

@@ -175,7 +175,7 @@ fn programmatic_filesystem_route_matrix_survives_restore() {
         .collect::<Vec<_>>();
     let checkpoint = session.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
 
     // Assert

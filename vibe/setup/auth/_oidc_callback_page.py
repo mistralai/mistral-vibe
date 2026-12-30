@@ -4,7 +4,8 @@ Vibe Desktop serves the same page from
 `ts/apps/le-chat-desktop/src/core/auth/main/oidc-callback-server.ts`; the
 markup is duplicated on purpose. The CSS and logo match Desktop's
 `CALLBACK_PAGE_CSS` and `LOGO` byte for byte, so both CSPs carry the same
-hash; the copy and outcomes are CLI-specific.
+hash; the outcomes and default copy are CLI-specific, while the return
+destination is client-specific.
 """
 
 from __future__ import annotations
@@ -12,6 +13,9 @@ from __future__ import annotations
 import base64
 from enum import Enum, auto
 import hashlib
+from typing import Literal
+
+type CallbackReturnDestination = Literal["your terminal", "VS Code"]
 
 
 class CallbackPage(Enum):
@@ -23,13 +27,16 @@ class CallbackPage(Enum):
 _COPY: dict[CallbackPage, tuple[str, str]] = {
     CallbackPage.COMPLETE: (
         "Sign-in complete",
-        "You can close this window and return to your terminal.",
+        "You can close this window and return to {return_destination}.",
     ),
     CallbackPage.CANCELLED: (
         "Sign-in was cancelled",
-        "Return to your terminal to try again.",
+        "Return to {return_destination} to try again.",
     ),
-    CallbackPage.FAILED: ("Sign-in failed", "Return to your terminal and try again."),
+    CallbackPage.FAILED: (
+        "Sign-in failed",
+        "Return to {return_destination} and try again.",
+    ),
 }
 
 _CSS = (
@@ -82,8 +89,13 @@ _LOGO_SVG = (
 )
 
 
-def render_callback_page(page: CallbackPage) -> bytes:
+def render_callback_page(
+    page: CallbackPage,
+    *,
+    return_destination: CallbackReturnDestination = "your terminal",
+) -> bytes:
     title, message = _COPY[page]
+    message = message.format(return_destination=return_destination)
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'

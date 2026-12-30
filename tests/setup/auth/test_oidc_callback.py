@@ -134,6 +134,43 @@ async def test_callback_success_is_single_use_and_does_not_echo_secrets(
 
 
 @pytest.mark.asyncio
+async def test_callback_success_page_can_return_to_vscode() -> None:
+    callback = OidcCallback("http://127.0.0.1:0/callback", "expected-state")
+    callback.return_destination = "VS Code"
+    async with callback:
+        response = await get(
+            callback, "/callback?state=expected-state&code=authorization-secret"
+        )
+
+    assert response.startswith(b"HTTP/1.1 200 OK")
+    assert_branded_page(
+        response, "Sign-in complete", "You can close this window and return to VS Code."
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "title", "message"),
+    [
+        ("access_denied", "Sign-in was cancelled", "Return to VS Code to try again."),
+        ("invalid_request", "Sign-in failed", "Return to VS Code and try again."),
+    ],
+)
+@pytest.mark.asyncio
+async def test_callback_error_pages_can_return_to_vscode(
+    error: str, title: str, message: str
+) -> None:
+    callback = OidcCallback("http://127.0.0.1:0/callback", "expected-state")
+    callback.return_destination = "VS Code"
+    async with callback:
+        response = await get(callback, f"/callback?state=expected-state&error={error}")
+
+    assert response.startswith(b"HTTP/1.1 200 OK")
+    assert_branded_page(response, title, message)
+    with pytest.raises(OidcError):
+        await callback.result
+
+
+@pytest.mark.asyncio
 async def test_callback_decline_is_safe_and_requires_matching_state(callback) -> None:
     response = await get(callback, "/callback?state=wrong&error=access_denied")
     assert response.startswith(b"HTTP/1.1 400")

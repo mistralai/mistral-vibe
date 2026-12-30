@@ -52,7 +52,7 @@ pub fn shared_build_from_process(stdin_tty: bool) -> Result<String, &'static str
     let env = crate::terminal_detect::Env;
     let requested = crate::utils::startup_cache::shared_app_server_requested(
         &env,
-        crate::utils::startup_cache::SharedAppServerFlag::load(),
+        crate::utils::startup_cache::SharedAppServerFlag::load_for(&env),
     );
     let build = shared_build(&GateInputs {
         env: &env,

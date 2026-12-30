@@ -89,6 +89,23 @@ class PlatformCredentialsCapability(ProtocolModel):
     audience: Annotated[str, Field(min_length=1)] | None = None
 
 
+class PlatformCredentialsRegistration(ProtocolModel):
+    """The OIDC registration of a client's ``oidc_id_token`` when the server
+    has none built in for its issuer (Desktop builds signed in to staging):
+    the first-party web and regional API origins that also accept the token
+    issued for ``audience``. Declared with the client's current capabilities,
+    which servers that predate it ignore (``ClientCapabilities`` ignores
+    unknown fields); it ignores unknown fields for the same reason.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    issuer: Annotated[str, Field(min_length=1)]
+    audience: Annotated[str, Field(min_length=1)]
+    web_origins: list[str] = Field(default_factory=list)
+    regional_api_origins: list[str] = Field(default_factory=list)
+
+
 type ClientToolDefaultPermission = Literal["always", "ask"]
 type ClientToolPermissionScope = Literal["tool", "origin"]
 
@@ -344,6 +361,7 @@ class ClientCapabilities(ProtocolModel):
     child_session_events: bool = False
     disabled_notifications: list[str] = Field(default_factory=list)
     platform_credentials: PlatformCredentialsCapability | None = None
+    platform_credentials_registration: PlatformCredentialsRegistration | None = None
     agent_plugins: list[AgentPlugin] = Field(default_factory=list)
     client_tool_definitions: list[ClientToolDefinitionParams] = Field(
         default_factory=list

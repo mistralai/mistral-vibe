@@ -1,0 +1,24 @@
+[
+ {
+  "method": "session/shellCommand",
+  "params": {
+   "action": "run",
+   "command": "sleep 10",
+   "cwd": null,
+   "operationId": "<client-message-id>",
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "timeoutSeconds": null
+  }
+ },
+ {
+  "method": "session/shellCommand",
+  "params": {
+   "action": "run",
+   "command": "echo second",
+   "cwd": null,
+   "operationId": "<client-message-id>",
+   "sessionId": "00000000-0000-4000-8000-000000000001",
+   "timeoutSeconds": null
+  }
+ }
+]

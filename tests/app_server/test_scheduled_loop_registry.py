@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import time
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -274,12 +275,14 @@ async def test_registry_skips_already_open_session_in_same_or_other_process(
 
 @pytest.mark.asyncio
 async def test_archived_or_deleted_session_is_dropped_and_never_fired(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _write_session_files(
-        tmp_path, "s-arch", next_fire_at=time.time() + 0.12, archived_at=None
-    )
-    _write_session_files(tmp_path, "s-del", next_fire_at=time.time() + 0.12)
+    # The loops come due only once the test archives and deletes their sessions.
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    monkeypatch.setattr(_scheduled_loop_registry, "time", clock)
+    _write_session_files(tmp_path, "s-arch", next_fire_at=now + 60, archived_at=None)
+    _write_session_files(tmp_path, "s-del", next_fire_at=now + 60)
     opened: list[str] = []
 
     async def open_and_fire(session_id: str) -> LoopWakeResult:
@@ -306,9 +309,10 @@ async def test_archived_or_deleted_session_is_dropped_and_never_fired(
             json.dumps({"session_id": "s-arch", "archived_at": "2026-12-01T00:00:00Z"})
         )
         shutil.rmtree(tmp_path / "unified" / "s-del")
-        await asyncio.sleep(0.3)
+        clock.time = lambda: now + 120
+        registry._wake.set()
+        await _wait_for(lambda: registry.tracked_sessions(OWNER) == set())
         assert opened == []
-        assert registry.tracked_sessions(OWNER) == set()
     finally:
         await registry.close()
 

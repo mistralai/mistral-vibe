@@ -419,3 +419,32 @@ async def test_list_oidc_tenants_classifies_unauthorized_degrades_orgs_and_handl
     respx.get(f"{AUDIENCE}/v1/users/me/workspaces").respond(503)
     with pytest.raises(OidcDiscoveryFailed):
         await list_oidc_tenants(AUDIENCE, "id-token")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "audience",
+    [
+        "",
+        "   ",
+        "vibe-cli",
+        "http://api.acme.example",
+        "https://user@api.acme.example",
+        "https://api.acme.example?x=1",
+        "https://api.acme.example#frag",
+        "https://api.acme.example?",
+        "https://api.acme.example#",
+    ],
+)
+async def test_discover_tenant_and_list_tenants_reject_invalid_audience_without_http(
+    audience: str,
+) -> None:
+    with respx.mock(assert_all_mocked=True) as router:
+        with pytest.raises(
+            OidcError, match="VIBE_CLI_OIDC_AUDIENCE.*VIBE_CLI_OIDC_ORGANIZATION_ID"
+        ):
+            await discover_tenant(audience, "id-token", "")
+        with pytest.raises(OidcError, match="VIBE_CLI_OIDC_AUDIENCE") as listing_error:
+            await list_oidc_tenants(audience, "id-token")
+        assert "VIBE_CLI_OIDC_ORGANIZATION_ID" not in str(listing_error.value)
+        assert len(router.calls) == 0

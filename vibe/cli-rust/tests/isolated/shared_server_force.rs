@@ -159,6 +159,37 @@ async fn force_ends_a_server_that_takes_the_stop_but_never_exits() {
     assert!(server.wait().unwrap().code().is_none());
 }
 
+#[tokio::test]
+async fn force_signals_no_pid_a_refused_registry_names() {
+    // A registration someone else put in a registry that is a link: its lock held, its pid
+    // one of this user's processes.
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let mut server = silent_server(&elsewhere, "");
+    std::os::unix::fs::symlink(
+        elsewhere.join("app-servers"),
+        dir.path().join("app-servers"),
+    )
+    .unwrap();
+    let mut confirm = |_: &[SharedSession]| true;
+    let mut out = Vec::new();
+    let options = StopOptions {
+        yes: true,
+        force: true,
+    };
+
+    let error = stop(&scope(dir.path()), options, TIMINGS, &mut confirm, &mut out)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("symbolic link"), "{error}");
+    assert!(!String::from_utf8(out).unwrap().contains("Sent SIG"));
+    assert!(server.try_wait().unwrap().is_none());
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
 /// A live process that holds no lock: what a reused pid looks like.
 fn bystander() -> Child {
     Command::new("/bin/sleep").arg("60").spawn().unwrap()

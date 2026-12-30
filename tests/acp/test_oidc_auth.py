@@ -12,7 +12,7 @@ from pydantic import SecretStr
 import pytest
 
 from tests.stubs.fake_client import FakeClient
-from vibe.acp.agent import VibeAcpAgent
+from vibe.acp.agent import SessionStarter, VibeAcpAgent
 from vibe.acp.exceptions import InternalError, InvalidRequestError
 from vibe.acp.oidc_setup import OidcPoll, OidcSetupError
 from vibe.core.config import ProviderConfig
@@ -188,6 +188,7 @@ async def _no_tenant_domains(
 def build_agent(
     oidc: FakeOidcSetup,
     *,
+    session_starter: SessionStarter | None = None,
     provider: ProviderConfig | None = None,
     pinned_console_url: str | None = None,
     keys: RecordingKeyStore | None = None,
@@ -207,6 +208,7 @@ def build_agent(
     settings = settings or RecordingSettings()
     service = browser_sign_in or UnusedBrowserSignInService()
     agent = VibeAcpAgent(
+        session_starter=session_starter,
         onboarding_context_loader=context_loader,
         browser_sign_in_service_factory=lambda _provider: service,
         api_key_persister=keys.persist,
@@ -2741,3 +2743,1669 @@ async def test_delegated_browser_fallback_forwards_fallback_reason_in_meta(
         assert meta["fallbackReason"] == "callback_bind_error"
     finally:
         await agent.close()
+
+
+class TestOidc401RecoveryAndDeadKeyCleanup:
+    """Third-party ACP (T3 Code, JetBrains, Zed) 401 -> OIDC re-auth recovery
+    and fail-closed dead legacy Vibe API-key cleanup (VIBE-7813).
+    """
+
+    @staticmethod
+    def _attach_failing_session(
+        agent: VibeAcpAgent, *, error: object | None = None
+    ) -> str:
+        from collections.abc import AsyncIterator
+        from typing import Any, cast
+        from unittest.mock import MagicMock
+
+        from vibe.acp.session import AcpSession
+        from vibe.app_server.events import AppServerEvent
+        from vibe.app_server.models import AgentStatsSnapshot, PublicError
+        from vibe.app_server.session import AppServerSession, AppServerTurnError
+
+        app_server = MagicMock(spec=AppServerSession)
+        app_server.turn_active = False
+        app_server.unsolicited_events_pending = False
+        app_server.resources = MagicMock()
+        app_server.resources.runtime.stats = AgentStatsSnapshot()
+        app_server.resources.feedback.should_show = AsyncMock(return_value=False)
+        app_server.state.turns = []
+
+        async def act(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
+            if error is not None:
+                assert isinstance(error, PublicError)
+                raise AppServerTurnError(error)
+            if False:
+                yield
+
+        app_server.act = act
+        session = AcpSession(
+            session_id="session-401",
+            app_server=cast(AppServerSession, app_server),
+            cwd=Path.cwd(),
+            commands=MagicMock(),
+        )
+        agent.sessions[session.id] = session
+        cast(Any, agent)._command_controller.execute = AsyncMock(return_value=None)
+        cast(Any, agent)._record_skill_command = MagicMock()
+        cast(Any, agent)._prepare_turn_input = AsyncMock(return_value=MagicMock())
+        return session.id
+
+    @staticmethod
+    async def _trigger_turn_401(
+        agent: VibeAcpAgent,
+        *,
+        code: str | None = None,
+        provider: str = "mistral",
+        message: str = "Invalid API key.",
+    ) -> None:
+        from acp import RequestError
+        from acp.schema import TextContentBlock
+
+        from vibe.acp.exceptions import UNAUTHENTICATED
+        from vibe.app_server.models import PublicError, TurnErrorCode
+
+        error_code = code or TurnErrorCode.INVALID_API_KEY
+        session_id = TestOidc401RecoveryAndDeadKeyCleanup._attach_failing_session(
+            agent,
+            error=PublicError(
+                code=error_code,
+                message=message,
+                details={"provider": provider, "httpStatus": 401},
+            ),
+        )
+        with pytest.raises(RequestError) as exc_info:
+            await agent.prompt(
+                session_id, [TextContentBlock(type="text", text="hello")]
+            )
+        assert exc_info.value.code == UNAUTHENTICATED
+
+    @staticmethod
+    def _record_key_scope(
+        api_key: str,
+        *,
+        plan_type: str = "chat",
+        api_key_scope: str | None = "vibe",
+        is_vibe_api_key: bool | None = True,
+        organization_kind: str | None = None,
+        customer_id: str | None = None,
+        cache_whoami: bool = False,
+    ) -> str:
+        from vibe.app_server.models import AccountPlanKind
+        from vibe.core.platform_auth._api_key import api_key_principal
+        from vibe.setup.auth.whoami import (
+            WhoAmIResult,
+            store_api_key_scope,
+            store_cached_whoami,
+        )
+
+        principal = api_key_principal(api_key)
+        result = WhoAmIResult(
+            plan_type=AccountPlanKind(plan_type),
+            plan_name="Pro" if plan_type == "chat" else "API",
+            api_key_scope=api_key_scope,
+            is_vibe_api_key=is_vibe_api_key,
+            organization_kind=organization_kind,
+            customer_id=customer_id,
+        )
+        if cache_whoami:
+            store_cached_whoami(principal, result)
+        else:
+            store_api_key_scope(principal, result)
+        return principal
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("auth_kwargs", [{}, {"signInTarget": "mistral"}])
+    async def test_revoked_dotenv_legacy_vibe_key_401_recovers_via_oidc_and_cleans_up_dead_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        config_dir: Path,
+        auth_kwargs: dict[str, str],
+    ) -> None:
+        from vibe.setup.auth.whoami import load_api_key_scope
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        dead_key = "revoked-legacy-vibe-key"
+        env_file.write_text(f"MISTRAL_API_KEY={dead_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        # Post-401 state: whoami_cache.json is empty (revoked 401 key cannot
+        # answer /whoami), while api_key_scope.json confirms legacy Vibe scope.
+        principal = self._record_key_scope(dead_key, cache_whoami=False)
+
+        oidc = FakeOidcSetup()
+        browser = RecordingBrowser()
+        agent = build_agent(
+            oidc,
+            browser=browser,
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+
+        await self._trigger_turn_401(agent)
+
+        response = await agent.authenticate("browser-auth", **auth_kwargs)
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert browser.urls == [AUTHORIZATION_URL]
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        assert dead_key not in env_file.read_text(encoding="utf-8")
+        assert load_api_key_scope(principal) is None
+        assert agent._auth.reauth_required is False
+
+        # Once recovered, a subsequent eager authenticate no-ops cleanly again.
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+
+        # Subsequent ACP restart uses OIDC cleanly.
+        restarted = build_agent(
+            FakeOidcSetup(session=True), environ_before_dotenv_load={}
+        )
+        await restarted.initialize(
+            protocol_version=1,
+            client_capabilities=ClientCapabilities(
+                field_meta={"auth-status-cli-oidc": True}
+            ),
+        )
+        status = await restarted.ext_method("auth/status", {})
+        assert status["authenticated"] is True
+        assert status["authState"] == AuthStateKind.CLI_OIDC.value
+
+    @pytest.mark.asyncio
+    async def test_revoked_keyring_legacy_vibe_key_401_recovers_via_oidc_and_cleans_up_dead_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import keyring
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        dead_key = "revoked-keyring-vibe-key"
+        stored: dict[str, str] = {"MISTRAL_API_KEY": dead_key}
+        monkeypatch.setattr(
+            keyring, "get_password", lambda _service, key: stored.get(key)
+        )
+        monkeypatch.setattr(
+            keyring, "delete_password", lambda _service, key: stored.pop(key, None)
+        )
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(dead_key, cache_whoami=False)
+
+        oidc = FakeOidcSetup()
+        browser = RecordingBrowser()
+        agent = build_agent(
+            oidc,
+            browser=browser,
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert "MISTRAL_API_KEY" not in stored
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+
+    @pytest.mark.asyncio
+    async def test_dead_key_cleanup_failure_never_fails_oidc_sign_in_and_oidc_wins_on_restart(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        import keyring
+
+        from vibe.setup.auth.whoami import load_api_key_scope
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        dead_key = "unremovable-dead-vibe-key"
+        stored: dict[str, str] = {"MISTRAL_API_KEY": dead_key}
+        delete_attempts = 0
+
+        def _failing_delete(_service: str, _key: str) -> None:
+            nonlocal delete_attempts
+            delete_attempts += 1
+            raise KeyringError("keyring locked")
+
+        monkeypatch.setattr(
+            keyring, "get_password", lambda _service, key: stored.get(key)
+        )
+        monkeypatch.setattr(keyring, "delete_password", _failing_delete)
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        principal = self._record_key_scope(dead_key, cache_whoami=False)
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(oidc, environ_before_dotenv_load={})
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert delete_attempts >= 1
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # Key could not be deleted, so scope metadata stays intact.
+        assert load_api_key_scope(principal) is not None
+
+        # Even with the dead key still in keyring, OIDC takes precedence on restart.
+        restarted = build_agent(
+            FakeOidcSetup(session=True), environ_before_dotenv_load={}
+        )
+        await restarted.initialize(
+            protocol_version=1,
+            client_capabilities=ClientCapabilities(
+                field_meta={"auth-status-cli-oidc": True}
+            ),
+        )
+        status = await restarted.ext_method("auth/status", {})
+        assert status["authenticated"] is True
+        assert status["authState"] == AuthStateKind.CLI_OIDC.value
+
+    @pytest.mark.asyncio
+    async def test_preserves_payg_workspace_key_after_401_oidc_recovery(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        payg_key = "payg-workspace-key"
+        env_file.write_text(f"MISTRAL_API_KEY={payg_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(
+            payg_key,
+            plan_type="api",
+            api_key_scope="workspace",
+            is_vibe_api_key=False,
+            cache_whoami=False,
+        )
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(
+            oidc, use_real_api_key_remover=True, environ_before_dotenv_load={}
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # PAYG workspace key is strictly preserved while OIDC takes precedence.
+        assert payg_key in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_preserves_unseen_unclassified_key_after_401_oidc_recovery(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        unseen_key = "unseen-key-never-called-whoami"
+        env_file.write_text(f"MISTRAL_API_KEY={unseen_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(
+            oidc, use_real_api_key_remover=True, environ_before_dotenv_load={}
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # Fail closed: never delete an unclassified key that could be PAYG.
+        assert unseen_key in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_preserves_shell_mistral_api_key_and_transitions_to_oidc_after_401(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        import os
+
+        for var in (
+            "CI",
+            "GITHUB_ACTIONS",
+            "BUILDKITE",
+            "GITLAB_CI",
+            "JENKINS_URL",
+            "CIRCLECI",
+            "TF_BUILD",
+            "VIBE_AUTH_MECHANISM",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        shell_key = "revoked-shell-key"
+        monkeypatch.setenv("MISTRAL_API_KEY", shell_key)
+        env_file = config_dir / ".env"
+        env_file.write_text("MISTRAL_API_KEY=other-stored-key\n", encoding="utf-8")
+        self._record_key_scope("other-stored-key", cache_whoami=False)
+
+        class _RealBehaviorOidcSetup(FakeOidcSetup):
+            async def poll(self, attempt_id: str) -> OidcPoll:
+                poll = await super().poll(attempt_id)
+                if poll.status == "completed":
+                    write_persisted_auth_mechanism(
+                        AuthMechanism.OIDC, ignore_shell_api_key=True
+                    )
+                return poll
+
+        oidc = _RealBehaviorOidcSetup()
+        agent = build_agent(
+            oidc,
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={"MISTRAL_API_KEY": shell_key},
+        )
+        await agent.initialize(
+            protocol_version=1,
+            client_capabilities=ClientCapabilities(
+                field_meta={"auth-status-cli-oidc": True}
+            ),
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert os.environ["MISTRAL_API_KEY"] == shell_key
+        assert "other-stored-key" in env_file.read_text(encoding="utf-8")
+        status = await agent.ext_method("auth/status", {})
+        assert status["authenticated"] is True
+        assert status["authState"] == AuthStateKind.CLI_OIDC.value
+
+    @pytest.mark.asyncio
+    async def test_preserves_custom_console_key_when_switching_to_mistral_oidc_and_reauths_custom_tenant(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        custom_key = "mais-custom-console-key"
+        env_file.write_text(f"MISTRAL_API_KEY={custom_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(custom_key, cache_whoami=False)
+
+        custom_provider = build_mistral_provider(
+            browser_auth_base_url="https://console.acme.internal",
+            browser_auth_api_base_url="https://console.acme.internal/api",
+        )
+
+        # (a) Switching from custom/MAIS console to Mistral SaaS after 401
+        #     completes OIDC while preserving the custom console key.
+        oidc = FakeOidcSetup()
+        agent = build_agent(
+            oidc,
+            provider=custom_provider,
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth", signInTarget="mistral")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert custom_key in env_file.read_text(encoding="utf-8")
+
+        # (b) Re-authenticating the same custom/MAIS console after 401 runs
+        #     BrowserSignInService instead of short-circuiting or using OIDC.
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        keys = RecordingKeyStore()
+        custom_agent = build_agent(
+            FakeOidcSetup(),
+            provider=custom_provider,
+            keys=keys,
+            browser_sign_in=MintingBrowserSignIn(),
+            environ_before_dotenv_load={},
+        )
+        await self._trigger_turn_401(custom_agent)
+        custom_resp = await custom_agent.authenticate("browser-auth")
+        assert custom_resp is not None and custom_resp.field_meta is not None
+        assert custom_resp.field_meta["browser-auth"]["status"] == "completed"
+        assert keys.saved == ["minted-key"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("oidc_customer_id", "expect_removed"),
+        [
+            pytest.param("cust-a", True, id="matching-account-removes-key"),
+            pytest.param("cust-b", False, id="different-account-preserves-key"),
+            pytest.param(None, False, id="unverified-account-preserves-key"),
+        ],
+    )
+    async def test_account_ownership_safety_when_cached_whoami_has_customer_id(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        config_dir: Path,
+        oidc_customer_id: str | None,
+        expect_removed: bool,
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        dead_key = "cached-whoami-legacy-key"
+        env_file.write_text(f"MISTRAL_API_KEY={dead_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(dead_key, customer_id="cust-a", cache_whoami=True)
+
+        async def _fetch_customer() -> str | None:
+            return oidc_customer_id
+
+        oidc = FakeOidcSetup()
+
+        async def context_loader() -> OnboardingContext:
+            return OnboardingContext(provider=build_mistral_provider())
+
+        agent = VibeAcpAgent(
+            onboarding_context_loader=context_loader,
+            oidc_setup=oidc,
+            browser_opener=RecordingBrowser(),
+            environ_before_dotenv_load={},
+            oidc_customer_id_fetcher=_fetch_customer,
+            oidc_poll_interval=0,
+        )
+        client = FakeClient()
+        agent.on_connect(client)
+        client.on_connect(agent)
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        assert (dead_key not in env_file.read_text(encoding="utf-8")) is expect_removed
+
+    @pytest.mark.asyncio
+    async def test_swapped_key_during_inflight_oidc_sign_in_is_preserved(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        old_key = "old-revoked-vibe-key"
+        new_key = "fresh-payg-key-written-mid-flight"
+        env_file.write_text(f"MISTRAL_API_KEY={old_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(old_key, cache_whoami=False)
+
+        class _SwapOnCompleteOidcSetup(FakeOidcSetup):
+            async def poll(self, attempt_id: str) -> OidcPoll:
+                poll = await super().poll(attempt_id)
+                if poll.status == "completed":
+                    env_file.write_text(
+                        f"MISTRAL_API_KEY={new_key}\n", encoding="utf-8"
+                    )
+                return poll
+
+        agent = build_agent(
+            _SwapOnCompleteOidcSetup(),
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+        await self._trigger_turn_401(agent)
+        await agent.authenticate("browser-auth")
+
+        assert new_key in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_expired_oidc_401_with_tokens_still_in_store_reauthenticates_instead_of_noop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from vibe.app_server.models import TurnErrorCode
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        write_persisted_auth_mechanism(AuthMechanism.OIDC)
+
+        # Tokens are still stored (has_session() == True), as when the model API
+        # rejects an access token with 401 without refresh returning invalid_grant.
+        oidc = FakeOidcSetup(session=True)
+        browser = RecordingBrowser()
+        agent = build_agent(oidc, browser=browser, environ_before_dotenv_load={})
+
+        # Before 401, eager authenticate no-ops cleanly.
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+        assert oidc.started == []
+
+        await self._trigger_turn_401(
+            agent,
+            code=TurnErrorCode.SIGN_IN_EXPIRED,
+            message="Your Mistral sign-in has expired or was revoked.",
+        )
+
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert browser.urls == [AUTHORIZATION_URL]
+
+        # After re-auth completes, eager authenticate no-ops again.
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+        assert oidc.started == ["attempt-1"]
+
+    @pytest.mark.asyncio
+    async def test_failed_reauth_keeps_reauth_required_and_successful_prompt_clears_it(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        from acp.schema import TextContentBlock
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=dead-key\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        failing_oidc = FakeOidcSetup(
+            polls=[
+                OidcPoll(status="waiting", authorization_url=AUTHORIZATION_URL),
+                OidcPoll(status="failed", detail="browser closed"),
+            ]
+        )
+        agent = build_agent(failing_oidc, environ_before_dotenv_load={})
+
+        # Unrelated third-party provider 401 does not invalidate Mistral.
+        await self._trigger_turn_401(agent, provider="openai")
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+        assert failing_oidc.started == []
+
+        # Mistral 401 arms re-auth; a failed attempt keeps it armed for retry.
+        await self._trigger_turn_401(agent, provider="mistral")
+        with pytest.raises(InternalError, match="browser closed"):
+            await agent.authenticate("browser-auth")
+        assert agent._auth.reauth_required is True
+
+        # A successful prompt on Mistral clears Mistral's re-auth without wiping
+        # unrelated provider rejections ("openai" never recovered).
+        session_id = self._attach_failing_session(agent, error=None)
+        await agent.prompt(session_id, [TextContentBlock(type="text", text="ok")])
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+        assert await agent._auth.can_skip_initial_auth() is True
+        assert agent._auth._reauth_required_providers == {"openai"}
+
+    @pytest.mark.asyncio
+    async def test_jetbrains_is_offered_auth_methods_after_401(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=dead-key\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        agent = build_agent(FakeOidcSetup(), environ_before_dotenv_load={})
+        jetbrains = Implementation(name="JetBrains.IntelliJ", version="1")
+
+        before = await agent.initialize(protocol_version=1, client_info=jetbrains)
+        assert before.auth_methods == []
+
+        # Unrelated provider 401 must not cause JetBrains to offer Mistral auth.
+        await self._trigger_turn_401(agent, provider="openai")
+        after_unrelated = await agent.initialize(
+            protocol_version=1, client_info=jetbrains
+        )
+        assert after_unrelated.auth_methods == []
+
+        await self._trigger_turn_401(agent, provider="mistral")
+
+        after = await agent.initialize(protocol_version=1, client_info=jetbrains)
+        assert after.auth_methods is not None
+        assert [m.id for m in after.auth_methods] == ["browser-auth"]
+
+    @pytest.mark.asyncio
+    async def test_preserves_different_keyring_key_when_dotenv_holds_rejected_vibe_key(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        import keyring
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        dead_vibe_key = "revoked-dotenv-vibe-key"
+        payg_keyring_key = "active-keyring-payg-workspace-key"
+        env_file.write_text(f"MISTRAL_API_KEY={dead_vibe_key}\n", encoding="utf-8")
+        stored: dict[str, str] = {"MISTRAL_API_KEY": payg_keyring_key}
+        monkeypatch.setattr(
+            keyring, "get_password", lambda _service, key: stored.get(key)
+        )
+        monkeypatch.setattr(
+            keyring, "delete_password", lambda _service, key: stored.pop(key, None)
+        )
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(dead_vibe_key, cache_whoami=False)
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(
+            oidc, use_real_api_key_remover=True, environ_before_dotenv_load={}
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # Per-store fingerprint matching: only the rejected .env key is removed;
+        # the different PAYG key in the OS keyring survives untouched.
+        assert stored.get("MISTRAL_API_KEY") == payg_keyring_key
+        assert dead_vibe_key not in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_preserves_key_when_cached_whoami_present_without_customer_id(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        dead_key = "cached-whoami-no-customer-id"
+        env_file.write_text(f"MISTRAL_API_KEY={dead_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(dead_key, customer_id=None, cache_whoami=True)
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(
+            oidc, use_real_api_key_remover=True, environ_before_dotenv_load={}
+        )
+
+        await self._trigger_turn_401(agent)
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # Cached whoami is present without customer_id -> fail closed.
+        assert dead_key in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_compact_401_arms_reauth_so_browser_auth_launches_oidc(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        from typing import cast
+        from unittest.mock import MagicMock
+
+        from acp import RequestError
+        from acp.schema import TextContentBlock
+
+        from vibe.acp.exceptions import UNAUTHENTICATED
+        from vibe.acp.session import AcpSession
+        from vibe.app_server.protocol import (
+            AppServerResponseError,
+            ProtocolError,
+            ProtocolErrorCode,
+        )
+        from vibe.app_server.session import AppServerSession
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=dead-key\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        oidc = FakeOidcSetup()
+        browser = RecordingBrowser()
+        agent = build_agent(oidc, browser=browser, environ_before_dotenv_load={})
+
+        app_server = MagicMock(spec=AppServerSession)
+        app_server.resources = MagicMock()
+        app_server.history = [MagicMock()]
+        app_server.compact = AsyncMock(
+            side_effect=AppServerResponseError(
+                ProtocolError(
+                    code=ProtocolErrorCode.UNAUTHORIZED,
+                    message="Invalid API key.",
+                    data={"provider": "mistral"},
+                )
+            )
+        )
+        from vibe.acp.commands.registry import AcpCommandRegistry
+
+        session = AcpSession(
+            session_id="session-compact-401",
+            app_server=cast(AppServerSession, app_server),
+            cwd=Path.cwd(),
+            commands=AcpCommandRegistry(),
+        )
+        agent.sessions[session.id] = session
+
+        with pytest.raises(RequestError) as exc_info:
+            await agent.prompt(
+                session.id, [TextContentBlock(type="text", text="/compact")]
+            )
+        assert exc_info.value.code == UNAUTHENTICATED
+
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert browser.urls == [AUTHORIZATION_URL]
+
+    @pytest.mark.asyncio
+    async def test_prompt_success_on_overridden_model_or_after_newer_401_preserves_reauth(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        from collections.abc import AsyncIterator
+        from typing import Any, cast
+        from unittest.mock import MagicMock
+
+        from acp.schema import TextContentBlock
+
+        from vibe.acp.session import AcpSession
+        from vibe.app_server.config import ConfigView, ModelConfigView
+        from vibe.app_server.events import AppServerEvent
+        from vibe.app_server.models import AgentStatsSnapshot
+        from vibe.app_server.session import AppServerSession
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=dead-key\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        oidc = FakeOidcSetup()
+        agent = build_agent(oidc, environ_before_dotenv_load={})
+
+        await self._trigger_turn_401(agent, provider="mistral")
+
+        # (a) A session running a non-default overridden model (e.g. third-party)
+        #     must not clear Mistral's re-auth requirement on success.
+        override_model = ModelConfigView(
+            name="gpt-4o",
+            alias="gpt-4o",
+            thinking="off",
+            supports_images=True,
+            display_name="GPT-4o",
+        )
+        config_view = ConfigView.model_construct(
+            active_model=override_model, default_model_alias="devstral-2"
+        )
+        other_app_server = MagicMock(spec=AppServerSession)
+        other_app_server.turn_active = False
+        other_app_server.unsolicited_events_pending = False
+        other_app_server.resources = MagicMock()
+        other_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        other_app_server.resources.config.current = config_view
+        other_app_server.resources.feedback.should_show = AsyncMock(return_value=False)
+        other_app_server.state.turns = []
+
+        async def ok_act(*_args: Any, **_kwargs: Any) -> AsyncIterator[AppServerEvent]:
+            if False:
+                yield
+
+        other_app_server.act = ok_act
+        other_session = AcpSession(
+            session_id="session-other-provider",
+            app_server=cast(AppServerSession, other_app_server),
+            cwd=Path.cwd(),
+            commands=MagicMock(),
+        )
+        agent.sessions[other_session.id] = other_session
+
+        await agent.prompt(
+            other_session.id, [TextContentBlock(type="text", text="hello")]
+        )
+        assert "mistral" in agent._auth._reauth_required_providers
+
+        # (b) A prompt that started before a concurrent newer 401 must not
+        #     clear that newer rejection when it completes.
+        racy_app_server = MagicMock(spec=AppServerSession)
+        racy_app_server.turn_active = False
+        racy_app_server.unsolicited_events_pending = False
+        racy_app_server.resources = MagicMock()
+        racy_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        racy_app_server.resources.feedback.should_show = AsyncMock(return_value=False)
+        racy_app_server.state.turns = []
+
+        async def racy_act(
+            *_args: Any, **_kwargs: Any
+        ) -> AsyncIterator[AppServerEvent]:
+            agent._auth.note_auth_required("mistral")
+            if False:
+                yield
+
+        racy_app_server.act = racy_act
+        racy_session = AcpSession(
+            session_id="session-racy",
+            app_server=cast(AppServerSession, racy_app_server),
+            cwd=Path.cwd(),
+            commands=MagicMock(),
+        )
+        agent.sessions[racy_session.id] = racy_session
+
+        await agent.prompt(racy_session.id, [TextContentBlock(type="text", text="hi")])
+        assert "mistral" in agent._auth._reauth_required_providers
+
+        # Auth still launches OIDC instead of no-oping.
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+
+    @pytest.mark.asyncio
+    async def test_unrelated_provider_retry_preserves_providerless_sign_in_requirement(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, tmp_path: Path
+    ) -> None:
+        from collections.abc import AsyncIterator
+        from typing import Any, cast
+        from unittest.mock import MagicMock
+
+        from acp import RequestError
+        from acp.schema import TextContentBlock
+
+        from vibe.acp.exceptions import UNAUTHENTICATED
+        from vibe.acp.session import AcpSession
+        from vibe.app_server.config import ConfigView, ModelConfigView
+        from vibe.app_server.events import AppServerEvent
+        from vibe.app_server.models import (
+            AgentStatsSnapshot,
+            PublicError,
+            TurnErrorCode,
+        )
+        from vibe.app_server.protocol import (
+            AppServerResponseError,
+            ProtocolError,
+            ProtocolErrorCode,
+        )
+        from vibe.app_server.session import AppServerSession, AppServerTurnError
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        (config_dir / ".env").write_text("MISTRAL_API_KEY=dead-key\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+
+        async def fail_start(_options: Any) -> AppServerSession:
+            raise AppServerResponseError(
+                ProtocolError(
+                    code=ProtocolErrorCode.UNAUTHORIZED,
+                    message="Authentication expired.",
+                )
+            )
+
+        oidc = FakeOidcSetup()
+        browser = RecordingBrowser()
+        agent = build_agent(
+            oidc,
+            session_starter=fail_start,
+            browser=browser,
+            environ_before_dotenv_load={},
+        )
+        cast(Any, agent)._command_controller.execute = AsyncMock(return_value=None)
+        cast(Any, agent)._record_skill_command = MagicMock()
+        cast(Any, agent)._prepare_turn_input = AsyncMock(return_value=MagicMock())
+
+        # 1. Provider-less sign-in error during session startup arms re-auth.
+        with pytest.raises(RequestError) as exc_info:
+            await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+        assert exc_info.value.code == UNAUTHENTICATED
+        assert agent._auth._reauth_required_providers == {None}
+        assert await agent._auth.can_skip_initial_auth() is False
+
+        # 2. On the same connection, an OpenAI prompt fails and then succeeds
+        #    on retry. Clearing OpenAI must not clear Mistral's provider-less
+        #    sign-in requirement.
+        openai_outcomes: list[PublicError | None] = [
+            PublicError(
+                code=TurnErrorCode.INVALID_API_KEY,
+                message="Invalid OpenAI API key.",
+                details={"provider": "openai", "httpStatus": 401},
+            ),
+            None,
+            PublicError(
+                code=TurnErrorCode.INVALID_API_KEY,
+                message="Authentication expired.",
+                details={"httpStatus": 401},
+            ),
+            None,
+        ]
+        openai_model = ModelConfigView(
+            name="gpt-4o",
+            alias="gpt-4o",
+            thinking="off",
+            supports_images=True,
+            display_name="GPT-4o",
+        )
+        openai_config = ConfigView.model_construct(
+            active_model=openai_model, default_model_alias="devstral-2"
+        )
+        openai_app_server = MagicMock(spec=AppServerSession)
+        openai_app_server.turn_active = False
+        openai_app_server.unsolicited_events_pending = False
+        openai_app_server.resources = MagicMock()
+        openai_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        openai_app_server.resources.config.current = openai_config
+        openai_app_server.resources.feedback.should_show = AsyncMock(return_value=False)
+        openai_app_server.state.turns = []
+
+        async def openai_act(
+            *_args: Any, **_kwargs: Any
+        ) -> AsyncIterator[AppServerEvent]:
+            outcome = openai_outcomes.pop(0)
+            if outcome is not None:
+                raise AppServerTurnError(outcome)
+            if False:
+                yield
+
+        openai_app_server.act = openai_act
+        openai_session = AcpSession(
+            session_id="session-openai",
+            app_server=cast(AppServerSession, openai_app_server),
+            cwd=tmp_path,
+            commands=MagicMock(),
+        )
+        agent.sessions[openai_session.id] = openai_session
+
+        with pytest.raises(RequestError) as openai_exc:
+            await agent.prompt(
+                openai_session.id, [TextContentBlock(type="text", text="first")]
+            )
+        assert openai_exc.value.code == UNAUTHENTICATED
+        assert agent._auth._reauth_required_providers == {None, "openai"}
+
+        await agent.prompt(
+            openai_session.id, [TextContentBlock(type="text", text="retry")]
+        )
+        assert agent._auth._reauth_required_providers == {None}
+        assert agent._auth.reauth_required is True
+        assert await agent._auth.can_skip_initial_auth() is False
+
+        # A provider-less failure + retry on an overridden non-default model
+        # also must not clear the active provider's sign-in requirement.
+        with pytest.raises(RequestError) as providerless_override_exc:
+            await agent.prompt(
+                openai_session.id, [TextContentBlock(type="text", text="third")]
+            )
+        assert providerless_override_exc.value.code == UNAUTHENTICATED
+        await agent.prompt(
+            openai_session.id, [TextContentBlock(type="text", text="fourth")]
+        )
+        assert agent._auth._reauth_required_providers == {None}
+        assert await agent._auth.can_skip_initial_auth() is False
+
+        # 3. Once a Mistral (active/default provider) prompt succeeds, the
+        #    original sign-in requirement clears.
+        mistral_model = ModelConfigView(
+            name="devstral-2",
+            alias="devstral-2",
+            thinking="off",
+            supports_images=True,
+            display_name="Devstral 2",
+        )
+        mistral_config = ConfigView.model_construct(
+            active_model=mistral_model, default_model_alias="devstral-2"
+        )
+        mistral_app_server = MagicMock(spec=AppServerSession)
+        mistral_app_server.turn_active = False
+        mistral_app_server.unsolicited_events_pending = False
+        mistral_app_server.resources = MagicMock()
+        mistral_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        mistral_app_server.resources.config.current = mistral_config
+        mistral_app_server.resources.feedback.should_show = AsyncMock(
+            return_value=False
+        )
+        mistral_app_server.state.turns = []
+
+        async def mistral_act(
+            *_args: Any, **_kwargs: Any
+        ) -> AsyncIterator[AppServerEvent]:
+            if False:
+                yield
+
+        mistral_app_server.act = mistral_act
+        mistral_session = AcpSession(
+            session_id="session-mistral",
+            app_server=cast(AppServerSession, mistral_app_server),
+            cwd=tmp_path,
+            commands=MagicMock(),
+        )
+        agent.sessions[mistral_session.id] = mistral_session
+
+        await agent.prompt(
+            mistral_session.id, [TextContentBlock(type="text", text="hi mistral")]
+        )
+        assert agent._auth._reauth_required_providers == set()
+        assert agent._auth.reauth_required is False
+        assert await agent._auth.can_skip_initial_auth() is True
+        assert await agent.authenticate("browser-auth") == AuthenticateResponse()
+        assert oidc.started == []
+
+        # 4. Re-triggering the startup error and retrying OpenAI still forces
+        #    browser-auth to launch OIDC until Mistral itself re-authenticates.
+        with pytest.raises(RequestError):
+            await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+        openai_outcomes.extend([
+            PublicError(
+                code=TurnErrorCode.INVALID_API_KEY,
+                message="Invalid OpenAI API key.",
+                details={"provider": "openai", "httpStatus": 401},
+            ),
+            None,
+        ])
+        with pytest.raises(RequestError):
+            await agent.prompt(
+                openai_session.id, [TextContentBlock(type="text", text="fail")]
+            )
+        await agent.prompt(
+            openai_session.id, [TextContentBlock(type="text", text="recover")]
+        )
+        assert agent._auth._reauth_required_providers == {None}
+
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert browser.urls == [AUTHORIZATION_URL]
+        assert agent._auth._reauth_required_providers == set()
+
+    @pytest.mark.asyncio
+    async def test_providerless_sign_in_requirement_respects_non_mistral_active_provider(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from collections.abc import AsyncIterator
+        from typing import Any, cast
+        from unittest.mock import MagicMock
+
+        from acp import RequestError
+        from acp.schema import TextContentBlock
+
+        from vibe.acp.exceptions import UNAUTHENTICATED
+        from vibe.acp.session import AcpSession
+        from vibe.app_server.config import ConfigView, ModelConfigView
+        from vibe.app_server.events import AppServerEvent
+        from vibe.app_server.models import (
+            AgentStatsSnapshot,
+            PublicError,
+            TurnErrorCode,
+        )
+        from vibe.app_server.protocol import (
+            AppServerResponseError,
+            ProtocolError,
+            ProtocolErrorCode,
+        )
+        from vibe.app_server.session import AppServerSession, AppServerTurnError
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test-openai")
+        openai_provider = ProviderConfig(
+            name="openai",
+            api_base="https://api.openai.com/v1",
+            api_key_env_var="OPENAI_API_KEY",
+            backend=Backend.GENERIC,
+        )
+
+        async def fail_start(_options: Any) -> AppServerSession:
+            raise AppServerResponseError(
+                ProtocolError(
+                    code=ProtocolErrorCode.UNAUTHORIZED,
+                    message="Authentication expired.",
+                )
+            )
+
+        agent = build_agent(
+            FakeOidcSetup(),
+            session_starter=fail_start,
+            provider=openai_provider,
+            environ_before_dotenv_load={"OPENAI_API_KEY": "sk-test-openai"},
+        )
+        cast(Any, agent)._command_controller.execute = AsyncMock(return_value=None)
+        cast(Any, agent)._record_skill_command = MagicMock()
+        cast(Any, agent)._prepare_turn_input = AsyncMock(return_value=MagicMock())
+
+        with pytest.raises(RequestError) as exc_info:
+            await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
+        assert exc_info.value.code == UNAUTHENTICATED
+        assert agent._auth._reauth_required_providers == {None}
+
+        # When OpenAI is the active provider, a Mistral failure + retry must
+        # only clear Mistral and preserve the provider-less requirement.
+        mistral_outcomes: list[PublicError | None] = [
+            PublicError(
+                code=TurnErrorCode.INVALID_API_KEY,
+                message="Invalid Mistral API key.",
+                details={"provider": "mistral", "httpStatus": 401},
+            ),
+            None,
+        ]
+        mistral_override = ConfigView.model_construct(
+            active_model=ModelConfigView(
+                name="devstral-2",
+                alias="devstral-2",
+                thinking="off",
+                supports_images=True,
+                display_name="Devstral 2",
+            ),
+            default_model_alias="gpt-4o",
+        )
+        mistral_app_server = MagicMock(spec=AppServerSession)
+        mistral_app_server.turn_active = False
+        mistral_app_server.unsolicited_events_pending = False
+        mistral_app_server.resources = MagicMock()
+        mistral_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        mistral_app_server.resources.config.current = mistral_override
+        mistral_app_server.resources.feedback.should_show = AsyncMock(
+            return_value=False
+        )
+        mistral_app_server.state.turns = []
+
+        async def mistral_act(
+            *_args: Any, **_kwargs: Any
+        ) -> AsyncIterator[AppServerEvent]:
+            outcome = mistral_outcomes.pop(0)
+            if outcome is not None:
+                raise AppServerTurnError(outcome)
+            if False:
+                yield
+
+        mistral_app_server.act = mistral_act
+        mistral_session = AcpSession(
+            session_id="session-mistral-override",
+            app_server=cast(AppServerSession, mistral_app_server),
+            cwd=tmp_path,
+            commands=MagicMock(),
+        )
+        agent.sessions[mistral_session.id] = mistral_session
+
+        with pytest.raises(RequestError):
+            await agent.prompt(
+                mistral_session.id, [TextContentBlock(type="text", text="fail")]
+            )
+        await agent.prompt(
+            mistral_session.id, [TextContentBlock(type="text", text="retry")]
+        )
+        assert agent._auth._reauth_required_providers == {None}
+        assert await agent._auth.can_skip_initial_auth() is False
+
+        # Recovering on the active OpenAI provider clears the provider-less entry.
+        openai_outcomes: list[PublicError | None] = [
+            PublicError(
+                code=TurnErrorCode.INVALID_API_KEY,
+                message="Invalid OpenAI API key.",
+                details={"provider": "openai", "httpStatus": 401},
+            ),
+            None,
+        ]
+        openai_override = ConfigView.model_construct(
+            active_model=ModelConfigView(
+                name="gpt-4.1",
+                alias="gpt-4.1",
+                thinking="off",
+                supports_images=True,
+                display_name="GPT-4.1",
+            ),
+            default_model_alias="gpt-4o",
+        )
+        openai_app_server = MagicMock(spec=AppServerSession)
+        openai_app_server.turn_active = False
+        openai_app_server.unsolicited_events_pending = False
+        openai_app_server.resources = MagicMock()
+        openai_app_server.resources.runtime.stats = AgentStatsSnapshot()
+        openai_app_server.resources.config.current = openai_override
+        openai_app_server.resources.feedback.should_show = AsyncMock(return_value=False)
+        openai_app_server.state.turns = []
+
+        async def openai_act(
+            *_args: Any, **_kwargs: Any
+        ) -> AsyncIterator[AppServerEvent]:
+            outcome = openai_outcomes.pop(0)
+            if outcome is not None:
+                raise AppServerTurnError(outcome)
+            if False:
+                yield
+
+        openai_app_server.act = openai_act
+        openai_session = AcpSession(
+            session_id="session-openai-active",
+            app_server=cast(AppServerSession, openai_app_server),
+            cwd=tmp_path,
+            commands=MagicMock(),
+        )
+        agent.sessions[openai_session.id] = openai_session
+
+        with pytest.raises(RequestError):
+            await agent.prompt(
+                openai_session.id, [TextContentBlock(type="text", text="fail")]
+            )
+        await agent.prompt(
+            openai_session.id, [TextContentBlock(type="text", text="retry")]
+        )
+        assert agent._auth._reauth_required_providers == set()
+        assert await agent._auth.can_skip_initial_auth() is True
+
+    @pytest.mark.asyncio
+    async def test_cancelled_retry_after_401_preserves_reauth_required(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        """Finding 1: a 401 followed by a retry cancelled before the model
+        replies must NOT clear the sign-in requirement.
+        """
+        from acp.schema import TextContentBlock
+
+        from vibe.app_server.models import PublicTurn, PublicTurnStatus
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        dead_key = "revoked-key-cancelled-retry"
+        env_file.write_text(f"MISTRAL_API_KEY={dead_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(dead_key, cache_whoami=False)
+
+        oidc = FakeOidcSetup()
+        browser = RecordingBrowser()
+        agent = build_agent(
+            oidc,
+            browser=browser,
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+
+        # 1. Initial prompt fails with HTTP 401 -> arms re-auth.
+        await self._trigger_turn_401(agent, provider="mistral")
+        assert agent._auth.reauth_required is True
+
+        # 2. Retry prompt is interrupted/cancelled before the model replies.
+        retry_session_id = self._attach_failing_session(agent, error=None)
+        retry_session = agent.sessions[retry_session_id]
+        retry_session.app_server.state.turns = [
+            PublicTurn(
+                id="turn-cancelled",
+                session_id=retry_session_id,
+                status=PublicTurnStatus.INTERRUPTED,
+                started_at=1,
+                completed_at=2,
+            )
+        ]
+        prompt_response = await agent.prompt(
+            retry_session_id, [TextContentBlock(type="text", text="retry")]
+        )
+        assert prompt_response.stop_reason == "cancelled"
+        assert agent._auth.reauth_required is True
+        assert await agent._auth.can_skip_initial_auth() is False
+
+        # 3. Also verify mid-turn cancel when no turn record was written yet.
+        retry_session.app_server.state.turns = []
+
+        async def _cancelled_act(*_args: object, **_kwargs: object):
+            await retry_session.cancel_prompt()
+            if False:
+                yield
+
+        retry_session.app_server.act = _cancelled_act
+        await agent.prompt(
+            retry_session_id, [TextContentBlock(type="text", text="retry-2")]
+        )
+        assert agent._auth.reauth_required is True
+
+        # 4. Next browser-auth must still launch OIDC instead of skipping.
+        auth_response = await agent.authenticate("browser-auth")
+        assert auth_response is not None and auth_response.field_meta is not None
+        assert auth_response.field_meta["browser-auth"]["status"] == "completed"
+        assert oidc.started == ["attempt-1"]
+        assert browser.urls == [AUTHORIZATION_URL]
+        assert dead_key not in env_file.read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["delegated", "browser"])
+    async def test_oidc_sign_in_without_prior_401_preserves_working_key_even_when_customer_id_matches(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, method: str
+    ) -> None:
+        """Finding 2: delegated or browser OIDC sign-in with NO prior 401 must
+        leave a working API key untouched even when cached customer_id matches.
+        """
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        working_key = "working-legacy-vibe-key-no-401"
+        env_file.write_text(f"MISTRAL_API_KEY={working_key}\n", encoding="utf-8")
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(working_key, customer_id="cust-a", cache_whoami=True)
+
+        customer_lookup_calls = 0
+
+        async def _fetch_matching_customer() -> str | None:
+            nonlocal customer_lookup_calls
+            customer_lookup_calls += 1
+            return "cust-a"
+
+        oidc = FakeOidcSetup()
+
+        async def context_loader() -> OnboardingContext:
+            if method == "browser":
+                # Different tenant forces browser-auth to run OIDC without a 401.
+                return OnboardingContext(
+                    provider=build_mistral_provider(
+                        browser_auth_base_url="https://console.acme.internal",
+                        browser_auth_api_base_url="https://console.acme.internal/api",
+                    )
+                )
+            return OnboardingContext(provider=build_mistral_provider())
+
+        agent = VibeAcpAgent(
+            onboarding_context_loader=context_loader,
+            oidc_setup=oidc,
+            browser_opener=RecordingBrowser(),
+            environ_before_dotenv_load={},
+            oidc_customer_id_fetcher=_fetch_matching_customer,
+            oidc_poll_interval=0,
+        )
+        client = FakeClient()
+        agent.on_connect(client)
+        client.on_connect(agent)
+
+        assert agent._auth.reauth_required is False
+        if method == "delegated":
+            started = await agent.authenticate(
+                "browser-auth-delegated", action="start", signInTarget="mistral"
+            )
+            assert started is not None and started.field_meta is not None
+            attempt_id = started.field_meta["browser-auth-delegated"]["attemptId"]
+            completed = await agent.authenticate(
+                "browser-auth-delegated", action="complete", attemptId=attempt_id
+            )
+            assert completed is not None and completed.field_meta is not None
+            assert (
+                completed.field_meta["browser-auth-delegated"]["status"] == "completed"
+            )
+        else:
+            completed = await agent.authenticate("browser-auth", signInTarget="mistral")
+            assert completed is not None and completed.field_meta is not None
+            assert completed.field_meta["browser-auth"]["status"] == "completed"
+
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        assert working_key in env_file.read_text(encoding="utf-8")
+        assert customer_lookup_calls == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store", ["dotenv", "keyring"])
+    async def test_replacement_key_saved_after_401_before_signin_starts_is_preserved(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, store: str
+    ) -> None:
+        """Finding 3 (Race 1): key A gets a 401, another client saves key B
+        before sign-in starts -> sign-in must NOT snapshot or remove key B.
+        """
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.utils.keyring import (
+            API_KEY_KEYRING_SERVICE,
+            clear_api_key_keyring_cache,
+            get_api_key_from_keyring,
+        )
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        key_a = "rejected-key-a-before-signin"
+        key_b = "replacement-key-b-before-signin"
+        backend = FakeKeyring()
+        if store == "dotenv":
+            env_file.write_text(f"MISTRAL_API_KEY={key_a}\n", encoding="utf-8")
+        else:
+            monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+            backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = key_a
+            keyring.set_keyring(backend)
+            clear_api_key_keyring_cache()
+            # Populate process cache with key A to verify fresh uncached reads.
+            assert get_api_key_from_keyring("MISTRAL_API_KEY") == key_a
+
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        # Even if both A and B have eligible legacy Vibe metadata with matching
+        # customer_id, only A was rejected so B must never be deleted.
+        self._record_key_scope(key_a, customer_id="cust-a", cache_whoami=True)
+        self._record_key_scope(key_b, customer_id="cust-a", cache_whoami=True)
+
+        async def _fetch_matching_customer() -> str | None:
+            return "cust-a"
+
+        async def context_loader() -> OnboardingContext:
+            return OnboardingContext(provider=build_mistral_provider())
+
+        agent = VibeAcpAgent(
+            onboarding_context_loader=context_loader,
+            oidc_setup=FakeOidcSetup(),
+            browser_opener=RecordingBrowser(),
+            environ_before_dotenv_load={},
+            oidc_customer_id_fetcher=_fetch_matching_customer,
+            oidc_poll_interval=0,
+        )
+        client = FakeClient()
+        agent.on_connect(client)
+        client.on_connect(agent)
+
+        # 1. Key A gets HTTP 401 -> captures fingerprint of A.
+        await self._trigger_turn_401(agent, provider="mistral")
+
+        # 2. Another client writes replacement key B before sign-in starts.
+        if store == "dotenv":
+            env_file.write_text(f"MISTRAL_API_KEY={key_b}\n", encoding="utf-8")
+        else:
+            backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = key_b
+
+        # 3. OIDC sign-in completes -> key B survives intact.
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        if store == "dotenv":
+            assert key_b in env_file.read_text(encoding="utf-8")
+        else:
+            assert (
+                backend.store.get((API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")) == key_b
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("store", ["dotenv", "keyring"])
+    async def test_replacement_key_saved_during_async_account_lookup_is_preserved(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path, store: str
+    ) -> None:
+        """Finding 3 (Race 2): key A gets a 401, sign-in snapshots A, and
+        another client saves key B while waiting for the async account lookup
+        -> fresh read after lookup must abort removal and keep key B intact.
+        """
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.utils.keyring import (
+            API_KEY_KEYRING_SERVICE,
+            clear_api_key_keyring_cache,
+            get_api_key_from_keyring,
+        )
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        env_file = config_dir / ".env"
+        key_a = "rejected-key-a-during-lookup"
+        key_b = "replacement-key-b-during-lookup"
+        backend = FakeKeyring()
+        if store == "dotenv":
+            env_file.write_text(f"MISTRAL_API_KEY={key_a}\n", encoding="utf-8")
+        else:
+            monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+            backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = key_a
+            keyring.set_keyring(backend)
+            clear_api_key_keyring_cache()
+            # Populate process cache with key A so stale cache reads would fail.
+            assert get_api_key_from_keyring("MISTRAL_API_KEY") == key_a
+
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(key_a, customer_id="cust-a", cache_whoami=True)
+
+        async def _swap_during_account_lookup() -> str | None:
+            if store == "dotenv":
+                env_file.write_text(f"MISTRAL_API_KEY={key_b}\n", encoding="utf-8")
+            else:
+                backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = key_b
+            return "cust-a"
+
+        async def context_loader() -> OnboardingContext:
+            return OnboardingContext(provider=build_mistral_provider())
+
+        agent = VibeAcpAgent(
+            onboarding_context_loader=context_loader,
+            oidc_setup=FakeOidcSetup(),
+            browser_opener=RecordingBrowser(),
+            environ_before_dotenv_load={},
+            oidc_customer_id_fetcher=_swap_during_account_lookup,
+            oidc_poll_interval=0,
+        )
+        client = FakeClient()
+        agent.on_connect(client)
+        client.on_connect(agent)
+
+        await self._trigger_turn_401(agent, provider="mistral")
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        if store == "dotenv":
+            assert key_b in env_file.read_text(encoding="utf-8")
+        else:
+            assert (
+                backend.store.get((API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")) == key_b
+            )
+
+    @pytest.mark.asyncio
+    async def test_unidentifiable_rejected_key_at_401_leaves_storage_untouched(
+        self, monkeypatch: pytest.MonkeyPatch, config_dir: Path
+    ) -> None:
+        """Finding 3 (fail-closed): when the rejected key cannot be identified
+        at 401 time (e.g. keyring was locked during the 401), storage is left
+        alone even if an eligible key is readable when sign-in starts.
+        """
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.utils.keyring import (
+            API_KEY_KEYRING_SERVICE,
+            clear_api_key_keyring_cache,
+        )
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+        key_b = "key-readable-only-after-401"
+        locked_backend = FakeKeyring(error=KeyringError("keychain locked"))
+        keyring.set_keyring(locked_backend)
+        clear_api_key_keyring_cache()
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(key_b, cache_whoami=False)
+
+        agent = build_agent(
+            FakeOidcSetup(),
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+
+        # 401 occurs while keyring is locked -> rejected key cannot be identified.
+        await self._trigger_turn_401(agent, provider="mistral")
+
+        # Keyring unlocks before sign-in starts and holds key_b.
+        unlocked_backend = FakeKeyring()
+        unlocked_backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = key_b
+        keyring.set_keyring(unlocked_backend)
+        clear_api_key_keyring_cache()
+
+        response = await agent.authenticate("browser-auth")
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert (
+            unlocked_backend.store.get((API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY"))
+            == key_b
+        )
+
+    @pytest.mark.asyncio
+    async def test_legacy_keyring_different_workspace_key_survives_current_service_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 4: when the current keyring service holds rejected key A and
+        the legacy keyring service holds a different workspace key B, cleanup
+        deletes ONLY key A and leaves key B intact.
+        """
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.setup.auth.whoami import load_api_key_scope
+        from vibe.utils.keyring import (
+            API_KEY_KEYRING_SERVICE,
+            LEGACY_API_KEY_KEYRING_SERVICES,
+            clear_api_key_keyring_cache,
+        )
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+        legacy_service = LEGACY_API_KEY_KEYRING_SERVICES[0]
+        rejected_key_a = "rejected-vibe-key-in-current-service"
+        workspace_key_b = "different-workspace-key-in-legacy-service"
+
+        backend = FakeKeyring()
+        backend.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = rejected_key_a
+        backend.store[(legacy_service, "MISTRAL_API_KEY")] = workspace_key_b
+        keyring.set_keyring(backend)
+        clear_api_key_keyring_cache()
+
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        principal_a = self._record_key_scope(rejected_key_a, cache_whoami=False)
+
+        agent = build_agent(
+            FakeOidcSetup(),
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+
+        await self._trigger_turn_401(agent, provider="mistral")
+        response = await agent.authenticate("browser-auth")
+
+        assert response is not None and response.field_meta is not None
+        assert response.field_meta["browser-auth"]["status"] == "completed"
+        assert read_persisted_auth_mechanism() is AuthMechanism.OIDC
+        # Only rejected key A in current service is removed; workspace key B in
+        # legacy service survives untouched.
+        assert (API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY") not in backend.store
+        assert backend.store.get((legacy_service, "MISTRAL_API_KEY")) == workspace_key_b
+        assert load_api_key_scope(principal_a) is None
+
+    @pytest.mark.asyncio
+    async def test_legacy_keyring_only_rejected_key_is_cleaned_up_without_affecting_current(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 4 complement: when only the legacy keyring service holds
+        rejected key A, cleanup removes it; when the current service holds a
+        different PAYG key B (higher precedence), neither entry is touched.
+        """
+        import keyring
+
+        from tests.stubs.fake_keyring import FakeKeyring
+        from vibe.utils.keyring import (
+            API_KEY_KEYRING_SERVICE,
+            LEGACY_API_KEY_KEYRING_SERVICES,
+            clear_api_key_keyring_cache,
+        )
+
+        monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+        monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+        legacy_service = LEGACY_API_KEY_KEYRING_SERVICES[0]
+        rejected_legacy_key = "rejected-vibe-key-in-legacy-service"
+
+        # (a) Legacy service alone holds rejected key A -> deleted.
+        backend = FakeKeyring()
+        backend.store[(legacy_service, "MISTRAL_API_KEY")] = rejected_legacy_key
+        keyring.set_keyring(backend)
+        clear_api_key_keyring_cache()
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(rejected_legacy_key, cache_whoami=False)
+
+        agent = build_agent(
+            FakeOidcSetup(),
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+        await self._trigger_turn_401(agent, provider="mistral")
+        await agent.authenticate("browser-auth")
+        assert (legacy_service, "MISTRAL_API_KEY") not in backend.store
+
+        # (b) Current service holds PAYG key B (higher precedence) and legacy
+        #     holds dead Vibe key A -> 401 rejected B (PAYG), so neither is deleted.
+        payg_key_b = "active-payg-key-in-current-service"
+        backend2 = FakeKeyring()
+        backend2.store[(API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY")] = payg_key_b
+        backend2.store[(legacy_service, "MISTRAL_API_KEY")] = rejected_legacy_key
+        keyring.set_keyring(backend2)
+        clear_api_key_keyring_cache()
+        write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+        self._record_key_scope(
+            payg_key_b,
+            plan_type="api",
+            api_key_scope="workspace",
+            is_vibe_api_key=False,
+            cache_whoami=False,
+        )
+
+        agent2 = build_agent(
+            FakeOidcSetup(),
+            use_real_api_key_remover=True,
+            environ_before_dotenv_load={},
+        )
+        await self._trigger_turn_401(agent2, provider="mistral")
+        await agent2.authenticate("browser-auth")
+        assert (
+            backend2.store.get((API_KEY_KEYRING_SERVICE, "MISTRAL_API_KEY"))
+            == payg_key_b
+        )
+        assert (
+            backend2.store.get((legacy_service, "MISTRAL_API_KEY"))
+            == rejected_legacy_key
+        )

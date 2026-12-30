@@ -197,6 +197,23 @@ async def test_session_delete_extension_still_removes_a_saved_session(
 
 
 @pytest.mark.asyncio
+async def test_session_delete_extension_of_an_unknown_session_succeeds_silently(
+    saved_session: Path, sentry_events: list[dict[str, Any]]
+) -> None:
+    agent = _create_acp_agent()
+    try:
+        result = await agent.ext_method(
+            "session/delete", {"sessionId": "never-existed"}
+        )
+    finally:
+        await agent.close()
+
+    assert result == {}
+    assert saved_session.exists()
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
 async def test_session_delete_request_on_the_wire_removes_a_saved_session(
     saved_session: Path,
 ) -> None:

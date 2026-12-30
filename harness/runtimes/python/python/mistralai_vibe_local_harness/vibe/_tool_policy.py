@@ -129,6 +129,19 @@ def call_key(tool_name: str, arguments: JsonObject) -> tuple[str, str]:
     return tool_name, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+_DISPLAY_ONLY_ARGUMENTS: dict[str, frozenset[str]] = {
+    "file_system.bash": frozenset({"description"}),
+    "process.start": frozenset({"description"}),
+}
+
+
+def without_display_only_arguments(tool_name: str, arguments: JsonObject) -> JsonObject:
+    hidden = _DISPLAY_ONLY_ARGUMENTS.get(tool_name, frozenset())
+    if hidden.isdisjoint(arguments):
+        return arguments
+    return {key: value for key, value in arguments.items() if key not in hidden}
+
+
 __all__ = [
     "ToolPolicy",
     "ToolPolicyAllow",
@@ -140,4 +153,5 @@ __all__ = [
     "ToolPolicyRules",
     "ToolPolicySettlement",
     "call_key",
+    "without_display_only_arguments",
 ]

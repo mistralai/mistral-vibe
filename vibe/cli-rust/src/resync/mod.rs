@@ -54,9 +54,9 @@ pub enum Gate {
         read: u64,
         held: Held,
         lossy: bool,
-        /// The answer of an earlier read of this session that was lossy: adopted only if no later
-        /// read lands.
-        set_aside: Option<Box<PublicSessionState>>,
+        /// The answer of an earlier read of this session that was lossy, with its number: adopted
+        /// only if no later read lands.
+        set_aside: Option<(u64, Box<PublicSessionState>)>,
     },
     /// The read answered at `event_id`: that session's events up to it are already in.
     Caught {
@@ -74,10 +74,12 @@ impl Default for Gate {
     }
 }
 
-/// Session events kept aside while a read is in flight, in order, with their size.
+/// Session events kept aside while a read is in flight, in order, with their size. Each says
+/// whether it was received, that is applied up to the gate (`event_handler::apply_notification`),
+/// or stored unapplied, as the worktree wait does.
 #[derive(Clone, Debug, Default)]
 pub struct Held {
-    events: Vec<Notification>,
+    events: Vec<(Notification, bool)>,
     bytes: usize,
 }
 

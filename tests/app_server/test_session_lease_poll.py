@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 import json
 import os
 from pathlib import Path
@@ -21,15 +21,20 @@ from vibe.core.session import session_lease
 
 SESSION_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_SESSION_ID = "66666666-7777-8888-9999-000000000000"
-HOLD_LEASE = """
+HOLD_LEASES = """
 import sys
 from pathlib import Path
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
 
-lease = SessionLease(Path(sys.argv[1]), sys.argv[2]).acquire()
+leases = [SessionLease(Path(sys.argv[1]), session_id).acquire() for session_id in sys.argv[2:]]
 print("held", flush=True)
 sys.stdin.read()
 """
+HELD_BY_ONE_PROCESS = (
+    "aaaaaaaa-0000-0000-0000-000000000001",
+    "aaaaaaaa-0000-0000-0000-000000000002",
+    "aaaaaaaa-0000-0000-0000-000000000003",
+)
 CAN_AWAIT_PROCESS_EXIT = sys.platform in {"linux", "darwin"}
 pytestmark = pytest.mark.usefixtures("host_platform")
 
@@ -44,14 +49,14 @@ def _poll_rarely(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _hold_lease_in_another_process(
-    root: Path, session_id: str = SESSION_ID
+    root: Path, *session_ids: str
 ) -> asyncio.subprocess.Process:
     holder = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
-        HOLD_LEASE,
+        HOLD_LEASES,
         str(root),
-        session_id,
+        *(session_ids or (SESSION_ID,)),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
     )
@@ -328,6 +333,7 @@ async def test_does_not_spin_on_a_holder_this_process_cannot_see(
     def invisible(_pid: int) -> None:
         raise ProcessLookupError
 
+    holder = await _hold_lease_in_another_process(tmp_path)
     _poll_rarely(monkeypatch)
     reads = 0
     read_holders = _session_lease_poll._read_held_leases
@@ -339,17 +345,63 @@ async def test_does_not_spin_on_a_holder_this_process_cannot_see(
 
     monkeypatch.setattr(_session_lease_poll, "_process_exit_descriptor", invisible)
     monkeypatch.setattr(_session_lease_poll, "_read_held_leases", counted)
-    lease = SessionLease(tmp_path, SESSION_ID).acquire()
     updates = watch_session_leases(tmp_path)
     try:
-        assert await anext(updates) == {SESSION_ID: LeaseHolder(os.getpid())}
+        assert await anext(updates) == {SESSION_ID: LeaseHolder(holder.pid)}
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(anext(updates), 0.5)
     finally:
         await updates.aclose()
-        lease.release()
+        holder.kill()
+        await holder.wait()
 
     assert reads <= 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not CAN_AWAIT_PROCESS_EXIT, reason="no process exit notifications")
+async def test_watches_each_holder_process_once_and_not_this_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared server holds dozens of sessions: one exit descriptor per
+    session kept one file descriptor per open session of the machine
+    (VIBE-7853). One per holder process, and none for this process.
+    """
+    opened: list[int] = []
+    open_descriptor = _session_lease_poll._process_exit_descriptor
+
+    def counted(pid: int) -> tuple[int, Callable[[], None]] | None:
+        opened.append(pid)
+        return open_descriptor(pid)
+
+    _poll_rarely(monkeypatch)
+    monkeypatch.setattr(_session_lease_poll, "_process_exit_descriptor", counted)
+    holder = await _hold_lease_in_another_process(tmp_path, *HELD_BY_ONE_PROCESS)
+    own = SessionLease(tmp_path, SESSION_ID).acquire()
+    updates = watch_session_leases(tmp_path)
+    try:
+        assert await anext(updates) == {
+            SESSION_ID: LeaseHolder(os.getpid()),
+            **{
+                session_id: LeaseHolder(holder.pid)
+                for session_id in HELD_BY_ONE_PROCESS
+            },
+        }
+        assert opened == [holder.pid]
+
+        holder.kill()
+        await holder.wait()
+
+        assert await asyncio.wait_for(anext(updates), 5) == dict.fromkeys(
+            HELD_BY_ONE_PROCESS
+        )
+        assert opened == [holder.pid]
+    finally:
+        await updates.aclose()
+        own.release()
+        if holder.returncode is None:
+            holder.kill()
+            await holder.wait()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="pidfd_open is Linux-only")

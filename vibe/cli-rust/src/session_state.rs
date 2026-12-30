@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::app::{App, Status};
 use crate::server::{Client, PublicSessionState};
-use crate::{approval, message_queue, sessions_page, subagents, ui};
+use crate::{approval, message_queue, question_app, sessions_page, subagents, ui};
 
 /// How a state lands on what the client already shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,8 @@ pub fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, mo
     let ordered = matches!(mode, Adopt::Live | Adopt::Resync);
     if let Some(active) = state.active_callbacks.as_deref().filter(|_| ordered) {
         approval::reconcile_snapshot(app, &state.session.id, active);
+        let history = state.history.as_deref().unwrap_or_default();
+        question_app::reconcile_snapshot(app, &state.session.id, state.event_id, active, history);
     }
     sync_retrying_label(app, state);
     app.expand_rebuilt_tools();

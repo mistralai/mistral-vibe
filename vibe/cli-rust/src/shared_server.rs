@@ -7,15 +7,19 @@ mod elect;
 pub mod endpoint;
 mod environment;
 pub mod gates;
+pub mod heartbeat;
 pub mod hello;
 pub mod host_ids;
 pub mod key;
+pub mod mode;
 pub mod outcome;
 #[cfg(windows)]
 mod pipe;
+pub mod reconnect;
 pub mod registry;
 pub mod report;
 pub mod run_dir;
+pub mod server_env;
 pub mod spawn;
 mod start;
 pub mod status;
@@ -32,5 +36,6 @@ pub use connect::{connect, rendezvous_for, resolved_vibe_home, Attempted, Shared
 pub use elect::{descends_from, parent_pid};
 pub use endpoint::SharedEndpoint;
 pub use environment::{connection_environment, ConnectionEnvironment};
-pub use outcome::{ConnectReport, FallbackReason, Outcome};
-pub use start::{start_server, SharedLaunch, Started};
+pub use mode::ServerMode;
+pub use outcome::{ConnectReport, FallbackReason, Outcome, SpawnError};
+pub use start::{spawn_private, start_server, SharedLaunch, Started};

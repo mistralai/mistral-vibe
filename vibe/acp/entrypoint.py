@@ -28,19 +28,16 @@ from vibe._experimental_harness import (
     require_experimental_harness,
 )
 from vibe.cli.launcher import exec_rust_cli
-from vibe.core.config._self_hosted import (
-    crash_reports_allowed,
-    log_self_hosted_services,
-)
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.harness_files import init_harness_files_manager
 from vibe.core.paths import LOG_FILE, VIBE_HOME, bootstrap_vibe_home
-from vibe.core.telemetry.build_metadata import build_launch_context
 from vibe.core.utils.windows_asyncio import silence_proactor_transport_teardown_warnings
 from vibe.observability.logging import init_file_logging
 from vibe.utils.platform import is_windows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vibe.core.config import VibeConfigSchema
     from vibe.core.config.orchestrator import ConfigOrchestrator
 
@@ -83,6 +80,8 @@ def _run_setup() -> None:
 
 
 def _crash_reporting_tags() -> dict[str, str]:
+    from vibe.core.telemetry.build_metadata import build_launch_context
+
     return build_launch_context(
         agent_entrypoint="acp",
         agent_version=__version__,
@@ -197,6 +196,10 @@ def _apply_held_org_config(orchestrator: ConfigOrchestrator[VibeConfigSchema]) -
 
 
 def _start_crash_reporting(config: VibeConfigSchema, *, org_config_known: bool) -> None:
+    from vibe.core.config._self_hosted import (
+        crash_reports_allowed,
+        log_self_hosted_services,
+    )
     from vibe.observability.held_reports import discard
     from vibe.observability.sentry import init_sentry, release_held_crash_reports
 
@@ -269,6 +272,35 @@ def _check_startup_folder() -> None:
         pass
 
 
+def _import_acp_server() -> Callable[..., None]:
+    """Exit with a reinstall hint when the install mixes package versions."""
+    try:
+        from vibe.acp.agent import run_acp_server
+    except ImportError as error:
+        module = (error.name or "").partition(".")[0]
+        # Not installed at all, or Vibe's own code: a real crash to report.
+        if module in {"", "vibe"} or (installed := _installed_version(module)) is None:
+            raise
+        print(
+            f"Error: Vibe's installation is broken: the installed {installed} "
+            "is not the version Vibe needs. Reinstall Vibe, then restart your editor.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return run_acp_server
+
+
+def _installed_version(module: str) -> str | None:
+    from importlib.metadata import PackageNotFoundError, packages_distributions, version
+
+    for distribution in packages_distributions().get(module, []):
+        try:
+            return f"{distribution} {version(distribution)}"
+        except PackageNotFoundError:
+            pass
+    return None
+
+
 def main() -> None:
     from vibe.app_server._background_worker_process import (
         FLAG as BACKGROUND_WORKER_FLAG,
@@ -308,6 +340,7 @@ def main() -> None:
         sys.exit(1)
     _check_startup_folder()
 
+    from vibe._open_files import raise_open_file_limit
     from vibe._thread_stack import configure_thread_stack
 
     try:
@@ -315,6 +348,7 @@ def main() -> None:
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+    raise_open_file_limit()
 
     # Configure line buffering for subprocess communication
     sys.stdout.reconfigure(line_buffering=True)  # pyright: ignore[reportAttributeAccessIssue]
@@ -336,7 +370,7 @@ def main() -> None:
     # After the `.env` load, whose `VIBE_*` values key the held reports.
     _hold_crash_reports()
 
-    from vibe.acp.agent import run_acp_server
+    run_acp_server = _import_acp_server()
 
     orchestrator = _load_config_and_start_crash_reporting()
 
@@ -351,6 +385,8 @@ def main() -> None:
             _stop_holding_crash_reports()
         run_acp_server(environ_before_dotenv_load=environ_before_dotenv_load)
     except ExperimentalHarnessUnavailableError as e:
+        # The folder can be deleted after the first check, while startup runs.
+        _check_startup_folder()
         _report_startup_failure(e, fatal=True)
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

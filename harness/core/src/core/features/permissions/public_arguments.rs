@@ -7,7 +7,7 @@ use serde_json::{
     ser::{Formatter, Serializer},
 };
 
-use crate::core::tools::external::{ExternalTool, ExternalToolCall, RuntimeBuiltinToolName};
+use crate::core::tools::external::{ExternalTool, ExternalToolCall};
 
 /// Tool arguments as exposed to permission rules.
 ///
@@ -17,9 +17,10 @@ use crate::core::tools::external::{ExternalTool, ExternalToolCall, RuntimeBuilti
 /// A pattern therefore does not depend on which of the two spellings its
 /// author used.
 ///
-/// A bash call's `description` is left out: the model writes it for the user,
-/// so it must not change what a rule matches or what a grant covers. The local
-/// Runtime's smart-approve classifier applies the same rule.
+/// A built-in tool's display-only arguments, such as the `description` of a
+/// bash or `process.start` call, are left out: the model writes them for the
+/// user, so they must not change what a rule matches or what a grant covers.
+/// The local Runtime's smart-approve classifier applies the same rule.
 pub(crate) struct PublicArguments<'call> {
     value: Cow<'call, Value>,
 }
@@ -28,13 +29,17 @@ impl<'call> PublicArguments<'call> {
     pub(crate) fn from_call(call: &'call ExternalToolCall) -> Self {
         let value = match &call.call {
             ExternalTool::RuntimeBuiltin {
-                name: RuntimeBuiltinToolName::FileSystemBash,
-                arguments,
-                ..
-            } if arguments.get("description").is_some() => {
+                name, arguments, ..
+            } if name
+                .display_only_arguments()
+                .iter()
+                .any(|field| arguments.get(field).is_some()) =>
+            {
                 let mut arguments = arguments.clone();
                 if let Value::Object(fields) = &mut arguments {
-                    fields.remove("description");
+                    for field in name.display_only_arguments() {
+                        fields.remove(*field);
+                    }
                 }
                 Cow::Owned(arguments)
             }

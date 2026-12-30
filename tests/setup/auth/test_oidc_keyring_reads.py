@@ -221,6 +221,61 @@ async def test_a_session_emptied_while_its_read_ends_is_read_again_on_the_loop(
 
 
 @pytest.mark.asyncio
+async def test_a_session_emptied_during_the_wait_is_read_again_before_answering(
+    monkeypatch: pytest.MonkeyPatch, tokens: OidcTokens
+) -> None:
+    """A reload that empties the cache during the wait must not leave the
+    second action's cold answer standing while its own read is still running.
+    """
+    keyring = SlowOidcKeyring(tokens, delay_s=0.05).install(monkeypatch)
+    store = OidcCredentialStore()
+    load_now = OidcCredentialStore._load_now
+    reads = 0
+
+    def load_now_then_emptied(self: OidcCredentialStore) -> OidcTokens | None:
+        nonlocal reads
+        loaded = load_now(self)
+        reads += 1
+        if reads == 1:
+            clear_oidc_token_cache()
+        return loaded
+
+    monkeypatch.setattr(OidcCredentialStore, "_load_now", load_now_then_emptied)
+
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        loaded = await after_keyring_reads(store._load)
+
+    assert loaded == tokens
+    assert reads == 2
+    assert len(keyring.read_threads) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_first_read_gets_the_full_timeout_after_a_slow_action(
+    monkeypatch: pytest.MonkeyPatch, tokens: OidcTokens
+) -> None:
+    """Action time before the first read must not shrink the wait budget that
+    the single-wait implementation gave that read.
+    """
+    SlowOidcKeyring(tokens, delay_s=0.2).install(monkeypatch)
+    store = OidcCredentialStore()
+    calls = 0
+
+    def slow_first_load() -> OidcTokens | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            time.sleep(0.2)
+        return store._load()
+
+    with process_keyring_reads().off_loop(on_read=lambda: None):
+        loaded = await after_keyring_reads(slow_first_load, timeout=0.3)
+
+    assert loaded == tokens
+    assert calls == 2
+
+
+@pytest.mark.asyncio
 async def test_the_auth_mechanism_on_the_loop_never_waits_for_the_keyring(
     monkeypatch: pytest.MonkeyPatch, oidc_env: OidcConfig
 ) -> None:

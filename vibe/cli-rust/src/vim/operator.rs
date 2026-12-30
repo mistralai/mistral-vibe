@@ -2,11 +2,11 @@
 
 mod lines;
 
-use super::edit::past_mention;
+use super::edit::{past_mention, word_text};
 use super::find::{self, Find};
 use super::motion::{
-    down, first_non_blank_caret, left, left_on_line, line_start, next_word_start, prev_word_start,
-    repeat, right, right_on_line, word_end, word_end_here,
+    down, first_non_blank_caret, last_non_blank, left, left_on_line, next_word_start,
+    prev_word_end, prev_word_start, repeat, right, right_on_line, word_end, word_end_here,
 };
 use super::plan::Land;
 use super::{insert, Plan, Vim};
@@ -23,9 +23,9 @@ pub(super) const BACKSPACE: char = '\u{8}';
 pub enum Pending {
     /// A count, typed before its command.
     Count,
-    /// Motion-taking operator (`d`, `c`, `y`) or the first `g` of `gg`.
+    /// Motion-taking operator (`d`, `c`, `y`) or the `g` of `gg`, `ge`, `gE` and `g_`.
     Operator(char),
-    /// `g` after the operator (`d`, `c`, `y`) it moves for, waiting for the second `g` of `gg`.
+    /// `g` after the operator (`d`, `c`, `y`) it moves for, waiting for the key of `gg`, `ge`, `gE` or `g_`.
     Prefix(char),
     /// Literal-character command (`r`).
     Char(char),
@@ -61,7 +61,7 @@ pub(super) fn operator(
     let input = chat.input.as_str();
     let n = count.unwrap_or(1);
     match (op, motion) {
-        ('g', 'g') => return Plan::caret(first_non_blank_caret(input, line_start(input, n))),
+        ('g', _) => return super::motion::g(chat, motion, count),
         ('d', 'd') | ('c', 'c') | ('y', 'y') => return lines(vim, op, chat, n),
         ('c' | 'd' | 'y', 'j' | 'k' | 'G') => return vertical(vim, op, motion, chat, count),
         ('c' | 'd' | 'y', 'g') => {
@@ -86,10 +86,15 @@ pub(super) fn operator(
     // `b` fails from the text start, which a counted `b` reaches early only by stopping on an empty first
     // line; the caret stays there.
     let stuck = match input.is_empty() || input.starts_with('\n') {
-        true => repeat(n - 1, chat.cursor, |at| prev_word_start(input, at)),
+        true => {
+            let text = word_text(chat, motion == 'B');
+            repeat(n - 1, chat.cursor, |at| {
+                prev_word_start(&text, at, motion == 'B')
+            })
+        }
         false => chat.cursor,
     };
-    if motion == 'b' && stuck == 0 {
+    if matches!(motion, 'b' | 'B') && stuck == 0 {
         return Plan::caret(0);
     }
     let starts_line = |at: usize| line_bounds(input, at).0 == at;
@@ -110,6 +115,41 @@ pub(super) fn operator(
         Some((from, to, exclusive)) => range(vim, op, from, to, exclusive, input),
         None => Plan::default(),
     }
+}
+
+/// The key after `dg`, `cg` or `yg`: `gg` takes whole lines, `ge`, `gE` and `g_` take through their target; any other
+/// key, or a motion that fails, cancels the operator.
+pub(super) fn after_g(
+    vim: &mut Vim,
+    op: char,
+    c: char,
+    chat: &ChatInput,
+    count: Option<usize>,
+) -> Plan {
+    let (input, cursor) = (chat.input.as_str(), chat.cursor);
+    let n = count.unwrap_or(1);
+    let at = match c {
+        'g' => return vertical(vim, op, 'g', chat, count),
+        'e' | 'E' => match prev_word_end(&word_text(chat, c == 'E'), cursor, n, c == 'E') {
+            (at, true) => at,
+            // The failed motion still moved the caret, as in Vim.
+            (at, false) if at != cursor => return Plan::caret(at),
+            _ => return Plan::default(),
+        },
+        '_' => match last_non_blank(input, cursor, n) {
+            Some(at) => at,
+            None => return Plan::default(),
+        },
+        _ => return Plan::default(),
+    };
+    // Like `$`, an end on an empty line takes nothing from it.
+    let last = at.max(cursor);
+    let to = match line_bounds(input, last) {
+        (start, end) if start == end => last,
+        _ => right(input, last),
+    };
+    let (from, to) = chat.mentions.widen(at.min(cursor), to);
+    range(vim, op, from, to, false, input)
 }
 
 /// `op` over what `find` moves across `n` times: through its target forward, up to the caret backward. A find
@@ -183,12 +223,15 @@ pub(super) fn range(
 fn span(op: char, motion: char, chat: &ChatInput, n: usize) -> Option<(usize, usize, bool)> {
     let (input, cursor) = (chat.input.as_str(), chat.cursor);
     let start = line_bounds(input, cursor).0;
-    let word = |at: usize, end: usize| past_mention(chat, 'w', next_word_start(input, at).min(end));
+    let big = matches!(motion, 'W' | 'B' | 'E');
+    let text = word_text(chat, big);
+    let word =
+        |at: usize, end: usize| past_mention(chat, 'w', next_word_start(&text, at, big).min(end));
     Some(match motion {
         // `cw` on a word changes to the end of its `n`th word, like `ce`; on a blank it acts like `dw`.
-        'w' => match word_end_here(input, cursor).filter(|_| op == 'c') {
+        'w' | 'W' => match word_end_here(&text, cursor, big).filter(|_| op == 'c') {
             Some(last) => {
-                let last = repeat(n - 1, last, |at| word_end(input, at));
+                let last = repeat(n - 1, last, |at| word_end(&text, at, big));
                 (cursor, right(input, last), false)
             }
             None => {
@@ -200,12 +243,13 @@ fn span(op: char, motion: char, chat: &ChatInput, n: usize) -> Option<(usize, us
                 }
             }
         },
-        'e' => {
-            let last = repeat(n, cursor, |at| word_end(input, at));
+        // Unlike the `E` motion, which goes past a mention the caret rests on, `dE` stops at that WORD's end and takes the mention alone.
+        'e' | 'E' => {
+            let last = repeat(n, cursor, |at| word_end(&text, at, big));
             (cursor, right(input, last), false)
         }
-        'b' => (
-            repeat(n, cursor, |at| prev_word_start(input, at)),
+        'b' | 'B' => (
+            repeat(n, cursor, |at| prev_word_start(&text, at, big)),
             cursor,
             true,
         ),

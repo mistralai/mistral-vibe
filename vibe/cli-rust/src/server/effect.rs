@@ -286,7 +286,7 @@ impl EffectEntry {
             .filter(|_| self.detail_kind() == Some("tool"))
     }
 
-    fn tool_name(&self) -> Option<&str> {
+    pub fn tool_name(&self) -> Option<&str> {
         self.detail
             .as_ref()
             .and_then(|detail| detail.tool_name.as_deref())
@@ -327,7 +327,7 @@ impl EffectEntry {
             .and_then(|error| error.code.as_deref())
     }
 
-    fn error_message(&self) -> &str {
+    pub fn error_message(&self) -> &str {
         self.state
             .as_ref()
             .and_then(|state| state.error.as_ref())

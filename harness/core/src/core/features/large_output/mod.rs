@@ -9,7 +9,8 @@ use crate::core::model_input_projection::{
     IMAGE_PLACEHOLDER, is_image_content, project_model_input_content,
 };
 use crate::core::wire::content::ContentBlock;
-use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
+use crate::core::wire::message::UnknownFields;
+use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult, ToolResultUnknown};
 
 use self::type_inference::infer_typescript_type;
 
@@ -121,6 +122,10 @@ pub(crate) struct PendingWrite {
     tool_name: String,
     limits: CharacterLimits,
     type_definition: String,
+    /// Fields a newer build wrote on the pending write object.
+    unknown: UnknownFields,
+    /// Fields a newer build wrote on the original result object.
+    original_result_unknown: ToolResultUnknown,
 }
 
 impl PendingWrite {
@@ -139,7 +144,20 @@ impl PendingWrite {
             tool_name,
             limits,
             type_definition,
+            unknown: UnknownFields::new(),
+            original_result_unknown: ToolResultUnknown::default(),
         }
+    }
+
+    /// Keeps the fields a newer build wrote on this pending write and its original result.
+    pub(crate) fn with_unknown(
+        mut self,
+        unknown: UnknownFields,
+        original_result_unknown: ToolResultUnknown,
+    ) -> Self {
+        self.unknown = unknown;
+        self.original_result_unknown = original_result_unknown;
+        self
     }
 
     pub(crate) fn relative_path(&self) -> &str {
@@ -164,6 +182,14 @@ impl PendingWrite {
 
     pub(crate) fn type_definition(&self) -> &str {
         &self.type_definition
+    }
+
+    pub(crate) fn unknown(&self) -> &UnknownFields {
+        &self.unknown
+    }
+
+    pub(crate) fn original_result_unknown(&self) -> &ToolResultUnknown {
+        &self.original_result_unknown
     }
 
     pub(crate) fn complete(self, resolved_path: &str) -> ToolResult {
@@ -249,6 +275,8 @@ pub(crate) fn evaluate_result(
                 tool_name: tool_name.to_string(),
                 limits,
                 type_definition: infer_typescript_type(&value),
+                unknown: UnknownFields::new(),
+                original_result_unknown: ToolResultUnknown::default(),
             }),
         })),
     }
@@ -379,7 +407,15 @@ fn value_for_serialization(result: &ToolResult) -> Value {
 fn compact_structured_payload(content: &[ContentBlock], value: &Value) -> bool {
     match content {
         [] => true,
-        [ContentBlock::Text(text)] if text.meta.is_none() && text.annotations.is_none() => {
+        [block]
+            if block
+                .block()
+                .as_text()
+                .is_some_and(|text| text.meta.is_none() && text.annotations.is_none()) =>
+        {
+            let Some(text) = block.block().as_text() else {
+                return false;
+            };
             let mirrors_value = value.as_str() == Some(text.text.as_str())
                 || serde_json::from_str::<Value>(&text.text).is_ok_and(|parsed| parsed == *value);
             // The model reads the text, so it must not be longer than the value measured in its place.
@@ -480,10 +516,11 @@ fn receipt_path(text: &str) -> Option<&str> {
 /// own call, wherever it occurs, so two calls that returned the same large output differ only
 /// there: receipts are compared without their file.
 pub(crate) fn same_for_the_model(a: &ContentBlock, b: &ContentBlock) -> bool {
-    if a == b {
+    // The fields a newer build wrote beside the block are not read by the model, so they are not compared.
+    if a.block() == b.block() {
         return true;
     }
-    let (ContentBlock::Text(a), ContentBlock::Text(b)) = (a, b) else {
+    let (Some(a), Some(b)) = (a.block().as_text(), b.block().as_text()) else {
         return false;
     };
     let (Some(a_path), Some(b_path)) = (receipt_path(&a.text), receipt_path(&b.text)) else {
@@ -859,7 +896,7 @@ mod tests {
         ));
         assert_eq!(evaluated.serialized_char_count, utf16_len(&saved));
         let content = result_content(&completed);
-        let ContentBlock::Text(notice) = &content[0] else {
+        let Some(notice) = content[0].block().as_text() else {
             panic!("the notice is text");
         };
         assert!(notice.text.contains("<truncated-output>"));
@@ -1027,7 +1064,7 @@ mod tests {
             panic!("success status is preserved");
         };
         assert_eq!(structured_content, StructuredContent::present(Value::Null));
-        let ContentBlock::Text(text) = &content[0] else {
+        let Some(text) = content[0].block().as_text() else {
             panic!("receipt is text");
         };
         assert!(
@@ -1164,7 +1201,7 @@ mod tests {
         else {
             panic!("disabled mode must truncate inline without a write");
         };
-        let ContentBlock::Text(text) = &content[0] else {
+        let Some(text) = content[0].block().as_text() else {
             panic!("hard-limit receipt is text");
         };
         assert!(text.text.contains("unreasonably large"));
@@ -1254,7 +1291,7 @@ mod tests {
         };
         assert_eq!(error.code, "tool_failed");
         assert_eq!(error.details, Value::Null);
-        let ContentBlock::Text(text) = &content[0] else {
+        let Some(text) = content[0].block().as_text() else {
             panic!("receipt is text");
         };
         assert!(text.text.contains("filesystem full"));
@@ -1430,7 +1467,7 @@ mod tests {
         let ToolResult::Success { content, .. } = completed else {
             panic!("success status is preserved");
         };
-        let ContentBlock::Text(text) = &content[0] else {
+        let Some(text) = content[0].block().as_text() else {
             panic!("receipt is text");
         };
         assert!(

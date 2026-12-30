@@ -4,25 +4,25 @@
 use super::*;
 use crate::core::{HarnessSettings, RestoreError};
 
-/// *Prepare*: A finished Turn whose live skills catalog takes about 10,000
-/// tokens, under the default 16,000-token instructions limit.
-/// *Do*: Set about 10,000 tokens of Runtime instructions, then about 17,000.
+/// *Prepare*: A finished Turn whose live skills catalog takes about 15,000
+/// tokens, under the default 25,600-token instructions limit.
+/// *Do*: Set about 15,000 tokens of Runtime instructions, then about 27,000.
 /// *Assert*: Core admits the first, although with the catalog the live notes
 /// would exceed the limit: the catalogs do not count toward it. It refuses
 /// the second, which exceeds the limit on its own.
 #[test]
 fn the_instructions_limit_counts_only_runtime_instructions() {
     // Prepare
-    let mut runtime = SynchronousRuntime::new(large_catalog_config(10_000));
+    let mut runtime = SynchronousRuntime::new(large_catalog_config(15_000));
     run_turn(&mut runtime, "first", "hello", "hi");
 
     // Do / Assert
-    runtime.apply(upsert("product.plan", &text_of_tokens(10_000)), idle());
+    runtime.apply(upsert("product.plan", &text_of_tokens(15_000)), idle());
     runtime.reject(
-        upsert("product.plan", &text_of_tokens(17_000)),
+        upsert("product.plan", &text_of_tokens(27_000)),
         invalid_command(
             "instructions cannot be admitted: the instructions would take about \
-             17033 tokens, over the limit of 16000",
+             27033 tokens, over the limit of 25600",
         ),
     );
 }

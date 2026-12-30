@@ -73,6 +73,37 @@ def test_atomic_write_bytes_replaces_content_and_keeps_mode(tmp_path: Path) -> N
     assert os.listdir(tmp_path) == ["run.sh"]
 
 
+def test_atomic_write_bytes_writes_to_the_file_its_hook_made(tmp_path: Path) -> None:
+    target = tmp_path / "registration.json"
+    made: list[tuple[Path, bytes]] = []
+
+    def create(path: Path) -> None:
+        path.write_bytes(b"")
+        made.append((path, path.read_bytes()))
+
+    atomic_write_bytes(target, b"token", mode=0o600, create=create)
+
+    [(temp, content)] = made
+    assert temp.parent == tmp_path
+    assert content == b""
+    assert target.read_bytes() == b"token"
+    assert os.listdir(tmp_path) == ["registration.json"]
+
+
+def test_atomic_write_bytes_writes_nothing_when_its_hook_fails(tmp_path: Path) -> None:
+    target = tmp_path / "registration.json"
+    target.write_bytes(b"old")
+
+    def refuse(path: Path) -> None:
+        raise PermissionError(path)
+
+    with pytest.raises(PermissionError):
+        atomic_write_bytes(target, b"token", create=refuse)
+
+    assert target.read_bytes() == b"old"
+    assert os.listdir(tmp_path) == ["registration.json"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("newline", "expected"),

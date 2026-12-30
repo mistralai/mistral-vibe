@@ -10,7 +10,9 @@ use notify::{event::ModifyKind, Event, EventKind};
 use tokio::sync::watch;
 
 use super::directory_scans::DirectoryScans;
-use super::{bump, collect_files, display_path, is_git_path, stopped, tracks_files, BatchStats};
+use super::{
+    bump, collect_files, display_path, is_git_path, stopped, tracks_files, BatchStats, MAX_ENTRIES,
+};
 
 pub(super) struct Updates<'a> {
     pub root: &'a Path,
@@ -52,7 +54,7 @@ impl Updates<'_> {
                         let Some(scan_root) = scans.take(&path) else {
                             continue;
                         };
-                        let found = collect_files(&scan_root, root, stop);
+                        let found = collect_files(&scan_root, root, stop, MAX_ENTRIES);
                         if stopped(stop) {
                             return;
                         }
@@ -85,6 +87,9 @@ impl Updates<'_> {
             }
         }
         for (path, is_dir) in additions {
+            if current.len() >= MAX_ENTRIES && !current.contains_key(&path) {
+                continue;
+            }
             changed |= current.insert(path, is_dir) != Some(is_dir);
         }
         drop(current);

@@ -36,6 +36,7 @@ from vibe.app_server.models import (
     validate_history_entry,
 )
 from vibe.core.checkpoints import FileState, FileStore
+from vibe.core.checkpoints._events import _Edit, _TurnMark
 from vibe.utils.tool_presentation import EffectCallDisplay, EffectResultDisplay
 
 _NOW = 1
@@ -1908,3 +1909,74 @@ class TestReadAhead:
         recorder._read_ahead = dict.fromkeys(read, FileState.from_text("other\n"))
 
         assert await recorder.read_ahead(state) == read
+
+
+class TestSnapshotMemoryInterning:
+    def test_carried_paths_across_50_turns_deduplicate_retained_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        initial_files = [tmp_path / f"init_{i}.txt" for i in range(10)]
+        initial_v0 = [f"init-{i}-v0\n" + ("a" * 256) for i in range(10)]
+        initial_v1 = [f"init-{i}-v1\n" + ("b" * 256) for i in range(10)]
+        for path, content in zip(initial_files, initial_v0, strict=True):
+            path.write_text(content, encoding="utf-8")
+
+        per_turn_files = [tmp_path / f"turn_{t}.txt" for t in range(2, 51)]
+        per_turn_v0 = [f"turn-{t}-v0\n" + ("c" * 256) for t in range(2, 51)]
+        per_turn_v1 = [f"turn-{t}-v1\n" + ("d" * 256) for t in range(2, 51)]
+        for path, content in zip(per_turn_files, per_turn_v0, strict=True):
+            path.write_text(content, encoding="utf-8")
+
+        recorder = _recorder(tmp_path)
+
+        turn1_effects = [
+            _write_effect(path, turn="t1", content=v1, replaced=v0, existed=True)
+            for path, v0, v1 in zip(initial_files, initial_v0, initial_v1, strict=True)
+        ]
+
+        def write_initial() -> None:
+            for path, v1 in zip(initial_files, initial_v1, strict=True):
+                path.write_text(v1, encoding="utf-8")
+
+        _run(recorder, "t1", turn1_effects, mid_turn=write_initial)
+
+        for turn_num, (path, v0, v1) in enumerate(
+            zip(per_turn_files, per_turn_v0, per_turn_v1, strict=True), start=2
+        ):
+            turn_id = f"t{turn_num}"
+            effect = _write_effect(
+                path, turn=turn_id, content=v1, replaced=v0, existed=True
+            )
+            _run(recorder, turn_id, [effect], mid_turn=_write(path, v1))
+
+        events = recorder._checkpointer._events
+        marks = [e for e in events if isinstance(e, _TurnMark)]
+        edits = [e for e in events if isinstance(e, _Edit)]
+        assert len(marks) == 50
+        assert sum(len(mark.pre) for mark in marks) == 1_725
+        assert len(edits) == 59
+
+        retained_byte_ids = {
+            id(state.data)
+            for event in events
+            for state in (
+                event.pre.values()
+                if isinstance(event, _TurnMark)
+                else (event.before, event.after)
+                if isinstance(event, _Edit)
+                else ()
+            )
+            if state.data is not None
+        }
+        assert len(retained_byte_ids) == 118
+        assert len(recorder._checkpointer._states) == 118
+
+        # A later shell write (no file effect) on an old carried path still
+        # rewinds accurately using the interned carried snapshot.
+        target = initial_files[0]
+        _run(recorder, "t51", mid_turn=_write(target, "shell-overwritten\n"))
+        assert recorder.restorable_paths(_anchor("t51")) == [str(target.resolve())]
+        errors, restored = recorder.restore(_anchor("t51"))
+        assert errors == []
+        assert restored == [str(target.resolve())]
+        assert _text(target) == initial_v1[0]

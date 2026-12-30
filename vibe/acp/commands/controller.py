@@ -19,6 +19,7 @@ from acp.schema import (
 
 from vibe.acp._schema import ContentBlock
 from vibe.acp.commands.registry import AcpCommand, AcpCommandKind
+from vibe.acp.content import is_assistant_content
 from vibe.acp.exceptions import from_app_server_error
 from vibe.acp.session import AcpSession
 from vibe.acp.utils import (
@@ -98,6 +99,7 @@ class AcpCommandController:
             (index, block)
             for index, block in enumerate(prompt)
             if isinstance(block, TextContentBlock)
+            and is_assistant_content(block)
             and not (block.field_meta and block.field_meta.get("automatic"))
         ]
         if not typed:

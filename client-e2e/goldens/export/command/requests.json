@@ -1,0 +1,24 @@
+[
+ {
+  "method": "session/history/list",
+  "params": {
+   "page": {
+    "cursor": null,
+    "direction": "backward",
+    "limit": 500
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ },
+ {
+  "method": "session/history/list",
+  "params": {
+   "page": {
+    "cursor": "saved-02",
+    "direction": "backward",
+    "limit": 500
+   },
+   "sessionId": "00000000-0000-4000-8000-000000000001"
+  }
+ }
+]

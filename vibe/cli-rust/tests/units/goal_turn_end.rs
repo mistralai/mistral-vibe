@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 use vibe_rs::app::{App, Status};
-use vibe_rs::program_status::ProgramState;
+use vibe_rs::program_status::{encode_report, ProgramState};
 use vibe_rs::server::notification;
 
 use crate::support::notify;
@@ -65,6 +65,12 @@ fn a_snapshot_of_the_same_turn_keeps_the_goal_notification() {
     );
     let title = app.terminal_notifier.title(ProgramState::Done);
     assert_eq!(title, "Vibe - Goal complete");
+    app.terminal_notifier.enable_program_reports(true);
+    assert_eq!(
+        vibe_rs::terminal_notifier::take_program_report(&mut app),
+        Some(encode_report(ProgramState::Done, "Vibe")),
+        "a completed goal reports done, not a failure"
+    );
 }
 
 #[test]

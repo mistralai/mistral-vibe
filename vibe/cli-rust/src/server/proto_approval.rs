@@ -75,8 +75,12 @@ pub struct ApprovalDisplay {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RequiredPermission {
-    #[serde(default)]
+    pub scope: String,
+    pub invocation_pattern: String,
+    pub path_scope_root: Option<String>,
+    pub secret: bool,
     pub label: String,
 }
 

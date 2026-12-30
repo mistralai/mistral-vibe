@@ -17,6 +17,7 @@ use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKey
 use vibe_rs::telemetry;
 
 use crate::common::entries::assistant;
+use crate::setup_probe::{locked_and_keyring_disabled, EnvRestore};
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -52,6 +53,11 @@ fn server_offers_migration_requires_explicit_true() {
 
 #[test]
 fn should_offer_allows_unavailable_account_status_when_dual_provider_is_eligible() {
+    // should_offer reads the cache.toml cooldown: point VIBE_HOME at a fresh dir so the read is hermetic.
+    let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&["VIBE_HOME"]);
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("VIBE_HOME", home.path());
     let mut app = App::default();
     app.session.fresh_for_oidc_migration = true;
     let dual_provider_account = json!({

@@ -4,13 +4,13 @@ use crate::core::config::HarnessConfig;
 use crate::core::model_context::ModelContext;
 use crate::core::prompt::generated_system_prompt;
 use crate::core::wire::message::{
-    InstructionsNote, Message, StoredMessage, StoredMessageSource, validate_instructions_key,
+    InstructionsNote, Message, StoredMessage, StoredMessageSource, UnknownFields,
+    validate_instructions_key,
 };
 
 use super::schema::CheckpointMessage;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct CheckpointContext {
     messages: Vec<CheckpointStoredMessage>,
     /// The index, counting the generated system prompt, of the running Turn's input message;
@@ -27,6 +27,9 @@ pub(super) struct CheckpointContext {
     /// infer a different count from the messages and Turn state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     waiting_context: Option<usize>,
+    /// Fields a newer build wrote on the context object, written back as they were (ADR 0044).
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 /// `turn_input` as written: absent (`None`), `null` (`Some(None)`) or an index.
@@ -93,6 +96,7 @@ impl CheckpointContext {
             messages,
             turn_input,
             waiting_context,
+            unknown: context.unknown_fields().clone(),
         })
     }
 
@@ -117,7 +121,7 @@ impl CheckpointContext {
             );
         }
         Ok(RestoredContext {
-            context: ModelContext::restored(messages),
+            context: ModelContext::restored(messages).with_unknown_fields(self.unknown),
             turn_input: self.turn_input,
             waiting_context: self.waiting_context,
         })
@@ -132,7 +136,6 @@ enum CheckpointMessageSource {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(super) struct CheckpointStoredMessage {
     message: CheckpointMessage,
     source: CheckpointMessageSource,
@@ -141,7 +144,73 @@ pub(super) struct CheckpointStoredMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    instructions: Option<InstructionsNote>,
+    instructions: Option<CheckpointInstructionsNote>,
+    /// Fields this build does not know, written back as they were (ADR 0044).
+    #[serde(flatten)]
+    unknown: UnknownFields,
+}
+
+/// An instructions note as saved. Each variant keeps the keys this build does not know on the
+/// note object itself (ADR 0044).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum CheckpointInstructionsNote {
+    Upsert {
+        key: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+    Overwrite {
+        key: String,
+        carried: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+    Delete {
+        key: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+}
+
+impl CheckpointInstructionsNote {
+    fn capture(note: &InstructionsNote) -> Self {
+        match note {
+            InstructionsNote::Upsert { key, unknown } => Self::Upsert {
+                key: key.clone(),
+                unknown: unknown.clone(),
+            },
+            InstructionsNote::Overwrite {
+                key,
+                carried,
+                unknown,
+            } => Self::Overwrite {
+                key: key.clone(),
+                carried: carried.clone(),
+                unknown: unknown.clone(),
+            },
+            InstructionsNote::Delete { key, unknown } => Self::Delete {
+                key: key.clone(),
+                unknown: unknown.clone(),
+            },
+        }
+    }
+
+    fn restore(self) -> InstructionsNote {
+        match self {
+            Self::Upsert { key, unknown } => InstructionsNote::Upsert { key, unknown },
+            Self::Overwrite {
+                key,
+                carried,
+                unknown,
+            } => InstructionsNote::Overwrite {
+                key,
+                carried,
+                unknown,
+            },
+            Self::Delete { key, unknown } => InstructionsNote::Delete { key, unknown },
+        }
+    }
 }
 
 impl CheckpointStoredMessage {
@@ -162,7 +231,11 @@ impl CheckpointStoredMessage {
             source,
             turn_index: message.turn_index,
             turn_id: message.turn_id.clone(),
-            instructions: message.instructions.clone(),
+            instructions: message
+                .instructions
+                .as_ref()
+                .map(CheckpointInstructionsNote::capture),
+            unknown: message.unknown.clone(),
         })
     }
 
@@ -178,7 +251,8 @@ impl CheckpointStoredMessage {
         {
             return Err("a message's Turn ID must not be empty".to_string());
         }
-        if let Some(note) = &self.instructions {
+        let instructions = self.instructions.map(CheckpointInstructionsNote::restore);
+        if let Some(note) = &instructions {
             validate_instructions_key(note.key())?;
             if let InstructionsNote::Overwrite { carried, .. } = note
                 && carried.trim().is_empty()
@@ -195,7 +269,8 @@ impl CheckpointStoredMessage {
             message,
             turn_index: self.turn_index,
             turn_id: self.turn_id,
-            instructions: self.instructions,
+            instructions,
+            unknown: self.unknown,
             source: match self.source {
                 CheckpointMessageSource::History => StoredMessageSource::History,
                 CheckpointMessageSource::Injection => StoredMessageSource::Injection,
@@ -285,6 +360,31 @@ mod tests {
     }
 
     #[test]
+    fn instructions_note_keeps_unknown_fields_and_writes_them_back() {
+        let saved = serde_json::json!({
+            "message": {"role": "user", "content": [{"type": "text", "text": "text"}], "context": true},
+            "source": "injection",
+            "instructions": {"kind": "overwrite", "key": "model", "carried": "plain", "newer": 3},
+        });
+        let loaded: CheckpointStoredMessage = serde_json::from_value(saved).unwrap();
+        let restored = loaded.restore().unwrap();
+        assert_eq!(
+            restored.instructions,
+            Some(InstructionsNote::Overwrite {
+                key: "model".to_string(),
+                carried: "plain".to_string(),
+                unknown: UnknownFields::from([("newer".to_string(), serde_json::json!(3))]),
+            })
+        );
+        let written =
+            serde_json::to_value(CheckpointStoredMessage::capture(&restored).unwrap()).unwrap();
+        assert_eq!(
+            written["instructions"],
+            serde_json::json!({"kind": "overwrite", "key": "model", "carried": "plain", "newer": 3})
+        );
+    }
+
+    #[test]
     fn instructions_notes_round_trip_beside_unmarked_context() {
         let previous: CheckpointStoredMessage = serde_json::from_value(serde_json::json!({
             "message": {"role": "user", "content": [{"type": "text", "text": "frozen"}], "context": true},
@@ -302,6 +402,7 @@ mod tests {
             (
                 InstructionsNote::Upsert {
                     key: "model".to_string(),
+                    unknown: Default::default(),
                 },
                 serde_json::json!({"kind": "upsert", "key": "model"}),
             ),
@@ -309,12 +410,14 @@ mod tests {
                 InstructionsNote::Overwrite {
                     key: "model".to_string(),
                     carried: "plain".to_string(),
+                    unknown: Default::default(),
                 },
                 serde_json::json!({"kind": "overwrite", "key": "model", "carried": "plain"}),
             ),
             (
                 InstructionsNote::Delete {
                     key: "model".to_string(),
+                    unknown: Default::default(),
                 },
                 serde_json::json!({"kind": "delete", "key": "model"}),
             ),
@@ -339,6 +442,33 @@ mod tests {
         assert_eq!(
             checkpoint.restore(),
             Err("an instructions overwrite note must carry text".to_string())
+        );
+    }
+
+    #[test]
+    fn a_message_keeps_the_fields_a_newer_build_wrote_on_it() {
+        let saved = serde_json::json!({
+            "message": {"role": "user", "content": [{"type": "text", "text": "deploy"}]},
+            "source": "history",
+            "turn_index": 3,
+            "saved_by_newer_build": {"priority": 2},
+        });
+        let checkpoint: CheckpointStoredMessage =
+            serde_json::from_value(saved.clone()).expect("a newer field on a message loads");
+        let restored = checkpoint.restore().expect("the message restores");
+        let recaptured = CheckpointStoredMessage::capture(&restored).unwrap();
+        assert_eq!(serde_json::to_value(recaptured).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_message_built_in_this_build_has_no_fields_to_keep() {
+        let message = StoredMessage::visible(Message::user(text_content("deploy")));
+        let value =
+            serde_json::to_value(CheckpointStoredMessage::capture(&message).unwrap()).unwrap();
+        assert!(value.get("saved_by_newer_build").is_none());
+        assert_eq!(
+            value.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["message", "source"]
         );
     }
 

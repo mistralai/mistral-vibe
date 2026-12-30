@@ -9,6 +9,7 @@ import pytest
 
 from mistralai_vibe_local_harness import protocol as proto
 from mistralai_vibe_local_harness.vibe import _genai_spans as genai_spans
+from mistralai_vibe_local_harness.vibe._storage import ApprovalDecisionV1
 from tests.app_server.backend_contract import conftest as backend_contract
 from tests.stubs.process_services import fake_process_services
 from vibe.app_server import protocol as app_protocol
@@ -57,9 +58,12 @@ def _tool(
     error=None,
     session="s1",
     turn="t1",
+    approval=None,
 ):
     head = _HEAD(session, turn, None, 2, 3, error)
-    return genai_spans.ToolSpan(head, call_id, name, provided, args or {}, result)
+    return genai_spans.ToolSpan(
+        head, call_id, name, provided, args or {}, result, approval
+    )
 
 
 def _vibe_config(**kwargs) -> VibeConfigSchema:
@@ -100,10 +104,10 @@ def test_local_spans_hierarchy_tokens_caps_and_redaction() -> None:
     image = proto.RustImageContentBlock(data="AAAA", mime_type="image/png")
     sys_msg = proto.RustSystemMessage(content=[_TEXT(text="sys")])
     usr_msg = proto.RustUserMessage(content=[_TEXT(text="hi"), image])
-    meta: proto.JsonObject = {
-        "approval": {"decision": "execute", "approvalType": "always"}
-    }
-    ok_res = _SUCCESS(content=[_TEXT(text="plain")], _meta=meta)
+    auto_approved = ApprovalDecisionV1(
+        decision="execute", approval_type="always", approval_source="config"
+    )
+    ok_res = _SUCCESS(content=[_TEXT(text="plain")])
     fail_err = proto.RustProtocolError(
         code="tool_error", message="failed", retryable=False
     )
@@ -117,7 +121,16 @@ def test_local_spans_hierarchy_tokens_caps_and_redaction() -> None:
                 messages=(sys_msg, usr_msg),
                 result=_completion([reasoning, call], "tool_call", usage),
             ),
-            _tool("c1", "mcp.echo", True, {"x": 1}, ok_res, session="root", turn="t1"),
+            _tool(
+                "c1",
+                "mcp.echo",
+                True,
+                {"x": 1},
+                ok_res,
+                session="root",
+                turn="t1",
+                approval=auto_approved,
+            ),
             _tool(
                 "c2",
                 "run_typescript",

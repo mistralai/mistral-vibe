@@ -164,6 +164,7 @@ pub fn context(app: &App) -> TipContext {
         file_autocomplete: app.session.startup_config.enable_file_autocomplete,
         images_supported: app.session.startup_config.images_supported,
         pr_monitoring: app.artifacts_modal.enabled,
+        sandbox_available: app.config_screen.sandbox_available,
         voice_enabled: app.voice.mode_enabled,
         collapse_turn_details: app.view.collapse_turn_details,
         vim_keybindings: app.vim.enabled,

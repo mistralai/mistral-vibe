@@ -37,12 +37,13 @@ from vibe.app_server.approvals.policy import (
     Settlement,
 )
 from vibe.app_server.smart_approve._classifier import Classifier
-from vibe.app_server.smart_approve._guards import guard_of, printable
-from vibe.app_server.smart_approve._prompt import CLASSIFIER_PROMPT_VERSION
-from vibe.app_server.smart_approve._protected_paths import (
-    protected_target,
-    protected_write_reason,
+from vibe.app_server.smart_approve._guards import (
+    guard_of,
+    printable,
+    protected_target_of,
 )
+from vibe.app_server.smart_approve._prompt import CLASSIFIER_PROMPT_VERSION
+from vibe.app_server.smart_approve._protected_paths import protected_write_reason
 from vibe.app_server.smart_approve._request import (
     Classification,
     ClassificationRequest,
@@ -158,6 +159,7 @@ class SmartApprovePolicy:
                 writable_roots=rules.writable_roots,
                 project_roots=rules.project_roots,
                 delegated=facts.delegated,
+                resolved_path=call.resolved_path,
             )
         )
         if facts.delegated:
@@ -234,7 +236,7 @@ class SmartApprovePolicy:
         self, state: _SessionState, call: GatedCall, rules: RuleOutcome
     ) -> _Pending:
         if rules.allowed_by == "rules":
-            protected = _allowed_protected_target(call, rules)
+            protected = protected_target_of(call, rules)
             if protected is not None:
                 return _Pending(
                     AskUser(protected_write_reason(call.tool_id, printable(protected))),
@@ -445,20 +447,6 @@ def _guarded_reason(call: GatedCall, rules: RuleOutcome) -> str | None:
     """
     guard = guard_of(call, rules)
     return None if guard is None else guard.reason
-
-
-def _allowed_protected_target(call: GatedCall, rules: RuleOutcome) -> str | None:
-    """What a call the rules allow writes that decides what runs later. A POSIX
-    line off the read allowlist goes through main's whole-line scan; PowerShell
-    runs as on main, which never guarded an allowed call.
-    """
-    if rules.powershell:
-        return None
-    return protected_target(
-        call.tool_id,
-        call.arguments,
-        shell_read_allowlisted=rules.shell_read_allowlisted,
-    )
 
 
 def _also(reason: str, guarded: str) -> str:

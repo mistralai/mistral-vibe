@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx2
 
 from mistralai_vibe_local_harness.vibe import (
+    ImageLimitRefusal,
     LocalRuntimeAdapterConfig,
     adapter_capabilities,
     is_public_mistral_api,
@@ -55,7 +56,15 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
     lookup_catalogue,
     threshold_bounds,
 )
+from mistralai_vibe_local_harness.vibe.completion_profile.bounds import (
+    MAXIMUM_IMAGE_LIMIT,
+)
 from vibe.app_server._agent_socket import OUTCOME_ERROR_FIELD
+from vibe.app_server._context_limits import (
+    PROCESS_CONTEXT_LIMITS,
+    ContextLimitKey,
+    effective_context_window,
+)
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server.protocol import ProtocolErrorCode
 from vibe.app_server.run_export import RunOutcome
@@ -527,11 +536,57 @@ def _reasoning(value: Any) -> ReasoningSupport | None:
     )
 
 
+def refused_image_limit_to_pin(refusal: ImageLimitRefusal) -> str:
+    """The refused image limit as the JSON the session stores: the route's
+    ``endpoint`` (its base URL), ``model`` and ``limit``.
+    """
+    return json.dumps(
+        {"endpoint": refusal.base_url, "model": refusal.model, "limit": refusal.limit},
+        sort_keys=True,
+    )
+
+
+def refused_image_limit_from_pin(value: str) -> ImageLimitRefusal | None:
+    """The refused image limit ``refused_image_limit_to_pin`` wrote, or ``None``
+    when ``value`` is not one. Keys a later version adds are ignored.
+    """
+    try:
+        data = json.loads(value)
+        limit = _count(data["limit"])
+        if limit is None or limit > MAXIMUM_IMAGE_LIMIT:
+            return None
+        return ImageLimitRefusal(
+            base_url=_text(data["endpoint"]), model=_text(data["model"]), limit=limit
+        )
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 @dataclass(slots=True)
-class SavedCatalogue:
-    """The catalogue answer a session saved, set when the session reopens."""
+class SavedCompletionFacts:
+    """The catalogue answer a session saved, set when the session reopens, and
+    the image limit its route named when it refused a request for holding more
+    images, set when that happens or when the session reopens.
+    """
 
     snapshot: CatalogueSnapshot | None = field(default=None)
+    refused_image_limit: ImageLimitRefusal | None = field(default=None)
+
+    def record_refused_image_limit(self, refusal: ImageLimitRefusal) -> bool:
+        """Hold the session's route to ``refusal``'s limit; whether that changed it.
+
+        A refusal of the same route only lowers the limit. One of another route,
+        after a model switch, replaces it: the session keeps one route's limit.
+        """
+        held = self.refused_image_limit
+        if (
+            held is not None
+            and (held.base_url, held.model) == (refusal.base_url, refusal.model)
+            and held.limit <= refusal.limit
+        ):
+            return False
+        self.refused_image_limit = refusal
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -554,6 +609,9 @@ class SessionModelFacts:
     # Whether each route's model picks its own temperature and top_p.
     agent_picks_own_sampling: bool = False
     compaction_picks_own_sampling: bool = False
+    # Whether each route's Mistral-wire model accepts signed thinking blocks.
+    agent_signed_thinking_blocks: bool = False
+    compaction_signed_thinking_blocks: bool = False
     # Each route's thinking level: the config's, else the narrowed set's
     # default, else the model's lowest.
     agent_thinking: ThinkingLevel = "off"
@@ -561,6 +619,11 @@ class SessionModelFacts:
     # The agent model's catalogue answer for the session to save; None when the
     # catalogue gave none.
     catalogue: CatalogueSnapshot | None = None
+    # Where a window learned from the agent model's refusals is kept; None when
+    # the credential is not known yet.
+    context_limit_key: ContextLimitKey | None = None
+    # The same for the compaction model, which a refused summary measures.
+    compaction_limit_key: ContextLimitKey | None = None
 
 
 def compile_session_model_facts(
@@ -571,6 +634,7 @@ def compile_session_model_facts(
     saved: CatalogueSnapshot | None = None,
     agent_max_tokens: int | None = None,
     credentials: PlatformCredentialFactory | None = None,
+    refused: ImageLimitRefusal | None = None,
 ) -> SessionModelFacts:
     """Compile both routes on ``provider``, which serves them both.
 
@@ -580,6 +644,11 @@ def compile_session_model_facts(
     the reopen reads it from the card again, as a session start does. Raises
     ``ModelFactsError`` for settings no profile can hold, such as a context
     window too small to compact in.
+
+    ``refused`` is the image limit the session's route named when it refused a
+    request for holding more images. When it is the agent model's route, it holds
+    that model's image limit, and the compaction model's when it is the same
+    model, over the card and the ``max_images`` setting: neither raises it.
     """
     # Each route's model once.
     models = tuple(dict.fromkeys((agent.name, compaction.name)))
@@ -592,23 +661,41 @@ def compile_session_model_facts(
     if reused is not None:
         catalogue = {**catalogue, agent.name: reused}
     agent_catalogue = catalogue.get(agent.name)
+    agent_limit_key = context_limit_key(provider, agent, credentials=credentials)
     agent_profile, _ = _compile(
         provider,
         agent,
         threshold=agent.auto_compact_threshold,
         catalogue=agent_catalogue,
         max_tokens=agent_max_tokens,
+        learned_window=_learned_window(agent_limit_key),
+    )
+    compaction_limit_key = context_limit_key(
+        provider, compaction, credentials=credentials
     )
     compaction_profile, _ = _compile(
-        provider, compaction, threshold=None, catalogue=catalogue.get(compaction.name)
+        provider,
+        compaction,
+        threshold=None,
+        catalogue=catalogue.get(compaction.name),
+        learned_window=_learned_window(compaction_limit_key),
     )
     agent_reasoning = agent_profile.profile.format.reasoning
     compaction_reasoning = compaction_profile.profile.format.reasoning
+    held = (
+        refused.limit
+        if refused is not None
+        and (refused.base_url, refused.model) == (provider.api_base, agent.name)
+        else None
+    )
     return SessionModelFacts(
-        agent=agent_profile.profile.facts,
+        agent=_held_to_image_limit(agent_profile.profile.facts, held),
         agent_instruction_bundle=agent_profile.profile.instruction_bundle,
         compaction_instruction_bundle=compaction_profile.profile.instruction_bundle,
-        compaction=compaction_profile.profile.facts,
+        compaction=_held_to_image_limit(
+            compaction_profile.profile.facts,
+            held if compaction.name == agent.name else None,
+        ),
         warnings=(
             *(agent_catalogue.warnings if agent_catalogue is not None else ()),
             *agent_profile.warnings,
@@ -619,6 +706,12 @@ def compile_session_model_facts(
         compaction_picks_own_sampling=(
             compaction_profile.profile.format.picks_own_sampling
         ),
+        agent_signed_thinking_blocks=(
+            agent_profile.profile.format.signed_thinking_blocks
+        ),
+        compaction_signed_thinking_blocks=(
+            compaction_profile.profile.format.signed_thinking_blocks
+        ),
         agent_thinking=profile_thinking(agent_profile),
         compaction_thinking=profile_thinking(compaction_profile),
         catalogue=None
@@ -626,7 +719,38 @@ def compile_session_model_facts(
         else CatalogueSnapshot(
             agent_catalogue.endpoint, agent_catalogue.model, agent_catalogue.entry
         ),
+        context_limit_key=agent_limit_key,
+        compaction_limit_key=compaction_limit_key,
     )
+
+
+def _held_to_image_limit(facts: ModelFacts, limit: int | None) -> ModelFacts:
+    """``facts`` with an image limit no higher than ``limit``, when one is held."""
+    if limit is None or (facts.max_images is not None and facts.max_images <= limit):
+        return facts
+    return replace(facts, max_images=limit)
+
+
+def context_limit_key(
+    provider: ProviderConfig,
+    model: ModelConfig,
+    *,
+    credentials: PlatformCredentialFactory | None = None,
+) -> ContextLimitKey | None:
+    """Where a window learned for ``model`` on ``provider`` is kept.
+
+    Keyed as the catalogue is, by the fingerprint of what a request sends, so
+    another account or key on the same server learns its own. ``None`` while
+    that credential is not known.
+    """
+    credential = _catalogue_credential(provider, credentials=credentials)
+    if credential is None:
+        return None
+    return ContextLimitKey(provider.api_base.rstrip("/"), model.name, credential)
+
+
+def _learned_window(key: ContextLimitKey | None) -> int | None:
+    return None if key is None else PROCESS_CONTEXT_LIMITS.get(key)
 
 
 def _saved_lookup(
@@ -689,6 +813,9 @@ def compile_agent_route_facts(
         agent,
         threshold=agent.auto_compact_threshold,
         catalogue=catalogue.get(agent.name),
+        learned_window=_learned_window(
+            context_limit_key(provider, agent, credentials=credentials)
+        ),
     )
     return AgentRouteFacts(
         compiled.profile.facts.compaction_threshold,
@@ -926,12 +1053,22 @@ def _compile(
     threshold: int | None,
     catalogue: CatalogueLookup | None,
     max_tokens: int | None = None,
+    learned_window: int | None = None,
 ) -> tuple[CompiledProfile, str | None]:
-    """The profile, and a warning when the threshold was fitted into the window."""
+    """The profile, and a warning when the threshold was fitted into the window.
+
+    ``learned_window`` is the window the provider's refusals showed it serves
+    (``_context_limits``): it lowers the configured and the catalogue's.
+    """
 
     def compile_with(value: int | None) -> CompiledProfile:
         return _compile_profile(
-            provider, model, threshold=value, catalogue=catalogue, max_tokens=max_tokens
+            provider,
+            model,
+            threshold=value,
+            catalogue=catalogue,
+            max_tokens=max_tokens,
+            learned_window=learned_window,
         )
 
     try:
@@ -975,6 +1112,7 @@ def _compile_profile(
     threshold: int | None,
     catalogue: CatalogueLookup | None,
     max_tokens: int | None,
+    learned_window: int | None = None,
 ) -> CompiledProfile:
     adapter = LocalRuntimeAdapterConfig(
         backend=str(provider.backend),
@@ -985,7 +1123,13 @@ def _compile_profile(
         model.name,
         adapter_capabilities(adapter),
         ExplicitFacts(
-            context_window=model.max_context_length,
+            # Nothing learned leaves the window to the config, then the
+            # catalogue and the known-model table, as the profile ranks them.
+            context_window=model.max_context_length
+            if learned_window is None
+            else effective_context_window(
+                _advertised_window(model, catalogue), learned_window
+            ),
             max_output_tokens=model.max_output_tokens,
             max_images=model.max_images,
             # Unset (None) leaves the input modalities to the catalogue and the
@@ -1006,6 +1150,17 @@ def _compile_profile(
             and is_public_mistral_api(provider.api_base)
         ),
     )
+
+
+def _advertised_window(
+    model: ModelConfig, catalogue: CatalogueLookup | None
+) -> int | None:
+    """The window the config or, without one, the catalogue gives ``model``."""
+    if model.max_context_length is not None:
+        return model.max_context_length
+    if catalogue is None or catalogue.entry is None:
+        return None
+    return catalogue.entry.context_window
 
 
 def _supports_images_modalities(

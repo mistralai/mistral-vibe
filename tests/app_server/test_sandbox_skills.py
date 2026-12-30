@@ -89,28 +89,30 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return build_trusted_project(tmp_path / "project", monkeypatch)
 
 
-def _options(sandbox: RecordingSandbox) -> LocalHarnessOptions:
+def _options(
+    sandbox: RecordingSandbox, *, headless: bool = True
+) -> LocalHarnessOptions:
     return LocalHarnessOptions(
         client=ClientDescriptor(
             info=ClientInfo(name="vibe_test", title="Vibe test", version="0"),
             capabilities=ClientCapabilities(callback_kinds=["approval", "user_input"]),
         ),
         session_options=SessionOptions(
-            approval_policy=ApprovalPolicyName.AUTO_APPROVE, headless=True
+            approval_policy=ApprovalPolicyName.AUTO_APPROVE, headless=headless
         ),
         sandbox=sandbox,
     )
 
 
 async def _run_skill(
-    project: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+    project: Path, monkeypatch: pytest.MonkeyPatch, skill: str, *, headless: bool = True
 ) -> tuple[RecordingSandbox, str]:
     """Run a session whose model loads ``skill``; return its sandbox and input."""
     model = ScriptedModel({_TASK: [("skill", {"name": skill})]})
     monkeypatch.setattr(EXECUTE_COMPLETION, model)
     sandbox = RecordingSandbox(project)
     host = LocalHarnessHost()
-    stop = await run_turn(host, _options(sandbox), _TASK)
+    stop = await run_turn(host, _options(sandbox, headless=headless), _TASK)
     await host.close()
     assert stop is None
     return sandbox, model.final_input(_TASK)
@@ -176,8 +178,12 @@ async def test_the_builtin_skills_are_copied_once_and_reused_by_a_later_run(
     neither touches the workspace.
     """
     # Do
-    first, first_input = await _run_skill(project, monkeypatch, "vibe:vibe")
-    second, second_input = await _run_skill(project, monkeypatch, "vibe:vibe")
+    first, first_input = await _run_skill(
+        project, monkeypatch, "vibe:vibe", headless=False
+    )
+    second, second_input = await _run_skill(
+        project, monkeypatch, "vibe:vibe", headless=False
+    )
 
     # Assert
     copies = _copies(sandbox_tmp)

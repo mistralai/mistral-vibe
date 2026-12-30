@@ -169,6 +169,8 @@ class ProviderFormat:
     structured_output: bool
     # The model picks its own temperature and top_p, so a request sends neither.
     picks_own_sampling: bool
+    # Whether this Mistral-wire model accepts signed thinking blocks on replay.
+    signed_thinking_blocks: bool
 
     def __post_init__(self) -> None:
         _require_optional_positive("wire_max_tokens", self.wire_max_tokens)
@@ -268,6 +270,8 @@ class KnownModel:
     max_images: int | None = None
     # The Mistral API picks temperature and top_p for each reasoning effort.
     picks_own_sampling: bool = False
+    # Whether the Mistral API accepts signed thinking blocks for this model.
+    signed_thinking_blocks: bool = False
 
     def __post_init__(self) -> None:
         _require_optional_image_limit(self.max_images)

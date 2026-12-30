@@ -24,12 +24,12 @@ fn rows(text: &str, width: u16) -> Vec<String> {
 
 #[test]
 fn a_one_line_prompt_keeps_its_row_then_the_separator() {
-    assert_eq!(rows("one", 12), ["> one", &"─".repeat(12)]);
+    assert_eq!(rows("one", 12), ["> one", ""]);
 }
 
 #[test]
 fn a_multiline_prompt_is_cut_on_its_first_row_with_an_ellipsis() {
-    assert_eq!(rows("one\ntwo\nthree", 12), ["> one…", &"─".repeat(12)]);
+    assert_eq!(rows("one\ntwo\nthree", 12), ["> one…", ""]);
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn a_loop_prompt_pins_as_its_folded_title_in_the_primary_marker_colour() {
     assert_eq!(lines.lines()[0].spans[0].style.fg, Some(theme::primary()));
     assert_eq!(
         loop_rows("Say hi\nSay hi to the user.", 30),
-        ["⏵ Say hi", &"─".repeat(30)]
+        ["⏵ Say hi", ""]
     );
     let lines = sticky(&prompt("tick"), None, None, 20);
     assert_eq!(lines.lines()[0].spans[0].style.fg, Some(theme::ORANGE));
@@ -102,5 +102,5 @@ fn under_a_steer_the_prompt_and_the_steer_take_one_row_each() {
         Some(&prompt("also check the docs and the changelog")),
         20,
     ));
-    assert_eq!(lines, ["> one…", "↳ also check the…", &"─".repeat(20)]);
+    assert_eq!(lines, ["> one…", "↳ also check the…", ""]);
 }

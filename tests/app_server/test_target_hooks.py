@@ -18,17 +18,15 @@ from mistralai.vibe.harness.runtime.capabilities.registrations import (
 )
 import pytest
 
-from mistralai_vibe_local_harness.vibe._hook_config import (
-    CompiledHooks,
-    ForeignHookDefinition,
-    compile_foreign_hooks,
-)
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
-from vibe.app_server._hook_runner import INJECTED_META_KEY
-from vibe.app_server._host_hooks import (
-    SessionStartContexts,
-    session_start_context_binding,
+from vibe.app_server._hook_compile import (
+    CompiledTargetHooks as CompiledHooks,
+    ForeignHookDefinition,
+    compile_target_hooks as compile_foreign_hooks,
+    session_start_context_target_binding as session_start_context_binding,
 )
+from vibe.app_server._hook_runner import INJECTED_META_KEY
+from vibe.app_server._host_hooks import SessionStartContexts
 from vibe.app_server._runtime_host_port import context_capabilities
 from vibe.app_server._target_hooks import (
     TargetHookEnv,
@@ -664,7 +662,9 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
             ),
             config_orchestrator=SimpleNamespace(
                 config=SimpleNamespace(
-                    get_active_model=lambda: active_model, models={"m": active_model}
+                    get_active_model=lambda: active_model,
+                    models={"m": active_model},
+                    experimental_enable_bash_descriptions=True,
                 )
             ),
         )
@@ -697,7 +697,9 @@ async def test_bind_uses_subagent_config_name_and_live_context(tmp_path: Path) -
             completion={"type": "mistral", "model": "m-api"},
         ),
     )
-    root_ws = cast(Any, SimpleNamespace(definition=root_def))
+    root_ws = cast(
+        Any, SimpleNamespace(definition=root_def, bash=core_protocol.BashSettings())
+    )
     binding_ctx = LocalSessionBindingContext(
         parent_session_id="root-1",
         lineage=cast(
@@ -1288,7 +1290,7 @@ async def test_resident_hook_registrations_switch_to_resuming_client(
 ) -> None:
     from vibe.app_server import _client_hooks, _hook_runner, _target_session_store as _s
     from vibe.app_server._connection_protocol import ClientHookDefinitionParams
-    from vibe.app_server._local_client_hooks import merge_client_hooks
+    from vibe.app_server._hook_compile import merge_client_hooks
 
     calls: list[tuple[Any, ...]] = []
 

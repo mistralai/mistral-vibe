@@ -34,6 +34,7 @@ from mistralai.vibe.harness.runtime.capabilities.plugins.mcp import (
     McpSourceUnavailableError,
     McpToolCallRequest,
 )
+from mistralai.vibe.harness.runtime.errors import ToolNameCollisionError
 from mistralai.vibe.harness.runtime.hosts.mcp import (
     McpClientInfo,
     build_mcp_tool_call_result,
@@ -72,6 +73,7 @@ from mistralai_vibe_local_harness.vibe._provided_tool_actions import (
 )
 from vibe.app_server import _session_backend_port as port, _target_mcp_http as http_mod
 from vibe.app_server._mcp_naming import NAMING_VERSION
+from vibe.core.utils.matching import harness_mcp_server_prefix, namespace_excluded
 
 if TYPE_CHECKING:
     from mistralai.vibe.harness.app_server.session import (
@@ -147,6 +149,7 @@ class TargetSessionMCP(McpCapabilityHost):
         session_id: str,
         *,
         http_transport_pool: TargetHttpTransportPool | None = None,
+        allow_legacy_host_fallback: bool = False,
     ) -> None:
         from vibe.app_server._unified_harness_backend_adapter import (
             _harness_mcp_catalog,  # pyright: ignore[reportPrivateUsage]
@@ -194,7 +197,9 @@ class TargetSessionMCP(McpCapabilityHost):
             on_auth_required=self._on_runtime_event,
         )
         self._http_servers: dict[str, port.ResolvedMCPServerConfig] = {
-            s.name: s for s in context.mcp_catalog.servers if s.transport in _HTTP
+            s.name: _with_filter_exclusion(s, self._catalog.tool_filter)
+            for s in context.mcp_catalog.servers
+            if s.transport in _HTTP
         }
         self._http_states: dict[str, _HttpState] = {}
         self._http_cache: MCPDescriptorCache | None = None
@@ -211,6 +216,8 @@ class TargetSessionMCP(McpCapabilityHost):
         self._assigned_namespaces: dict[str, str] = {}
         self._core_servers: frozenset[str] = frozenset()
         self._http_urls: dict[str, str] = {}
+        self._allow_legacy_host_fallback = allow_legacy_host_fallback
+        self._legacy_host_servers: set[str] = set()
         self._track_http_urls(self._catalog.servers)
         self._verified_servers: set[str] | None = None
         self._lock = asyncio.Lock()
@@ -284,6 +291,7 @@ class TargetSessionMCP(McpCapabilityHost):
         saved_mcps: Mapping[str, str],
         unreadable: bool,
         http_urls: Mapping[str, str] | None = None,
+        legacy_host_servers: Iterable[str] = (),
     ) -> None:
         """Seed pinned namespaces from ``target/pins.json`` and saved target config.
 
@@ -296,9 +304,30 @@ class TargetSessionMCP(McpCapabilityHost):
         for name, url in (http_urls or {}).items():
             if url:
                 self._http_urls.setdefault(name, url)
+        self._legacy_host_servers.update(name for name in legacy_host_servers if name)
         self._verified_servers = set(saved_mcps) if unreadable else None
         if self._configured:
             self._register_names(self._merged_snapshot())
+
+    def mark_legacy_host_server(self, name: str) -> None:
+        self._legacy_host_servers.add(name)
+
+    def match_legacy_host_collision(self, exc: BaseException) -> str | None:
+        if not (
+            self._allow_legacy_host_fallback and isinstance(exc, ToolNameCollisionError)
+        ):
+            return None
+        msg = str(exc)
+        for name, srv in self._http_servers.items():
+            ns = self._assigned_namespaces.get(name)
+            if name in self._legacy_host_servers or not (srv.url and ns):
+                continue
+            if msg.startswith(
+                f"tool namespace {ns!r} cannot hold tools of "
+                f"host source {name!r} and of http source {srv.url!r}:"
+            ):
+                return name
+        return None
 
     def assigned_namespaces(self) -> dict[str, str]:
         self._namespaces()
@@ -377,7 +406,7 @@ class TargetSessionMCP(McpCapabilityHost):
                 startup_timeout_seconds=s.startup_timeout_s,
                 tool_timeout_seconds=s.tool_timeout_s,
             )
-            if s.transport not in _HTTP
+            if s.transport not in _HTTP or s.name in self._legacy_host_servers
             else http_cls(**_http_source_kwargs(s, namespace))
             for s in self._catalog.servers
             if (
@@ -401,7 +430,9 @@ class TargetSessionMCP(McpCapabilityHost):
             namespace = self._assigned_namespaces.get(name)
             if namespace is None:
                 continue
-            if url := self._http_urls.get(name):
+            if (url := self._http_urls.get(name)) and (
+                name not in self._legacy_host_servers
+            ):
                 sources[name] = ApiMcpHttpSource(
                     id=name,
                     name=name,
@@ -463,16 +494,19 @@ class TargetSessionMCP(McpCapabilityHost):
         MCPRuntime | None,
         tuple[ResolvedMCPServerConfig, ...],
     ]:
-        self._catalog = configuration
-        self._track_http_urls(configuration.servers)
-        stdio = tuple(s for s in configuration.servers if s.transport not in _HTTP)
+        self._catalog = _catalog_with_filter_exclusions(configuration)
+        self._track_http_urls(self._catalog.servers)
+        stdio = tuple(s for s in self._catalog.servers if s.transport not in _HTTP)
         scope = self._config.principal_scope if self._config else ""
         prev_servers = self._http_servers
         self._http_servers = {
-            s.name: s
-            if isinstance(s, port.ResolvedMCPServerConfig)
-            else _to_port_http_server(s, prev_servers.get(s.name), scope)
-            for s in (port_catalog or configuration).servers
+            s.name: _with_filter_exclusion(
+                s
+                if isinstance(s, port.ResolvedMCPServerConfig)
+                else _to_port_http_server(s, prev_servers.get(s.name), scope),
+                self._catalog.tool_filter,
+            )
+            for s in (port_catalog or self._catalog).servers
             if s.transport in _HTTP
         }
         self._sync_http_host()
@@ -832,7 +866,8 @@ class TargetSessionMCP(McpCapabilityHost):
                 )
             await self._ensure_configured_locked()
             state = self._state(name)
-            server = self._http_servers.get(name) if is_http else None
+            server = self._http_servers.get(name)
+            is_http = is_http or server is not None
             if (server is None) if is_http else (state is None):
                 if name in self._core_servers and name in self._assigned_namespaces:
                     # Retained placeholder for a server removed from config while
@@ -849,6 +884,9 @@ class TargetSessionMCP(McpCapabilityHost):
                 # storage is degraded.
                 return McpToolCatalog()
             if is_http:
+                assert server is not None
+                if not isinstance(source, McpHttpSourceConfiguration):
+                    source = self._http_source_for(server)
                 gen = self._http_generation_for(name)
             else:
                 assert state is not None
@@ -901,8 +939,8 @@ class TargetSessionMCP(McpCapabilityHost):
                 )
             await self._ensure_configured_locked()
             state = self._state(name)
-            if is_http:
-                server = self._http_servers.get(name)
+            server = self._http_servers.get(name)
+            if is_http or server is not None:
                 http_host = self._http_host
                 if server is None or http_host is None:
                     raise McpSourceUnavailableError(
@@ -927,6 +965,9 @@ class TargetSessionMCP(McpCapabilityHost):
                     raise McpSourceUnavailableError(
                         f"MCP server {name!r} has no tool {request.remote_tool_name!r}"
                     )
+                if not is_http:
+                    src = self._http_source_for(server)
+                    request = request.model_copy(update={"source": src})
             else:
                 runtime = self._runtime
                 if state is None or runtime is None:
@@ -950,8 +991,7 @@ class TargetSessionMCP(McpCapabilityHost):
                     raise McpSourceUnavailableError(
                         f"MCP server {name!r} has no tool {request.remote_tool_name!r}"
                     )
-        if is_http:
-            assert http_host is not None
+        if http_host is not None:
             return await http_host.call_tool(request)
         assert runtime is not None and route is not None
         try:
@@ -1136,6 +1176,8 @@ class TargetSessionMCP(McpCapabilityHost):
     def _http_source_for(
         self, srv: port.ResolvedMCPServerConfig
     ) -> McpHttpSourceConfiguration:
+        if not srv.url:
+            raise McpSourceUnavailableError(f"MCP server {srv.name!r} has no URL")
         ns = (
             self._namespaces().get(srv.name)
             or self._assigned_namespaces.get(srv.name)
@@ -1421,6 +1463,36 @@ def _http_cache_key(srv: port.ResolvedMCPServerConfig) -> MCPDescriptorCacheKey:
         NAMING_VERSION,
         hashlib.sha256(raw).hexdigest(),
         a.descriptor_revision or "none",
+    )
+
+
+def _with_filter_exclusion[T: (port.ResolvedMCPServerConfig, ResolvedMCPServerConfig)](
+    server: T, tool_filter: Any
+) -> T:
+    if (
+        server.disabled
+        or tool_filter is None
+        or not namespace_excluded(
+            harness_mcp_server_prefix(server.name),
+            tool_filter.enabled_globs,
+            tool_filter.disabled_globs,
+        )
+    ):
+        return server
+    return replace(server, disabled=True)
+
+
+def _catalog_with_filter_exclusions(
+    configuration: ResolvedMCPCatalog,
+) -> ResolvedMCPCatalog:
+    if configuration.tool_filter is None:
+        return configuration
+    return replace(
+        configuration,
+        servers=tuple(
+            _with_filter_exclusion(server, configuration.tool_filter)
+            for server in configuration.servers
+        ),
     )
 
 

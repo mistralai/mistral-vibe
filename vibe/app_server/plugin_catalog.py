@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from vibe.app_server._dispatch import (
     DispatchResult,
@@ -24,11 +24,6 @@ from vibe.app_server._dispatch import (
     validate_params,
 )
 from vibe.app_server._plugin_mention import mentionable_plugin_names
-from vibe.app_server._plugins import (
-    SessionPlugins,
-    plugin_components_by_owner,
-    plugin_issues,
-)
 from vibe.app_server._session_backend_port import SessionBackend
 from vibe.app_server.models import (
     PluginCatalogComponent,
@@ -43,12 +38,15 @@ from vibe.app_server.protocol import (
     PluginCatalogReadResponse,
     ProtocolErrorCode,
 )
-from vibe.core.plugins import (
-    PluginDescriptor,
-    PluginRouteKey,
-    PluginRouteStatus,
-    PluginSnapshotEntry,
-)
+
+if TYPE_CHECKING:
+    from vibe.app_server._plugins import SessionPlugins
+    from vibe.core.plugins import (
+        PluginDescriptor,
+        PluginRouteKey,
+        PluginRouteStatus,
+        PluginSnapshotEntry,
+    )
 
 type RouteStatuses = Mapping[str, PluginRouteStatus]
 
@@ -95,6 +93,8 @@ def catalog(
     whose checkout this resolve dropped still owns routes the session runs, so
     it is listed from snapshot fields alone rather than hidden.
     """
+    from vibe.app_server._plugins import plugin_components_by_owner, plugin_issues
+
     resolved = {
         plugin.name: plugin for plugin in plugins.materialized.resolution.plugins
     }

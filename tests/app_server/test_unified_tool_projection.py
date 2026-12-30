@@ -1436,6 +1436,34 @@ def test_projects_process_start_with_command_in_display() -> None:
     assert projected.state.output["processId"] == "process-abc12345-abcdef"
 
 
+def test_projects_process_start_with_description_in_input_and_command_in_display() -> (
+    None
+):
+    entry = _effect(
+        "process.start",
+        {"command": "npm run dev", "description": "Run dev server"},
+        result={
+            "structured_content": {
+                "processId": "process-abc12345-abcdef",
+                "status": "running",
+            }
+        },
+    )
+
+    projected = project_unified_history_entry(entry)
+
+    assert isinstance(projected, PublicEffectEntry)
+    assert isinstance(projected.detail, ProcessEffectDetail)
+    assert projected.detail.input == {
+        "command": "npm run dev",
+        "description": "Run dev server",
+    }
+    assert projected.detail.display.message == "npm run dev"
+    assert projected.detail.display.settled_message == "npm run dev"
+    assert isinstance(projected.state, CompletedEffectState)
+    assert projected.state.display.message == "npm run dev"
+
+
 def test_self_sleep_reads_as_a_script_still_in_progress() -> None:
     # The Harness stamps the raw tool key as the settled result message.
     entry = _effect("self.sleep", {"seconds": 5}, result={"structured_content": {}})
@@ -1542,6 +1570,8 @@ def test_self_wait_label_hides_the_raw_tool_key() -> None:
         ("connector_mistral_ai.list_skills", "Listing", "skills", "Listed"),
         ("connector_slack.slack_send_message", "Sending", "a Slack message", "Sent"),
         ("connector_web_search.news_search", "Searching", "news", "Searched"),
+        ("connector_weather.weather_search", "Searching", "weather", "Searched"),
+        ("connector_finance.finance_search", "Searching", "financial data", "Searched"),
     ],
 )
 def test_humanizes_connector_tool_labels(

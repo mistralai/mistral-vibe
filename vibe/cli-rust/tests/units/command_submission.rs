@@ -318,22 +318,60 @@ async fn a_turn_started_during_reload_takes_over_the_loading_line() {
 }
 
 #[tokio::test]
-async fn escape_on_a_running_shell_command_interrupts_that_command_only() {
+async fn escape_interrupts_every_running_shell_command() {
     let mut harness = Wired::ready();
     assert!(!harness.submit("!sleep 10"));
-    let operation_id = harness.app.session.shell_operation_id.clone().unwrap();
+    assert!(!harness.submit("!echo second"));
+    let ids: Vec<String> = harness
+        .app
+        .session
+        .shell_operations
+        .iter()
+        .map(|op| op.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "both commands run in parallel");
     let methods = harness.sent_methods().await;
-    assert_eq!(methods, ["session/shellCommand"]);
-    vibe_rs::commands::shell::apply_started(&mut harness.app, &harness.client, &operation_id);
+    assert_eq!(methods, ["session/shellCommand", "session/shellCommand"]);
+    for id in &ids {
+        vibe_rs::commands::shell::apply_started(&mut harness.app, &harness.client, id);
+    }
 
-    assert!(!harness.submit("!echo done"));
-    assert_eq!(harness.app.chat_input.full_text(), "!echo done");
     harness.press(KeyCode::Esc);
 
     settle().await;
     let frames: Vec<Value> = std::iter::from_fn(|| harness.frames.try_recv().ok()).collect();
-    assert_eq!(frames.len(), 1, "one interrupt, no second run");
-    assert_eq!(frames[0]["method"], "session/shellCommand");
-    assert_eq!(frames[0]["params"]["action"], "interrupt");
-    assert_eq!(frames[0]["params"]["operationId"], operation_id.as_str());
+    let interrupted: Vec<&str> = frames
+        .iter()
+        .filter(|frame| frame["params"]["action"] == "interrupt")
+        .filter_map(|frame| frame["params"]["operationId"].as_str())
+        .collect();
+    assert_eq!(frames.len(), 2, "one interrupt per command, nothing else");
+    assert_eq!(interrupted, ids, "every running command is interrupted");
+}
+
+#[tokio::test]
+async fn escape_during_a_turn_interrupts_the_turn_before_a_shell_command_beside_it() {
+    let mut harness = Wired::ready();
+    harness.app.set_active_turn(Some("turn-1".into()));
+    harness.app.set_status(Status::Generating {
+        since: vibe_rs::clock::now(),
+    });
+    assert!(!harness.submit("!sleep 10"));
+    let id = harness.app.session.shell_operations[0].id.clone();
+    let _ = harness.sent_methods().await;
+    vibe_rs::commands::shell::apply_started(&mut harness.app, &harness.client, &id);
+
+    harness.press(KeyCode::Esc);
+
+    settle().await;
+    let frames: Vec<Value> = std::iter::from_fn(|| harness.frames.try_recv().ok()).collect();
+    let methods: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame["method"].as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        ["turn/interrupt"],
+        "the turn is interrupted, the shell command keeps running"
+    );
 }

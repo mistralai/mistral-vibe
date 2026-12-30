@@ -590,7 +590,13 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         self._root_has_older = False
         self._pages: HistoryPageSource = _RecordHistoryPages(self)
         self._last_root_event_id: str | None = None
-        self._root_observed: dict[str, None] = {}
+        # The root's published API event IDs, oldest first, each with the
+        # number of the first root batch begun after it was published.
+        self._root_observed: dict[str, int] = {}
+        # The client event ID each root batch began numbering its events at, by
+        # its number (``_published_cursor``).
+        self._root_batch_starts: dict[int, int] = {}
+        self._root_batches = 0
         self._stream_read_seq = 0
         self._installed_read_seq = 0
         self._rewind_resets: set[asyncio.Task[bool]] = set()
@@ -662,7 +668,9 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
         While events are followed, the reply waits until the stream published
         the read's bookmark, so its ``event_id`` covers every update the read
-        includes.
+        includes. The cursor follows the first page, whose state the reply
+        carries: older pages read after it leave it where it was, however far
+        the stream moved on meanwhile.
         """
         adapter = self._adapter
         await self.commands.ensure_open()
@@ -671,13 +679,32 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         if (visible := await self._visible_progress()) is not None:
             return self._progress_read(visible, params)
         install_before = self._installed_read_seq
-        read, extensions = await self._read(adapter.session_id, params.history_limit)
-        if (visible := await self._visible_progress()) is not None:
-            return self._progress_read(visible, params)
-        target_seq = self._next_read_seq()
-        cursor = await self._read_cursor(
-            read.last_event_id, target_seq=target_seq, install_before=install_before
-        )
+        following: asyncio.Task[int | PublicSessionState] | None = None
+
+        def follow(first: ApiSessionReadResponse) -> None:
+            nonlocal following
+            # Started eagerly: the bookmark is checked, or its waiter set,
+            # before any stream batch published after the first page.
+            following = asyncio.eager_task_factory(
+                asyncio.get_running_loop(),
+                self._read_cursor(
+                    first.last_event_id,
+                    target_seq=self._next_read_seq(),
+                    install_before=install_before,
+                ),
+            )
+
+        try:
+            read, extensions = await self._read(
+                adapter.session_id, params.history_limit, on_first_page=follow
+            )
+            if (visible := await self._visible_progress()) is not None:
+                return self._progress_read(visible, params)
+            assert following is not None
+            cursor = await following
+        finally:
+            if following is not None:
+                following.cancel()
         if isinstance(cursor, PublicSessionState):
             visible = await self._visible_progress()
             return self._progress_read(
@@ -859,9 +886,44 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
     def _record_root_observed(self, event_ids: Sequence[str]) -> None:
         for event_id in event_ids:
-            self._root_observed[event_id] = None
+            self._root_observed.setdefault(event_id, self._root_batches)
         while len(self._root_observed) > REMEMBERED_EVENT_IDS:
             del self._root_observed[next(iter(self._root_observed))]
+        oldest = next(iter(self._root_observed.values()), self._root_batches)
+        while self._root_batch_starts and next(iter(self._root_batch_starts)) < oldest:
+            del self._root_batch_starts[next(iter(self._root_batch_starts))]
+
+    def _begin_root_batch(self, session_batch: SessionBatch) -> None:
+        """Note the client event ID a root batch starts numbering its events at.
+
+        Called before any of them is numbered. The events the batch drops
+        precede it, as `_acknowledge_dropped` says.
+        """
+        if session_batch.session_id != self._adapter.session_id:
+            return
+        number = self._root_batches
+        self._root_batches += 1
+        self._root_batch_starts[number] = self._adapter._event_id
+        for event_id in session_batch.batch.dropped_event_ids:
+            self._root_observed.setdefault(event_id, number)
+        while len(self._root_batch_starts) > REMEMBERED_EVENT_IDS:
+            del self._root_batch_starts[next(iter(self._root_batch_starts))]
+
+    def _published_cursor(self, event_id: str) -> int:
+        """The client event ID a read whose bookmark is the published root
+        event ``event_id`` replies with.
+
+        The ID the first root batch begun after it started numbering at, while
+        that batch is processed or once it was: the read's state predates that
+        batch, and shows the adapter's own events numbered before it (a
+        compaction or rewind reset, notices). The current ID while none has
+        begun, or once the event is forgotten.
+        """
+        current = self._adapter._event_id
+        batch = self._root_observed.get(event_id)
+        if batch is None:
+            return current
+        return self._root_batch_starts.get(batch, current)
 
     @staticmethod
     def _observed_through(
@@ -3025,12 +3087,14 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         history_limit: int,
         max_bytes: int | None = WINDOW_MAX_BYTES,
         drop_lone_results: bool = False,
+        on_first_page: Callable[[ApiSessionReadResponse], None] | None = None,
     ) -> tuple[ApiSessionReadResponse, VibeSessionReadResponse]:
         """A read of the latest ``history_limit`` entries, as the direct path counts them.
 
         The direct path counts a tool's call and result as one entry, the API
         as two (``_filled_page``). Unless ``max_bytes`` is ``None``, the read
         stops early once the entries reach that many bytes of text.
+        ``on_first_page`` sees the first page before any older one is read.
         """
         read, extensions = await self._read_page(
             session_id,
@@ -3038,6 +3102,8 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
             if max_bytes is None
             else min(history_limit, _WINDOW_FIRST_READ),
         )
+        if on_first_page is not None:
+            on_first_page(read)
         history = read.state.history
         if history is None:
             return read, extensions
@@ -4082,6 +4148,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 notifications: list[SessionBackendEvent] = []
                 with self._fencing_host_events():
                     for batch, children in zip(batches, prefetched, strict=True):
+                        self._begin_root_batch(batch)
                         notifications.extend(
                             await self._translated_batch_locked(
                                 streams, batch, children
@@ -4108,6 +4175,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 if self._closed or streams is not self._streams:
                     return
                 self._acknowledge_dropped(streams, session_batch)
+                self._begin_root_batch(session_batch)
                 adapter = self._adapter
                 # The batch's events are numbered before they are fanned out:
                 # one announced in between follows them, not ahead of them.
@@ -4451,15 +4519,15 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
 
         It is taken when the stream publishes that event, not later, so a read
         never claims updates it does not include. An event already published
-        takes the current ID, as the Runtime path does.
+        takes the ID the next root batch began at, or the current ID while
+        none has (``_published_cursor``), even once a later read was
+        installed; an unknown one then takes the current ID.
         """
         adapter = self._adapter
         install_at_start = (
             self._installed_read_seq if install_before is None else install_before
         )
         while True:
-            if target_seq is not None and self._installed_read_seq > target_seq:
-                return adapter._event_id
             if (
                 not adapter._events_subscribed
                 or self._closed
@@ -4467,13 +4535,19 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 or self._pump.done()
             ):
                 return adapter._event_id
-            if self._installed_read_seq != install_at_start:
+            # A known bookmark keeps its cursor however reads were installed
+            # since, a widening subscription's included.
+            if event_id in self._root_observed:
+                return self._published_cursor(event_id)
+            if self._installed_read_seq != install_at_start or (
+                target_seq is not None and self._installed_read_seq > target_seq
+            ):
                 return adapter._event_id
             streams = self._streams
             if streams is None:
                 return adapter._event_id
             if streams.is_observed(adapter.session_id, event_id):
-                return adapter._event_id
+                return self._published_cursor(event_id)
             waiter: asyncio.Future[int | PublicSessionState] = (
                 asyncio.get_running_loop().create_future()
             )
@@ -4575,10 +4649,10 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 ):
                     adapter._merge_callback_entry(callback)
         if applied.state_changed:
-            previous = adapter._translated_state
-            if previous is None:
-                raise RuntimeError("Unified event stream has no translated state")
             if root:
+                previous = adapter._translated_state
+                if previous is None:
+                    raise RuntimeError("Unified event stream has no translated state")
                 translated, current = await self._root_update(state, applied, previous)
                 # Only a question's resolution joins the client's history.
                 self._question_resolved |= any(
@@ -4594,7 +4668,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 ]
                 self._record_child_telemetry(state, changed)
                 await self._detect_artifacts(state, changed)
-                translated, current = await self._child_update(state, previous)
+                translated, current = await self._child_update(state)
             adapter._translated_state = current
             if root and applied.turn_terminated:
                 adapter._settle_configuration_at_turn_end()
@@ -4779,13 +4853,18 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
                 )
 
     async def _child_update(
-        self, state: ApiSessionState, root_state: PublicSessionState
+        self, state: ApiSessionState
     ) -> tuple[list[SessionBackendEvent], PublicSessionState]:
         adapter = self._adapter
         # A subagent's batch follows its model calls: count them while the
         # target runtime's queue still holds them.
         adapter._drain_target_observations()
         await self._read_child_metadata([state.session_id])
+        # Read the root state after the awaiting metadata read so any host
+        # event published meanwhile (such as a goal notice) is not overwritten.
+        root_state = adapter._translated_state
+        if root_state is None:
+            raise RuntimeError("Unified event stream has no translated state")
         previous = adapter._child_states.get(state.session_id)
         current = self._child_public_state(state)
         child_events: list[SessionBackendEvent] = []
@@ -4815,6 +4894,7 @@ class SessionApiPath:  # noqa: PLR0904 - every Session API operation of the adap
         data = cast(Mapping[str, object], signal.data)
         events: list[SessionBackendEvent] = []
         if signal.type == NOTICE and root:
+            adapter._note_refusal(data)
             events.append(adapter._notice_event({**data, "type": "notice"}))
         elif signal.type == AUTHORIZATION_REQUIRED:
             authorization = await adapter._authorization_event(

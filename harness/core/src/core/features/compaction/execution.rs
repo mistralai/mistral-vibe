@@ -110,6 +110,12 @@ impl PendingCompaction {
         &self.projection
     }
 
+    /// Puts in the projection [`CompactionProjection::without_older_images`] refitted. The
+    /// action keeps its id: the Runtime sends the refitted request in its place.
+    pub(crate) fn replace_projection(&mut self, projection: CompactionProjection) {
+        self.projection = projection;
+    }
+
     /// How this pending compaction appears as the kind of a completion
     /// action.
     pub(crate) fn completion_action_kind(&self) -> CompletionActionKind {
@@ -182,7 +188,7 @@ pub(crate) enum CompactionAttemptResolution {
 }
 
 pub(crate) enum CompactionStartResolution {
-    Pending(PendingCompaction),
+    Pending(Box<PendingCompaction>),
     Failed(Box<CompactionResolution>),
 }
 
@@ -194,6 +200,7 @@ pub(crate) fn finish_compaction(
 ) -> Result<CompactionAttemptResolution, CoreError> {
     let acceptance = accept_summary(
         context.messages(),
+        context.turn_input(),
         pending.projection().messages(),
         &candidate,
         inputs.tools,
@@ -233,7 +240,7 @@ fn compacted(
         .reduction
         .as_ref()
         .is_some_and(|reduction| reduction.turn_message_reduced);
-    context.replace_with_compacted(rebuilt.messages);
+    context.replace_with_compacted(rebuilt.messages, rebuilt.turn_input);
     let completed = Box::new(AcceptedCompaction {
         action_id: pending.action_id().to_string(),
         compaction_id: pending.compaction_id().to_string(),
@@ -354,6 +361,7 @@ fn continue_or_end(
     };
     let acceptance = accept_cut_off_summary(
         context.messages(),
+        context.turn_input(),
         pending.projection().messages(),
         &partial.text,
         inputs.tools,
@@ -561,6 +569,7 @@ pub(crate) fn start_compaction(
     let compaction_id = next_action_id(compaction_count, task_id)?;
     let projection = match plan_compaction(
         context.messages(),
+        context.turn_input(),
         generated_system,
         extra_instructions,
         inputs,
@@ -579,9 +588,9 @@ pub(crate) fn start_compaction(
         }
     };
     context.mark_projection_replacement();
-    Ok(CompactionStartResolution::Pending(
+    Ok(CompactionStartResolution::Pending(Box::new(
         PendingCompaction::from_parts(compaction_id, continuation, projection),
-    ))
+    )))
 }
 
 /// Why a compaction cannot start under its budgets.
@@ -606,6 +615,7 @@ impl CompactionTooLarge {
 /// fits too. Starting a compaction and checking a new model's facts share it.
 pub(crate) fn plan_compaction(
     messages: &[StoredMessage],
+    turn_input: Option<usize>,
     generated_system: StoredMessage,
     extra_instructions: &str,
     inputs: CompactionInputs<'_>,
@@ -624,6 +634,7 @@ pub(crate) fn plan_compaction(
     };
     if !minimum_replacement_fits(
         messages,
+        turn_input,
         replacement_system,
         inputs.tools,
         inputs.budgets.replacement,

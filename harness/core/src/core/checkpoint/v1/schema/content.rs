@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::core::wire::content::{ContentBlock, validate_image_sources};
+use crate::core::wire::content::{CheckpointContentBlock, ContentBlock, validate_image_sources};
 use crate::core::wire::message::validate_assistant_content;
 
 /// Content a checkpoint holds outside a stored message or a completion
@@ -9,15 +9,26 @@ use crate::core::wire::message::validate_assistant_content;
 /// assistant content.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(transparent)]
-pub(in crate::core::checkpoint::v1) struct CheckpointContent(Vec<ContentBlock>);
+pub(in crate::core::checkpoint::v1) struct CheckpointContent(Vec<CheckpointContentBlock>);
 
 impl CheckpointContent {
     pub(in crate::core::checkpoint::v1) fn capture(content: &[ContentBlock]) -> Self {
-        Self(content.to_vec())
+        Self(
+            content
+                .iter()
+                .map(CheckpointContentBlock::capture)
+                .collect(),
+        )
     }
 
     pub(in crate::core::checkpoint::v1) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The blocks without a source-image check, for tool results and program failures, which
+    /// no check has covered.
+    pub(in crate::core::checkpoint::v1) fn into_blocks_unchecked(self) -> Vec<ContentBlock> {
+        into_blocks(self.0)
     }
 
     /// Refuses a source image that does not name its bytes.
@@ -25,8 +36,9 @@ impl CheckpointContent {
         self,
         container: &str,
     ) -> Result<Vec<ContentBlock>, String> {
-        validate_image_sources(&self.0).map_err(|error| format!("{container}: {error}"))?;
-        Ok(self.0)
+        let blocks = into_blocks(self.0);
+        validate_image_sources(&blocks).map_err(|error| format!("{container}: {error}"))?;
+        Ok(blocks)
     }
 
     /// Refuses any source image, well-formed or not.
@@ -34,7 +46,18 @@ impl CheckpointContent {
         self,
         container: &str,
     ) -> Result<Vec<ContentBlock>, String> {
-        validate_assistant_content(&self.0).map_err(|error| format!("{container}: {error}"))?;
-        Ok(self.0)
+        let blocks = into_blocks(self.0);
+        validate_assistant_content(&blocks).map_err(|error| format!("{container}: {error}"))?;
+        Ok(blocks)
     }
+}
+
+/// The blocks a checkpoint restores, out of the form that holds the fields a newer build kept.
+pub(in crate::core::checkpoint::v1) fn into_blocks(
+    blocks: Vec<CheckpointContentBlock>,
+) -> Vec<ContentBlock> {
+    blocks
+        .into_iter()
+        .map(CheckpointContentBlock::into_block)
+        .collect()
 }

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -474,3 +476,140 @@ def test_a_sweep_keeps_held_leases_and_drops_what_no_process_holds(
     # Assert
     assert held == {HELD: holder["process_id"]}
     assert left == [".registry", f"{HELD}.lock", f"{HELD}.lock.json"]
+
+
+class _TrackingOs:
+    """Delegates to ``os`` but records the files ``fdopen`` returns."""
+
+    def __init__(self) -> None:
+        self.files: list[Any] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(os, name)
+
+    def fdopen(self, descriptor: int, mode: str) -> Any:
+        file = os.fdopen(descriptor, mode)
+        self.files.append(file)
+        return file
+
+
+def test_a_registry_lock_failure_closes_its_descriptor_and_holds_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A lease folder whose registry lock acquisition fails, with
+    the folder's file opens tracked.
+    *Do*: Take the registry lock, then take it again for real.
+    *Assert*: The failure propagates as BlockingIOError, the failed attempt
+    closed its descriptor, and the second lock succeeds: a timed-out wait
+    leaves no descriptor behind and no lock held.
+    """
+    # Prepare
+    active = tmp_path / "active"
+    active.mkdir()
+    tracking = _TrackingOs()
+    monkeypatch.setattr(session_lease, "os", tracking)
+    real_acquire = session_lease.acquire_file_lock
+
+    def refused(file: Any, *, blocking: bool = False, shared: bool = False) -> None:
+        raise BlockingIOError
+
+    monkeypatch.setattr(session_lease, "acquire_file_lock", refused)
+
+    # Do
+    with pytest.raises(BlockingIOError), lease_directory_lock(active):
+        pass
+
+    # Assert
+    assert len(tracking.files) == 1
+    assert tracking.files[0].closed
+
+    # Do
+    monkeypatch.setattr(session_lease, "acquire_file_lock", real_acquire)
+    with lease_directory_lock(active):
+        pass
+
+
+def test_release_closes_file_and_releases_lock_when_directory_lock_hits_emfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: An acquired target Session lease, with ``lease_directory_lock``
+    failing with ``EMFILE`` during release.
+    *Do*: Release the lease, then re-acquire the same session once directory
+    locking works again.
+    *Assert*: ``EMFILE`` propagates, the lease's descriptor is closed and its
+    OS lock is released, the lock files stay on disk (never unlinked outside
+    the directory lock), and a subsequent acquire succeeds.
+    """
+    # Prepare
+    lease = session_lease.SessionLease(tmp_path, HELD).acquire()
+    lock_file = lease._file
+    assert lock_file is not None
+    assert not lock_file.closed
+    active = tmp_path / "active"
+    real_dir_lock = session_lease.lease_directory_lock
+
+    @contextmanager
+    def failing_dir_lock(_directory: Path) -> Iterator[None]:
+        raise OSError(errno.EMFILE, "Too many open files")
+        yield
+
+    monkeypatch.setattr(session_lease, "lease_directory_lock", failing_dir_lock)
+
+    # Do
+    with pytest.raises(OSError) as caught:
+        lease.release()
+
+    # Assert
+    assert caught.value.errno == errno.EMFILE
+    assert not lease.held
+    assert lock_file.closed
+    assert (active / f"{HELD}.lock").exists()
+    assert (active / f"{HELD}.lock.json").exists()
+
+    # OS lock is released: another acquire (and held_session_ids) sees it free.
+    monkeypatch.setattr(session_lease, "lease_directory_lock", real_dir_lock)
+    assert held_session_ids(tmp_path) == frozenset()
+    SessionLease(tmp_path, HELD).acquire().release()
+
+
+def test_acquire_closes_file_when_acquire_file_lock_raises_non_blocking_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A lease acquire whose ``acquire_file_lock`` fails with a
+    non-``BlockingIOError`` ``OSError`` on the lease file.
+    *Do*: Acquire the lease.
+    *Assert*: The ``OSError`` propagates, the opened lease descriptor is closed,
+    and the lease is not marked held.
+    """
+    # Prepare
+    opened: list[Any] = []
+    real_open = Path.open
+
+    def tracking_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, *args, **kwargs)
+        if self.name == f"{HELD}.lock":
+            opened.append(handle)
+        return handle
+
+    real_acquire = session_lease.acquire_file_lock
+
+    def fail_on_lease_file(
+        file: Any, *, blocking: bool = False, shared: bool = False
+    ) -> None:
+        if file in opened:
+            raise OSError(errno.ENOLCK, "No locks available")
+        real_acquire(file, blocking=blocking, shared=shared)
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+    monkeypatch.setattr(session_lease, "acquire_file_lock", fail_on_lease_file)
+    lease = session_lease.SessionLease(tmp_path, HELD)
+
+    # Do
+    with pytest.raises(OSError) as caught:
+        lease.acquire()
+
+    # Assert
+    assert caught.value.errno == errno.ENOLCK
+    assert not lease.held
+    assert len(opened) == 1
+    assert opened[0].closed

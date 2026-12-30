@@ -64,7 +64,7 @@ fn benchmark(options: &Options) -> Result<serde_json::Value, String> {
         .map(|(index, checkpoint)| {
             let serialized =
                 serde_json::to_string(checkpoint).map_err(|error| error.to_string())?;
-            let decoded = crate::core::decode_checkpoint(&serialized)?;
+            let decoded = crate::core::Checkpoint::load(&serialized)?;
             engine
                 .restore(config(index), decoded, 0, None)
                 .map_err(|error| error.to_string())

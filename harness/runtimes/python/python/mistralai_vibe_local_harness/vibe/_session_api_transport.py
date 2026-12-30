@@ -46,7 +46,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session import (
     UnsupportedSessionProcedureError,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
     CallbackOpenedEvent,
     CallbackResolvedEvent,
     CallbackResult,
@@ -612,7 +612,7 @@ class LocalSessionApiTransport:
             last_event_id=self._log.last_event_id,
         )
 
-    def _current_agent_config(self, method: str) -> AgentConfig:
+    def _current_agent_config(self, method: str) -> AgentHarnessState:
         core, local = self._runtime_settings(method)
         return agent_config_from_runtime(core, local, saved=self.view.agent_config)
 
@@ -1382,7 +1382,7 @@ async def _open_callbacks(
     ]
 
 
-def _declared_tool_groups(config: AgentConfig) -> list[RustToolGroupDefinition]:
+def _declared_tool_groups(config: AgentHarnessState) -> list[RustToolGroupDefinition]:
     """The groups that offer ``config.tools``.
 
     Raises the Session API's ``SessionConfigRejectedError`` naming ``tools``

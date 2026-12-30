@@ -506,18 +506,84 @@ def connector_tool_enabled(
     )
 
 
+def _atomic_write_json(path: Path, payload: object) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            descriptor = -1
+            json.dump(payload, file, separators=(",", ":"), sort_keys=True)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if descriptor >= 0:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class _Confirmation:
+    confirmed_at: int
+    entry_stored_at: int
+    entry_digest: str
+
+    def vouches_for(self, raw_entry: object) -> bool:
+        if not isinstance(raw_entry, dict):
+            return False
+        digest = _entry_digest(raw_entry)
+        return (
+            digest is not None
+            and raw_entry.get("stored_at") == self.entry_stored_at
+            and digest == self.entry_digest
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "confirmed_at": self.confirmed_at,
+            "entry_stored_at": self.entry_stored_at,
+            "entry_digest": self.entry_digest,
+        }
+
+
 class ConnectorCatalogCache:
-    """Read and atomically write bounded connector bootstrap cache records."""
+    """Read and atomically write bounded connector bootstrap cache records.
+
+    A sibling ``.freshness`` file holds, per fingerprint, the last time an
+    unchanged catalog was confirmed still current, bound to the ``stored_at``
+    and content digest of the main-file entry it vouches for. ``write`` bumps
+    it instead of rewriting the (possibly large, multi-account) main file when
+    nothing changed. ``read`` takes no lock: it adopts a confirmation only when
+    it matches the entry it just read, so a torn pair, a crash between the two
+    writes, or a Vibe that predates the marker falls back to the entry's own
+    ``stored_at``.
+    """
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._freshness_path = path.with_name(f".{path.name}.freshness")
 
     def read(self, provider_fingerprint: str, *, now: int) -> _CacheHit | None:
-        entries = self._read_entries()
-        raw_entry = entries.get(provider_fingerprint)
-        return _parse_cache_entry(provider_fingerprint, raw_entry, now=now)
+        raw_entry = self._read_entries().get(provider_fingerprint)
+        confirmation = self._read_freshness().get(provider_fingerprint)
+        return _parse_cache_entry(
+            provider_fingerprint,
+            raw_entry,
+            now=now,
+            fresh_at=_confirmed_at(confirmation, raw_entry),
+        )
 
-    def write(self, catalog: ResolvedConnectorCatalog, *, stored_at: int) -> bool:
+    def write(
+        self,
+        catalog: ResolvedConnectorCatalog,
+        *,
+        stored_at: int,
+        now: int | None = None,
+    ) -> bool:
+        now = stored_at if now is None else now
         raw_entry = _cache_entry(catalog, stored_at=stored_at)
         size = _json_size(raw_entry)
         fits = size <= _MAX_CACHE_ENTRY_BYTES
@@ -532,20 +598,73 @@ class ConnectorCatalogCache:
                 },
             )
 
+        fingerprint = catalog.provider_fingerprint
         with exclusive_file_lock(self._path):
             entries = self._read_entries()
+            freshness = self._read_freshness()
+            existing = entries.get(fingerprint)
+            unchanged = fits and _cache_entry_unchanged(existing, raw_entry, now=now)
+            if unchanged and not _has_prunable_sibling(
+                entries, fingerprint, freshness, now=now
+            ):
+                self._confirm(fingerprint, existing, freshness, stored_at, now=now)
+                return True
+            if unchanged:
+                raw_entry["stored_at"] = max(
+                    stored_at,
+                    _effective_stored_at(existing, freshness.get(fingerprint), now=now),
+                )
             # The account's previous entry goes even when this one does not fit,
             # so an older catalog is never served in place of the fetched one.
             fresh_entries = {
-                fingerprint: entry
-                for fingerprint, entry in entries.items()
-                if fingerprint != catalog.provider_fingerprint
-                and _parse_cache_entry(fingerprint, entry, now=stored_at) is not None
+                other_fingerprint: entry
+                for other_fingerprint, entry in entries.items()
+                if other_fingerprint != fingerprint
+                and _sibling_not_expired(
+                    entry, freshness.get(other_fingerprint), now=now
+                )
             }
             if fits:
-                fresh_entries[catalog.provider_fingerprint] = raw_entry
+                fresh_entries[fingerprint] = raw_entry
             self._write_entries(fresh_entries)
+            kept_freshness = {
+                other_fingerprint: confirmation
+                for other_fingerprint, confirmation in freshness.items()
+                if other_fingerprint != fingerprint
+                and other_fingerprint in fresh_entries
+            }
+            if kept_freshness != freshness:
+                self._write_freshness(kept_freshness)
         return fits
+
+    def _confirm(
+        self,
+        fingerprint: str,
+        existing: object,
+        freshness: dict[str, _Confirmation],
+        stored_at: int,
+        *,
+        now: int,
+    ) -> None:
+        assert isinstance(existing, dict)
+        entry_stored_at = existing["stored_at"]
+        assert isinstance(entry_stored_at, int)
+        current = freshness.get(fingerprint)
+        confirmed_at = max(stored_at, _confirmed_at(current, existing, now=now) or 0)
+        if confirmed_at <= entry_stored_at and current is None:
+            return
+        digest = _entry_digest(existing)
+        if digest is None:
+            return
+        confirmation = _Confirmation(
+            confirmed_at=confirmed_at,
+            entry_stored_at=entry_stored_at,
+            entry_digest=digest,
+        )
+        if confirmation == current:
+            return
+        freshness[fingerprint] = confirmation
+        self._write_freshness(freshness)
 
     def _read_entries(self) -> dict[str, object]:
         try:
@@ -557,23 +676,39 @@ class ConnectorCatalogCache:
             return {}
         return {str(key): value for key, value in payload.items()}
 
-    def _write_entries(self, entries: Mapping[str, object]) -> None:
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{self._path.name}.", suffix=".tmp", dir=self._path.parent
-        )
-        temporary = Path(temporary_name)
+    def _read_freshness(self) -> dict[str, _Confirmation]:
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
-                descriptor = -1
-                json.dump(entries, file, separators=(",", ":"), sort_keys=True)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, self._path)
-        except BaseException:
-            if descriptor >= 0:
-                os.close(descriptor)
-            temporary.unlink(missing_ok=True)
-            raise
+            with self._freshness_path.open(encoding="utf-8") as file:
+                payload = json.load(file)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(payload, dict):
+            return {}
+        confirmations: dict[str, _Confirmation] = {}
+        for key, value in payload.items():
+            if not isinstance(value, dict):
+                continue
+            confirmed_at = value.get("confirmed_at")
+            entry_stored_at = value.get("entry_stored_at")
+            entry_digest = value.get("entry_digest")
+            if (
+                isinstance(confirmed_at, int)
+                and isinstance(entry_stored_at, int)
+                and isinstance(entry_digest, str)
+            ):
+                confirmations[str(key)] = _Confirmation(
+                    confirmed_at, entry_stored_at, entry_digest
+                )
+        return confirmations
+
+    def _write_entries(self, entries: Mapping[str, object]) -> None:
+        _atomic_write_json(self._path, entries)
+
+    def _write_freshness(self, freshness: Mapping[str, _Confirmation]) -> None:
+        _atomic_write_json(
+            self._freshness_path,
+            {key: confirmation.to_json() for key, confirmation in freshness.items()},
+        )
 
 
 class _DiskConnectorCatalogStore:
@@ -592,7 +727,9 @@ class _DiskConnectorCatalogStore:
         del key
         started_at = time.perf_counter()
         try:
-            written = self._cache().write(entry.value, stored_at=int(entry.stored_at))
+            written = self._cache().write(
+                entry.value, stored_at=int(entry.stored_at), now=int(self._clock())
+            )
         except OSError:
             _record_cache_write(started_at, "failure")
             raise
@@ -1768,11 +1905,12 @@ class ConnectorCatalogService:
         ``force_refresh`` fetches now for the whole process, whatever the age
         of the copy held or a recent failure.
         """
-        key = await _resolve_provider_async(orchestrator.config, self._credentials)
+        config = orchestrator.config
+        key = await _resolve_provider_async(config, self._credentials)
         if key is None:
-            if await asyncio.to_thread(
-                _cli_sign_in_expired, orchestrator.config, self._credentials
-            ):
+            if config.enable_connectors and config.get_mistral_provider() is None:
+                raise ConnectorCatalogUnavailableError(_NO_MISTRAL_PROVIDER_ERROR)
+            if await asyncio.to_thread(_cli_sign_in_expired, config, self._credentials):
                 raise ConnectorCatalogUnavailableError(_CLI_SIGN_IN_EXPIRED_ERROR)
             return None
         if force_refresh:
@@ -2080,6 +2218,10 @@ def _resolve_provider(
 _CLI_SIGN_IN_EXPIRED_ERROR: Final = (
     "Your Mistral sign-in has expired. Run `/login` (or `vibe --setup`) "
     "to sign in again."
+)
+
+_NO_MISTRAL_PROVIDER_ERROR: Final = (
+    "Connectors need a provider with the Mistral backend."
 )
 
 
@@ -2537,14 +2679,7 @@ def _tool_cache_payload(tool: ResolvedConnectorTool) -> dict[str, object]:
     return payload
 
 
-def _parse_cache_entry(
-    provider_fingerprint: str, raw_entry: object, *, now: int
-) -> _CacheHit | None:
-    if (
-        not isinstance(raw_entry, dict)
-        or _json_size(raw_entry) > _MAX_CACHE_ENTRY_BYTES
-    ):
-        return None
+def _entry_stored_at(raw_entry: dict[object, object]) -> int | None:
     cache_format = raw_entry.get("format")
     if cache_format is None:
         stored_at = raw_entry.get("stored_at_timestamp")
@@ -2552,11 +2687,171 @@ def _parse_cache_entry(
         stored_at = raw_entry.get("stored_at")
     else:
         return None
-    payload = raw_entry.get("payload")
-    if not isinstance(stored_at, int) or not _servable(stored_at, now=now):
+    return stored_at if isinstance(stored_at, int) else None
+
+
+def _cache_entry_header(
+    raw_entry: object, *, now: int, fresh_at: int | None = None
+) -> tuple[dict[object, object], int] | None:
+    """The entry's payload and effective ``stored_at``, without resolving
+    connectors.
+
+    Bounded and cheap: a size check and two dict lookups, no pydantic
+    validation. Used on every write to decide whether a sibling account's
+    entry is still worth keeping, and as the first half of `_parse_cache_entry`.
+    ``fresh_at`` is a confirmation already checked against this exact entry;
+    it replaces the entry's own ``stored_at`` only when it is newer and not in
+    the future, so a confirmation from a clock that ran ahead is ignored
+    rather than turning the entry into a miss.
+    """
+    if (
+        not isinstance(raw_entry, dict)
+        or _json_size(raw_entry) > _MAX_CACHE_ENTRY_BYTES
+    ):
         return None
+    stored_at = _entry_stored_at(raw_entry)
+    if stored_at is None:
+        return None
+    if fresh_at is not None and stored_at < fresh_at <= now:
+        stored_at = fresh_at
+    if not _servable(stored_at, now=now):
+        return None
+    payload = raw_entry.get("payload")
     if not isinstance(payload, dict):
         return None
+    return payload, stored_at
+
+
+def _entry_digest(raw_entry: dict[object, object]) -> str | None:
+    """Digest of everything in a cache entry except its ``stored_at``, or
+    ``None`` when the entry cannot be canonically encoded. ``None`` must
+    never be treated as a digest two entries could share: callers compare it
+    through ``_Confirmation.vouches_for``, which never matches on it.
+    """
+    try:
+        encoded = _canonical_json({
+            key: value for key, value in raw_entry.items() if key != "stored_at"
+        })
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _confirmed_at(
+    confirmation: _Confirmation | None, raw_entry: object, *, now: int | None = None
+) -> int | None:
+    """``confirmation``'s time if it vouches for exactly ``raw_entry``."""
+    if confirmation is None or not confirmation.vouches_for(raw_entry):
+        return None
+    if now is not None and confirmation.confirmed_at > now:
+        return None
+    return confirmation.confirmed_at
+
+
+def _effective_stored_at(
+    raw_entry: object, confirmation: _Confirmation | None, *, now: int
+) -> int:
+    assert isinstance(raw_entry, dict)
+    stored_at = _entry_stored_at(raw_entry)
+    assert stored_at is not None
+    return max(stored_at, _confirmed_at(confirmation, raw_entry, now=now) or 0)
+
+
+def _sibling_not_expired(
+    raw_entry: object, confirmation: _Confirmation | None, *, now: int
+) -> bool:
+    """Whether a sibling entry is still structurally safe and unexpired.
+
+    Deliberately skips `_resolve_catalog`: a write only needs to know whether
+    to keep or drop a sibling account's bytes, not to revalidate every one of
+    its connectors and tools. A corrupt-but-unexpired sibling may therefore
+    linger on disk a little longer than before; `read` still fully validates
+    before ever serving it. The sibling's confirmation is only digested when
+    its own ``stored_at`` has expired.
+    """
+    if _cache_entry_header(raw_entry, now=now) is not None:
+        return True
+    fresh_at = _confirmed_at(confirmation, raw_entry, now=now)
+    return (
+        fresh_at is not None
+        and _cache_entry_header(raw_entry, now=now, fresh_at=fresh_at) is not None
+    )
+
+
+def _has_prunable_sibling(
+    entries: Mapping[str, object],
+    fingerprint: str,
+    freshness: Mapping[str, _Confirmation],
+    *,
+    now: int,
+) -> bool:
+    """Whether a rewrite would drop another account's expired or malformed entry.
+
+    Checks timestamps and shape only, and digests a sibling only when its own
+    ``stored_at`` has expired, so an unchanged refresh stays cheap. An
+    oversized sibling is left for the next rewrite; `read` never serves it.
+    """
+    for other_fingerprint, entry in entries.items():
+        if other_fingerprint == fingerprint:
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("payload"), dict):
+            return True
+        stored_at = _entry_stored_at(entry)
+        if stored_at is None:
+            return True
+        if _servable(stored_at, now=now):
+            continue
+        fresh_at = _confirmed_at(freshness.get(other_fingerprint), entry, now=now)
+        if fresh_at is None or not _servable(fresh_at, now=now):
+            return True
+    return False
+
+
+def _cache_entry_unchanged(
+    existing_entry: object, raw_entry: dict[str, object], *, now: int
+) -> bool:
+    """Whether ``raw_entry`` (this write's record, `stored_at` aside) is
+    already what is stored for this account, so the write may skip
+    rewriting the full entry and only confirm it.
+
+    Compares payloads through canonical JSON rather than Python ``==``, so a
+    JSON type change that Python treats as equal (``True``/``1``,
+    ``0.0``/``0``/``False``, ``1.0``/``1``) still counts as changed and
+    rewrites the entry instead of only advancing freshness underneath a
+    stale schema. Also requires the stored entry's own ``stored_at`` to be a
+    valid integer no later than ``now``: a malformed value, or one a clock
+    glitch left in the future, can never be served, so either forces a full
+    rewrite that replaces it. A stored ``stored_at`` newer than this write's
+    but not in the future is a later confirmation of the same content, and
+    is kept.
+    """
+    if (
+        not isinstance(existing_entry, dict)
+        or existing_entry.get("format") != raw_entry["format"]
+    ):
+        return False
+    existing_stored_at = existing_entry.get("stored_at")
+    if not isinstance(existing_stored_at, int) or existing_stored_at > now:
+        return False
+    try:
+        return _canonical_json(existing_entry.get("payload")) == _canonical_json(
+            raw_entry["payload"]
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_cache_entry(
+    provider_fingerprint: str,
+    raw_entry: object,
+    *,
+    now: int,
+    fresh_at: int | None = None,
+) -> _CacheHit | None:
+    header = _cache_entry_header(raw_entry, now=now, fresh_at=fresh_at)
+    if header is None:
+        return None
+    payload, stored_at = header
 
     normalized_payload = _normalize_cache_payload(payload)
     try:

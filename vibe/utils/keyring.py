@@ -4,6 +4,8 @@ from collections.abc import Callable
 import configparser
 from contextlib import closing
 from dataclasses import dataclass
+import hashlib
+import hmac
 import os
 import subprocess
 import sys
@@ -13,6 +15,7 @@ from typing import Literal
 
 import keyring
 from keyring.backend import KeyringBackend
+from keyring.backends.chainer import ChainerBackend
 import keyring.backends.null
 from keyring.errors import (
     KeyringError,
@@ -22,6 +25,7 @@ from keyring.errors import (
 )
 
 from vibe.observability.logging import logger
+from vibe.utils import _posix_spawn
 from vibe.utils.session_environment import session_variables
 
 _KEYRING_SERVICE = "ai.mistral.vibe"
@@ -49,7 +53,11 @@ class _KeychainTimeoutError(KeyringError):
 
 
 class _SecretServiceLockedError(KeyringLocked):
-    pass
+    _vibe_keyring_error_category: KeyringErrorCategory = "secret_service"
+
+
+class KeyringNoDefaultCollectionError(_SecretServiceLockedError):
+    """Raised on Linux Secret Service when no default collection exists."""
 
 
 class KeyringSecretTooLargeError(KeyringError):
@@ -166,18 +174,46 @@ def _has_installed_keyring_backend() -> bool:
 
 
 _SECURITY_ERR_ITEM_NOT_FOUND = 44
+_SECURITY_EXECUTABLE = "/usr/bin/security"
+
+
+def _exec_security(
+    argv: list[str], *, timeout: int
+) -> subprocess.CompletedProcess[str]:
+    if _posix_spawn.posix_spawn_usable():
+        try:
+            result = _posix_spawn.run_posix_captured(
+                argv, timeout=float(timeout), capture_stderr=True
+            )
+        except NotImplementedError as exc:
+            _posix_spawn.mark_posix_spawn_refused(exc)
+        else:
+            if result is None:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            code, stdout_bytes, stderr_bytes = result
+            stdout = stdout_bytes.decode("utf-8", errors="replace")
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            if code != 0:
+                raise subprocess.CalledProcessError(
+                    code, argv, output=stdout, stderr=stderr
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr=stderr)
+    return subprocess.run(
+        argv,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+        close_fds=True,
+    )
 
 
 def _run_security(
     args: list[str], *, redact_exception: bool = False
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
-            ["/usr/bin/security", *args],
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=SECURITY_TIMEOUT_SECONDS,
+        return _exec_security(
+            [_SECURITY_EXECUTABLE, *args], timeout=SECURITY_TIMEOUT_SECONDS
         )
     except FileNotFoundError as exc:
         raise KeyringError("Can't run macOS Keychain security command") from (
@@ -187,6 +223,10 @@ def _run_security(
         raise _KeychainTimeoutError(
             f"macOS Keychain did not answer within {SECURITY_TIMEOUT_SECONDS}s; "
             "it may be locked or waiting for approval"
+        ) from (None if redact_exception else exc)
+    except _posix_spawn.PosixReapStatusUnknownError as exc:
+        raise KeyringError(
+            "Can't tell whether the macOS Keychain command succeeded"
         ) from (None if redact_exception else exc)
 
 
@@ -328,15 +368,65 @@ def _call_keyring[T](action: str, operation: Callable[[], T]) -> T:
         raise
 
 
+def _secret_service_write_target(backend: KeyringBackend) -> KeyringBackend | None:
+    from keyring.backends.SecretService import Keyring as SecretServiceKeyring
+
+    if isinstance(backend, SecretServiceKeyring):
+        return backend
+    if isinstance(backend, ChainerBackend):
+        # ChainerBackend.set_password dispatches to the highest-priority backend
+        # first (SecretService has priority 5, ahead of KWallet / keyrings.alt),
+        # so pre-check when SecretService is that first write target.
+        backends = backend.backends
+        if backends and isinstance(backends[0], SecretServiceKeyring):
+            return backends[0]
+    return None
+
+
+def _ensure_secret_service_writable(backend: KeyringBackend) -> None:
+    # keyring's Secret Service write calls get_default_collection() / unlock(),
+    # which spawns a blocking /usr/libexec/gcr-prompter dialog with no timeout
+    # when the default collection is missing or locked. Match
+    # _may_hold_secret_service_item's fail-closed design across Linux (both
+    # headless/SSH and local desktop): never trigger an unbounded prompt.
+    # Called inside _call_keyring, which normalizes SecretStorage, D-Bus, and
+    # OSError failures into classified KeyringError / KeyringLocked exceptions.
+    if sys.platform != "linux":
+        return
+    target = _secret_service_write_target(backend)
+    if target is None:
+        return
+    import secretstorage
+
+    preferred = getattr(target, "preferred_collection", None)
+    with closing(secretstorage.dbus_init()) as connection:
+        try:
+            collection = (
+                secretstorage.Collection(connection)
+                if preferred is None
+                else secretstorage.Collection(connection, preferred)
+            )
+        except secretstorage.ItemNotFoundException as exc:
+            if preferred is None:
+                raise KeyringNoDefaultCollectionError(
+                    "The system keyring has no default collection"
+                ) from exc
+            raise
+        if collection.is_locked():
+            raise _SecretServiceLockedError("The system keyring is locked")
+
+
 def _set_password(
     service: str, username: str, password: str, *, allow_any_app: bool = True
 ) -> None:
     if not _should_use_macos_security():
-        _load_keyring_backend()
-        _call_keyring(
-            "store password in",
-            lambda: keyring.set_password(service, username, password),
-        )
+        backend = _load_keyring_backend()
+
+        def _set() -> None:
+            _ensure_secret_service_writable(backend)
+            keyring.set_password(service, username, password)
+
+        _call_keyring("store password in", _set)
         return
 
     try:
@@ -473,7 +563,9 @@ def write_keyring_secret(service: str, username: str, secret: str) -> None:
 
     On macOS, recreates the item via ``/usr/bin/security add-generic-password``
     without ``-A`` so macOS Keychain trusts ``/usr/bin/security`` across Python
-    and binary upgrades without granting every application silent access.
+    and binary upgrades without granting every application silent access. On
+    Linux, verifies Secret Service has an unlocked collection before writing so
+    a missing or locked collection fails closed instead of hanging on a prompt.
     """
     if _is_keyring_disabled():
         raise KeyringError("keyring disabled")
@@ -855,6 +947,100 @@ def delete_api_key_from_keyring(
                 raise missing_error
     finally:
         forget_api_key_in_keyring_cache(env_key)
+
+
+def read_api_key_from_keyring_service(service: str, env_key: str) -> str | None:
+    """Fresh, uncached, read-only read of ``(service, env_key)`` from the OS keyring.
+
+    Never performs legacy migration and never reads or writes ``_api_key_cache``,
+    so callers inspecting individual services or verifying a rejected key's
+    fingerprint always observe what the keyring currently holds. Returns
+    ``None`` when the keyring is disabled, no backend exists, or the entry is
+    absent; raises ``KeyringError`` when the keyring cannot be inspected.
+    """
+    if not env_key or _is_keyring_disabled():
+        return None
+    with _cache_lock:
+        read_lock = _read_locks.setdefault(env_key, Lock())
+    with read_lock:
+        with _cache_lock:
+            recent_timeout = _recent_keychain_timeout()
+        if recent_timeout is not None:
+            raise KeyringError(recent_timeout.reason)
+        try:
+            return _get_password(service, env_key)
+        except NoKeyringError:
+            return None
+        except _KeychainTimeoutError as exc:
+            _remember_keychain_timeout(
+                _ReadFailure(str(exc) or type(exc).__name__, time.monotonic())
+            )
+            raise
+
+
+def delete_matching_api_key_from_keyring(
+    env_key: str, expected_sha256: bytes, *, search_legacy_services: bool = True
+) -> bool:
+    """Delete only the keyring service entry(ies) for ``env_key`` whose fresh
+    value matches ``expected_sha256``.
+
+    Checks each keyring service (current and legacy) separately with a fresh,
+    uncached read immediately before deleting that service's entry, so a
+    different key stored under another service name or written concurrently is
+    never deleted.
+    """
+    if not env_key or _is_keyring_disabled():
+        return False
+    services = (
+        (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES)
+        if search_legacy_services
+        else (_KEYRING_SERVICE,)
+    )
+    with _cache_lock:
+        read_lock = _read_locks.setdefault(env_key, Lock())
+    deleted_any = False
+    operation_error: KeyringError | None = None
+    with read_lock:
+        with _cache_lock:
+            recent_timeout = _recent_keychain_timeout()
+        if recent_timeout is not None:
+            raise KeyringError(recent_timeout.reason)
+        try:
+            for service in services:
+                try:
+                    value = _get_password(service, env_key)
+                except NoKeyringError:
+                    break
+                except _KeychainTimeoutError as exc:
+                    _remember_keychain_timeout(
+                        _ReadFailure(str(exc) or type(exc).__name__, time.monotonic())
+                    )
+                    operation_error = operation_error or exc
+                    break
+                except KeyringError as exc:
+                    operation_error = operation_error or exc
+                    continue
+                if not value:
+                    continue
+                digest = hashlib.sha256(
+                    value.encode("utf-8", "surrogateescape")
+                ).digest()
+                if not hmac.compare_digest(digest, expected_sha256):
+                    continue
+                try:
+                    _delete_password(service, env_key)
+                except (NoKeyringError, PasswordDeleteError):
+                    continue
+                except KeyringError as exc:
+                    operation_error = operation_error or exc
+                    continue
+                deleted_any = True
+        finally:
+            if deleted_any:
+                forget_api_key_in_keyring_cache(env_key)
+    if operation_error is not None:
+        raise operation_error
+    return deleted_any
 
 
 def remember_api_key_in_keyring_cache(env_key: str, api_key: str) -> None:

@@ -69,8 +69,13 @@ from vibe.app_server.events import (
     TurnStarted,
 )
 from vibe.app_server.models import (
+    EffectCallDisplay,
+    GenericEffectDetail,
     PublicCheckpointEntry,
     PublicEffectEntry,
+    PublicEntryGenerationStatus,
+    PublicMessageEntry,
+    RunningEffectState,
     SessionTextContentBlock,
     TextContentBlock,
     TurnUserInputEntry,
@@ -219,6 +224,278 @@ async def test_a_read_replies_with_the_cursor_of_the_batch_holding_its_bookmark(
         assert response.last_event_id == first.event_id
         assert response.state.event_id == first.event_id
         assert not api_path._pending_reads
+
+
+@pytest.mark.asyncio
+async def test_a_paginated_read_keeps_the_cursor_of_its_first_page(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with more
+        history than a read's first page and a rename the stream published.
+    *Do*: Read while a second rename is published as the read fetches an
+        older page.
+    *Assert*: The read replies with the state of its first page and the cursor
+        of that page's bookmark, not the later cursor of the second rename.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness) as forwarded:
+            for turn in range(1, 6):
+                await adapter.start_turn(
+                    TurnStartParams(
+                        session_id=adapter.session_id,
+                        message=[TextContentBlock(text=f"Hi {turn}")],
+                    )
+                )
+                await until(
+                    lambda turn=turn: len(_of_type(forwarded, TurnCompleted)) == turn
+                )
+            await _rename(harness, "first")
+            await adapter.flush_events()
+            first_cursor = adapter._event_id
+            api_path = adapter._api_path
+            assert api_path is not None
+            history_page = api_path._history_page
+            older_pages = 0
+
+            async def advancing(session_id: str, page: ApiPageRequest) -> Any:
+                nonlocal older_pages
+                older_pages += 1
+                if older_pages == 1:
+                    await _rename(harness, "second")
+                    await adapter.flush_events()
+                return await history_page(session_id, page)
+
+            api_path._history_page = advancing  # type: ignore[method-assign]
+
+            # Do
+            response = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+
+            # Assert
+            assert older_pages >= 1
+            assert adapter._event_id > first_cursor
+            assert response.state.session.title == "first"
+            assert response.state.event_id == first_cursor
+            assert response.last_event_id == first_cursor
+
+
+@pytest.mark.asyncio
+async def test_a_read_keeps_the_cursor_of_its_bookmark_while_its_first_page_returns(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with a
+        rename the stream published.
+    *Do*: Read while a second rename is published once the first page holds
+        its state and bookmark, before it returns.
+    *Assert*: The read replies with the state of its first page and the cursor
+        that covered its bookmark, not the later cursor of the second rename.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness):
+            await _rename(harness, "first")
+            await adapter.flush_events()
+            first_cursor = adapter._event_id
+            api_path = adapter._api_path
+            assert api_path is not None
+            read_page = api_path._read_page
+            pages = 0
+
+            async def advancing(*args: Any, **kwargs: Any) -> Any:
+                nonlocal pages
+                page = await read_page(*args, **kwargs)
+                pages += 1
+                if pages == 1:
+                    await _rename(harness, "second")
+                    await adapter.flush_events()
+                return page
+
+            api_path._read_page = advancing  # type: ignore[method-assign]
+
+            # Do
+            response = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+
+            # Assert
+            assert pages >= 1
+            assert adapter._event_id > first_cursor
+            assert response.state.session.title == "first"
+            assert response.state.event_id == first_cursor
+            assert response.last_event_id == first_cursor
+
+
+@pytest.mark.asyncio
+async def test_a_read_answering_while_a_later_root_batch_is_processed_keeps_its_cursor(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with a
+        rename the stream published.
+    *Do*: Read while a second rename's batch is numbered but not yet done
+        processing when the read answers.
+    *Assert*: The read replies with the state of its bookmark and the cursor
+        it covers, not the IDs the second rename's batch already numbered.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness):
+            await _rename(harness, "first")
+            await adapter.flush_events()
+            first_cursor = adapter._event_id
+            api_path = adapter._api_path
+            assert api_path is not None
+            paused = asyncio.Event()
+            release = asyncio.Event()
+            armed = False
+            closing_events = api_path._closing_events
+
+            async def pausing(*args: Any, **kwargs: Any) -> Any:
+                if armed and not paused.is_set():
+                    paused.set()
+                    await release.wait()
+                return await closing_events(*args, **kwargs)
+
+            api_path._closing_events = pausing  # type: ignore[method-assign]
+            read_page = api_path._read_page
+            pages = 0
+
+            async def advancing(*args: Any, **kwargs: Any) -> Any:
+                nonlocal armed, pages
+                page = await read_page(*args, **kwargs)
+                pages += 1
+                if pages == 1:
+                    armed = True
+                    await _rename(harness, "second")
+                    await asyncio.wait_for(paused.wait(), 10)
+                    release.set()
+                return page
+
+            api_path._read_page = advancing  # type: ignore[method-assign]
+
+            # Do
+            response = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+            await adapter.flush_events()
+
+            # Assert
+            assert pages >= 1
+            assert paused.is_set()
+            assert adapter._event_id > first_cursor
+            assert response.state.session.title == "first"
+            assert response.state.event_id == first_cursor
+            assert response.last_event_id == first_cursor
+
+
+@pytest.mark.asyncio
+async def test_a_read_followed_by_a_later_root_batch_covers_the_adapter_events_before_it(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with a
+        rename the stream published, then a turn queue update of the
+        adapter's own.
+    *Do*: Read while a second rename is published once the first page holds
+        its state and bookmark, before it returns.
+    *Assert*: The read's cursor covers the adapter's own update, which its
+        state shows, and not the second rename.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness):
+            await _rename(harness, "first")
+            await adapter.flush_events()
+            first_cursor = adapter._event_id
+            state = adapter._translated_state
+            assert state is not None
+            adapter.publish_turn_queue(state.turn_queue)
+            await adapter.flush_host_events()
+            own_cursor = adapter._event_id
+            api_path = adapter._api_path
+            assert api_path is not None
+            read_page = api_path._read_page
+            pages = 0
+
+            async def advancing(*args: Any, **kwargs: Any) -> Any:
+                nonlocal pages
+                page = await read_page(*args, **kwargs)
+                pages += 1
+                if pages == 1:
+                    await _rename(harness, "second")
+                    await adapter.flush_events()
+                return page
+
+            api_path._read_page = advancing  # type: ignore[method-assign]
+
+            # Do
+            response = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+
+            # Assert
+            assert own_cursor > first_cursor
+            assert adapter._event_id > own_cursor
+            assert response.state.session.title == "first"
+            assert response.state.event_id == own_cursor
+            assert response.last_event_id == own_cursor
+
+
+@pytest.mark.asyncio
+async def test_a_read_keeps_the_cursor_of_its_bookmark_while_a_subscription_widens_history(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, after one
+        Turn and a rename the stream published.
+    *Do*: Read while, before its first page returns, a second rename is
+        published and a subscription widening the history installs a read.
+    *Assert*: The read replies with the state of its first page and the cursor
+        its bookmark is known by, not the current one.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        async with forwarding(harness) as forwarded:
+            await _answer_one_turn(adapter, forwarded)
+            await _rename(harness, "first")
+            await adapter.flush_events()
+            first_cursor = adapter._event_id
+            api_path = adapter._api_path
+            assert api_path is not None
+            installed = api_path._installed_read_seq
+            read_page = api_path._read_page
+
+            async def widening(*args: Any, **kwargs: Any) -> Any:
+                api_path._read_page = read_page  # type: ignore[method-assign]
+                page = await read_page(*args, **kwargs)
+                await _rename(harness, "second")
+                await adapter.flush_events()
+                api_path._root_has_older = True
+                subscription = await adapter.subscribe(
+                    SessionReadParams(
+                        session_id=adapter.session_id, history=PageRequest(limit=500)
+                    )
+                )
+                await cast(Any, subscription.events).aclose()
+                return page
+
+            api_path._read_page = widening  # type: ignore[method-assign]
+
+            # Do
+            response = await adapter.read(
+                SessionReadParams(session_id=adapter.session_id)
+            )
+
+            # Assert
+            assert api_path._installed_read_seq > installed
+            assert adapter._event_id > first_cursor
+            assert response.state.session.title == "first"
+            assert response.state.event_id == first_cursor
+            assert response.last_event_id == first_cursor
 
 
 @pytest.mark.asyncio
@@ -386,6 +663,89 @@ async def test_a_prompt_queued_behind_a_running_turn_reaches_the_client_once(
                 assert (VibeExtensionEvent, TURN_QUEUE_UPDATED) not in [
                     item for batch in batches for item in batch
                 ]
+        finally:
+            model_gate.set()
+
+
+@pytest.mark.asyncio
+async def test_auto_steer_into_waiting_turn_delivers_history_entry_before_queue_update(
+    tmp_path: Path, model_gate: asyncio.Event, process_services: ProcessServices
+) -> None:
+    """*Prepare*: A subscribed adapter whose events are forwarded, with a running
+        Turn and one queued prompt.
+    *Do*: Report that the Turn's only running tool is ``self.wait`` so the prompt
+        queue auto-steers the queued prompt into the Turn.
+    *Assert*: Clients receive ``history/entryAdded`` (``source="turn_steer"``)
+        strictly before the empty ``turn/queueUpdated``, never leaving a gap
+        where the user's message is neither queued nor in history.
+    """
+    # Prepare
+    model_gate.clear()
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        try:
+            async with forwarding(harness) as forwarded:
+                await adapter.flush_events()
+                await _enqueue_behind_a_running_turn(harness, forwarded)
+                await until(lambda: bool(_of_type(forwarded, TurnQueueUpdated)))
+                await asyncio.wait_for(adapter.flush_events(), timeout=2)
+
+                turn_id = adapter.queue_active_turn_id()
+                assert turn_id is not None
+                prompt_queue = adapter._prompt_queue
+                assert prompt_queue is not None
+                queued_entry_id = prompt_queue.state.public.items[0].entries[0].entry_id
+                assert queued_entry_id is not None
+
+                # Do: simulate the Turn entering `self.wait`.
+                prompt_queue.entry_reported(
+                    PublicEffectEntry(
+                        id="wait-call-1",
+                        session_id=adapter.session_id,
+                        turn_id=turn_id,
+                        created_at=0,
+                        updated_at=0,
+                        generation_status=PublicEntryGenerationStatus.IN_PROGRESS,
+                        title="self.wait",
+                        detail=GenericEffectDetail(
+                            tool_name="self.wait",
+                            display=EffectCallDisplay(
+                                summary="self.wait", status_text="self.wait"
+                            ),
+                        ),
+                        state=RunningEffectState(),
+                    )
+                )
+                await until(
+                    lambda: any(
+                        isinstance(e.event, TurnQueueUpdated)
+                        and not e.event.queue.items
+                        for e in forwarded
+                    )
+                )
+
+                # Assert: steered history entry arrives strictly before empty queue update.
+                steer_indices = [
+                    idx
+                    for idx, e in enumerate(forwarded)
+                    if isinstance(e.event, HistoryEntryAdded)
+                    and isinstance(e.event.entry, PublicMessageEntry)
+                    and e.event.entry.id == queued_entry_id
+                    and e.event.entry.source == "turn_steer"
+                ]
+                empty_queue_indices = [
+                    idx
+                    for idx, e in enumerate(forwarded)
+                    if isinstance(e.event, TurnQueueUpdated) and not e.event.queue.items
+                ]
+                assert len(steer_indices) == 1
+                assert len(empty_queue_indices) == 1
+                assert steer_indices[0] < empty_queue_indices[0]
+                steer_event_id = forwarded[steer_indices[0]].event_id
+                queue_event_id = forwarded[empty_queue_indices[0]].event_id
+                assert steer_event_id is not None
+                assert queue_event_id is not None
+                assert steer_event_id < queue_event_id
         finally:
             model_gate.set()
 

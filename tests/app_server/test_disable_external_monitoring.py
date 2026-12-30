@@ -201,6 +201,14 @@ async def test_shared_exit_telemetry_sends_nothing_when_disabled(
         peak_working_sessions=0,
         sessions_created=1,
         rss_mib_at_exit=100,
+        footprint_mib_at_exit=150,
+        loop_lag_p50_ms=0.0,
+        loop_lag_p99_ms=0.0,
+        loop_lag_max_ms=0.0,
+        slow_callback_count=0,
+        peak_rss_mib=None,
+        loop_lag_sample_count=0,
+        loop_lag_histogram_ms={},
     )
     await telemetry.send(report, process_services, allowed_at_start=True)
     assert calls == []

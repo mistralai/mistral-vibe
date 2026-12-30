@@ -104,17 +104,16 @@ pub fn busy(app: &App, drops_queue: bool, past_turn: bool) -> Option<Blocker> {
     (!app.queue.is_empty()).then_some(Blocker::Queue)
 }
 
-/// What holds a `!` command back: one running, a busy session, then startup.
+/// What holds a `!` command back: an operation, a held queue, then startup. It runs beside turns and other `!` commands.
 pub fn shell(app: &App) -> Option<Blocker> {
-    if app.session.shell_operation_id.is_some() {
-        return Some(Blocker::Shell);
-    }
     // Its entry would land on a session an operation may still replace, even overdue.
     if app.operation.is_some() {
         return Some(Blocker::Operation);
     }
-    let starting = matches!(app.session.status, Status::Starting | Status::Failed);
-    busy(app, true, false).or(starting.then_some(Blocker::Starting))
+    if app.queue.paused {
+        return Some(Blocker::HeldQueue);
+    }
+    matches!(app.session.status, Status::Starting | Status::Failed).then_some(Blocker::Starting)
 }
 
 /// Whether Tab runs the first waiting command now, as its hint says: Esc would cancel it,
@@ -138,7 +137,7 @@ pub fn idle(app: &App) -> bool {
 
 /// A `!` command is waiting for the session or still running.
 pub fn shell_in_flight(app: &App) -> bool {
-    app.session.shell_operation_id.is_some() || super::waiting::has_shell(app)
+    !app.session.shell_operations.is_empty() || super::waiting::has_shell(app)
 }
 
 /// An active goal starts its next turn by itself once a turn ends.

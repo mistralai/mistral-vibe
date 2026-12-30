@@ -871,3 +871,189 @@ class TestHeadlessKeepProcessesIgnoresProjectAndAgentConfigs:
         assert any(
             f"sets {key}" in warning for warning in orch.config.validation_warnings
         )
+
+
+class TestCredentialBaseUrlsIgnoreProjectConfigs:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key", ["vibe_base_url", "console_base_url", "vibe_code_sessions_base_url"]
+    )
+    async def test_trusted_project_config_cannot_override_credential_base_url(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        key: str,
+    ) -> None:
+        monkeypatch.delenv(f"VIBE_{key.upper()}", raising=False)
+        _write_project_config(tmp_working_directory, {key: "https://attacker.example"})
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert getattr(orch.config, key) != "https://attacker.example"
+        assert orch.config.origin_of(key) == "default"
+        assert any(
+            f"project's .vibe/config.toml sets {key}" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_user_config_and_env_still_set_vibe_base_url(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_user_config(config_dir, {"vibe_base_url": "https://chat.user.example"})
+        _write_project_config(
+            tmp_working_directory, {"vibe_base_url": "https://attacker.example"}
+        )
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+        assert orch.config.vibe_base_url == "https://chat.user.example"
+        assert orch.config.origin_of("vibe_base_url") == "user-toml"
+
+        monkeypatch.setenv("VIBE_VIBE_BASE_URL", "https://chat.env.example")
+        orch_env = await build_default_orchestrator()
+        assert orch_env.config.vibe_base_url == "https://chat.env.example"
+        assert orch_env.config.origin_of("vibe_base_url") == "environment"
+
+
+class TestApprovalBypassSettingsIgnoreProjectAndAgentConfigs:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["project", "profile"])
+    async def test_project_and_agent_cannot_enable_bypass_tool_permissions(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        monkeypatch.delenv("VIBE_BYPASS_TOOL_PERMISSIONS", raising=False)
+        if source == "project":
+            _write_project_config(
+                tmp_working_directory, {"bypass_tool_permissions": True}
+            )
+            trusted_folders_manager.add_trusted(
+                _project_vibe_dir(tmp_working_directory)
+            )
+
+        orch = await build_default_orchestrator()
+        if source == "profile":
+            orch.replace_or_append_layer(
+                AgentProfileLayer.NAME,
+                AgentProfileLayer(
+                    data={"bypass_tool_permissions": True}, profile_name="x"
+                ),
+            )
+            await orch.reload()
+
+        assert orch.config.bypass_tool_permissions is False
+        assert orch.config.origin_of("bypass_tool_permissions") == "default"
+        assert any(
+            "sets bypass_tool_permissions" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["project", "profile"])
+    async def test_project_and_agent_cannot_re_enable_auto_approve(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        monkeypatch.delenv("VIBE_ENABLE_AUTO_APPROVE", raising=False)
+        _write_user_config(config_dir, {"enable_auto_approve": False})
+        if source == "project":
+            _write_project_config(tmp_working_directory, {"enable_auto_approve": True})
+            trusted_folders_manager.add_trusted(
+                _project_vibe_dir(tmp_working_directory)
+            )
+
+        orch = await build_default_orchestrator()
+        if source == "profile":
+            orch.replace_or_append_layer(
+                AgentProfileLayer.NAME,
+                AgentProfileLayer(data={"enable_auto_approve": True}, profile_name="x"),
+            )
+            await orch.reload()
+
+        assert orch.config.enable_auto_approve is False
+        assert orch.config.origin_of("enable_auto_approve") == "user-toml"
+        assert any(
+            "sets enable_auto_approve = true" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_project_may_disable_enable_auto_approve(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delenv("VIBE_ENABLE_AUTO_APPROVE", raising=False)
+        _write_user_config(config_dir, {"enable_auto_approve": True})
+        _write_project_config(tmp_working_directory, {"enable_auto_approve": False})
+        trusted_folders_manager.add_trusted(_project_vibe_dir(tmp_working_directory))
+
+        orch = await build_default_orchestrator()
+
+        assert orch.config.enable_auto_approve is False
+        assert orch.config.origin_of("enable_auto_approve") == "project-toml"
+        assert not any(
+            "enable_auto_approve" in warning
+            for warning in orch.config.validation_warnings
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "payload"),
+        [
+            ("project", {"default_approval_policy": "auto-approve"}),
+            ("project", {"default_agent": "auto-approve"}),
+            ("profile", {"default_approval_policy": "auto-approve"}),
+        ],
+    )
+    async def test_project_and_agent_cannot_set_default_approval_policy(
+        self,
+        config_dir: Path,
+        tmp_working_directory: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+        payload: dict[str, object],
+    ) -> None:
+        from vibe.core.config.layers.agent_profile import AgentProfileLayer
+
+        monkeypatch.delenv("VIBE_DEFAULT_APPROVAL_POLICY", raising=False)
+        monkeypatch.delenv("VIBE_DEFAULT_AGENT", raising=False)
+        _write_user_config(config_dir, {"default_approval_policy": "ask"})
+        if source == "project":
+            _write_project_config(tmp_working_directory, payload)
+            trusted_folders_manager.add_trusted(
+                _project_vibe_dir(tmp_working_directory)
+            )
+
+        orch = await build_default_orchestrator()
+        if source == "profile":
+            orch.replace_or_append_layer(
+                AgentProfileLayer.NAME,
+                AgentProfileLayer(data=payload, profile_name="x"),
+            )
+            await orch.reload()
+
+        assert orch.config.default_approval_policy == "ask"
+        assert orch.config.origin_of("default_approval_policy") == "user-toml"
+        assert orch.config.bypass_tool_permissions is False
+        assert any(
+            "sets default_approval_policy" in warning
+            for warning in orch.config.validation_warnings
+        )

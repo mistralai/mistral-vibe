@@ -78,12 +78,11 @@ TOO_LARGE_MESSAGE = (
     "or narrowing the query, or split the work across multiple run_typescript calls."
 )
 
-# The longest text, in characters, whose nested result serializes to 8 MiB or less, per runtime.
-# A client tool's text is sent twice (content and structured content), an MCP text block's once,
-# so 2 x 4_194_264 + 80 = 8 MiB and 8_388_552 + 56 = 8 MiB on the target runtime. The local
-# runtime's wrapper is longer (174 and 176 bytes).
-CLIENT_TOOL_EDGE = {"local": 4_194_217, "target": 4_194_264}
-MCP_EDGE = {"local": 8_388_432, "target": 8_388_552}
+# A client tool's text is sent twice (content and structured content) on both runtimes:
+# 2 x 4_194_264 + 80 = 8 MiB. An MCP text block is sent once, with a 56-byte wrapper.
+# The local runtime also sends `,"structured_content":null` (26 bytes) to Core.
+CLIENT_TOOL_EDGE = 4_194_264
+MCP_EDGE = {"local": 8_388_526, "target": 8_388_552}
 
 
 def _load_sized_text() -> Callable[[int], str]:
@@ -596,7 +595,7 @@ async def test_a_program_gets_a_client_tool_result_up_to_8_mib_serialized_and_a_
     *Assert*: Up to the edge the program gets the text; one character more fails the call with
     ``tool_result_too_large``.
     """
-    size = CLIENT_TOOL_EDGE[runtime] + offset
+    size = CLIENT_TOOL_EDGE + offset
     async with _open(
         process_services,
         tmp_path,
@@ -788,7 +787,7 @@ async def test_a_program_cannot_hold_an_mcp_text_result_above_4_mib_and_gets_too
     backend_contract_persistent_config: None,
 ) -> None:
     """*Prepare*: An MCP tool answering one text block of 5 MiB, and one that serializes to
-    8 MiB less one byte, exactly 8 MiB, and 8 MiB plus one byte (the wrapper is 176 bytes on the
+    8 MiB less one byte, exactly 8 MiB, and 8 MiB plus one byte (the wrapper is 82 bytes on the
     local runtime and 56 on the target, so each runtime has its own sizes).
     *Do*: Run a program that calls it.
     *Assert*: The program's 16 MiB memory holds 4 MiB but not 5 MiB: it fails with

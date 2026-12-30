@@ -754,7 +754,7 @@ async def test_client_plugin_tools_follow_the_path_the_session_opened_on(
     path a session opened on, as after a switch flip and a move.
     *Do*: Build a context, as a move does, and derive it for that session.
     *Assert*: Core holds the plugin's client tools only on the direct path: the
-    Session API path declares them in ``AgentConfig.tools`` instead.
+    Session API path declares them in ``AgentHarnessState.tools`` instead.
     """
     from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
     from vibe.app_server.protocol import SessionOptions

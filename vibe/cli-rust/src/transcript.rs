@@ -602,10 +602,11 @@ impl Transcript {
         stored: &'a StoredEntry,
         group: Option<Group<'a>>,
     ) -> TranscriptEntry<'a> {
+        let (hook_lines, rev) = self.prompt_hook_lines(index);
         TranscriptEntry {
             index,
             id: &stored.id,
-            rev: stored.rev,
+            rev,
             local: stored.local,
             group,
             pending: stored.pending,
@@ -615,7 +616,7 @@ impl Transcript {
             queue_header: stored.pending && !self.previous_is_pending(index),
             attached_output: stored.attached_output.as_deref(),
             fired_loop: stored.fired_loop.as_ref(),
-            hook_lines: self.prompt_hook_lines(index),
+            hook_lines,
             entry: &stored.typed,
         }
     }

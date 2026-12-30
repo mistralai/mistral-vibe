@@ -161,6 +161,7 @@ impl ConversationSeed {
                 message: item.message,
                 turn_index: item.turn_index,
                 turn_id: item.turn_id,
+                unknown: Default::default(),
                 source: match item.source {
                     ConversationSource::History => StoredMessageSource::History,
                     ConversationSource::Injection => StoredMessageSource::Injection,
@@ -334,7 +335,7 @@ fn close_pending_calls(
     let [call_message] = tail else {
         return None;
     };
-    let Message::Assistant { content } = &call_message.message else {
+    let Message::Assistant { content, .. } = &call_message.message else {
         return None;
     };
     let calls = content
@@ -360,6 +361,7 @@ fn close_pending_calls(
                 turn_index: call_message.turn_index,
                 turn_id: call_message.turn_id.clone(),
                 instructions: None,
+                unknown: Default::default(),
             },
             None => StoredMessage {
                 message: Message::tool(
@@ -373,6 +375,7 @@ fn close_pending_calls(
                 turn_index: call_message.turn_index,
                 turn_id: call_message.turn_id.clone(),
                 instructions: None,
+                unknown: Default::default(),
             },
         }
     });
@@ -388,7 +391,7 @@ fn complete_prefix_len(messages: &[&StoredMessage]) -> usize {
     let mut complete = 0;
     for (index, stored) in messages.iter().enumerate() {
         match &stored.message {
-            Message::Assistant { content } if pending.is_empty() => {
+            Message::Assistant { content, .. } if pending.is_empty() => {
                 for part in content {
                     if let AssistantPart::Semantic(AssistantSemanticPart::ToolCall { id, .. }) =
                         part
@@ -535,6 +538,7 @@ mod tests {
                 turn_index: Some(0),
                 turn_id: None,
                 instructions: None,
+                unknown: Default::default(),
             })
             .collect()
     }

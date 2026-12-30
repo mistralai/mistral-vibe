@@ -108,7 +108,8 @@ async def smoke_binary(binary: Path) -> None:
                         "clientInfo": {
                             "name": "smoke-test",
                             "version": "0.0.0",
-                            "entrypoint": "programmatic",
+                            # The bundle check needs the interactive self-help plugin.
+                            "entrypoint": "cli",
                         },
                         "capabilities": {},
                     },

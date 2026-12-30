@@ -184,7 +184,7 @@ class PluginRestoreError(HarnessSessionError):
 
 
 class PluginPinMismatch(PluginRestoreError):
-    """Create only: the provider did not hand over what ``AgentConfig`` declared.
+    """Create only: the provider did not hand over what ``AgentHarnessState`` declared.
 
     A distinct class so the failure is legible in a log, and the same wire code
     so a caller has one thing to handle.

@@ -2,12 +2,12 @@ use std::collections::BTreeSet;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::core::features::compaction::{
     CompactionBudget, CompactionPhase, CompactionProjection, CompactionProjectionFit,
     CompactionTrigger, PartialSummary, PendingCompaction, Prompts as CompactionPrompts,
 };
-use crate::core::features::repeated_tool_failure::ProgramCalls;
 use crate::core::hooks::{HookContextMessage, HookContextUsage, HookPoint, hook_action_id};
 use crate::core::model_context::{ModelContext, normalize_images};
 use crate::core::state::{ActivePhase, ActiveTurn, TurnState};
@@ -16,10 +16,11 @@ use crate::core::turn::{PendingLifecycleHook, TurnOutcome};
 use crate::core::wire::completion::CompletionCandidate;
 use crate::core::wire::completion::validate_token_usage;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
-use crate::core::wire::message::StoredMessage;
+use crate::core::wire::message::{StoredMessage, UnknownFields};
 use crate::core::wire::user_message::{OutputType, TurnInputKind};
 
 use super::context::CheckpointStoredMessage;
+use super::program_calls::CheckpointProgramCalls;
 use super::schema::{
     CheckpointCompletionCandidate, CheckpointContent, CheckpointProtocolError, CheckpointTokenUsage,
 };
@@ -29,6 +30,7 @@ use super::validate_derived_hook_action_id;
 /// What restoring a pending compaction needs from the restored session.
 pub(super) struct CompactionRestore<'a> {
     pub generated_system: StoredMessage,
+    pub conversation: &'a [StoredMessage],
     pub tools: &'a [ToolDefinition],
     pub budget: CompactionBudget,
     pub prompts: &'a CompactionPrompts,
@@ -45,16 +47,23 @@ pub(super) struct CheckpointTurnState(CheckpointTurnStateRepr);
 
 #[allow(clippy::large_enum_variant)] // A short-lived serialization form; boxing would only add indirection.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointTurnStateRepr {
     PostCompaction {
         pending: Box<CheckpointPostCompaction>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
-    Idle,
+    Idle {
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
     Compacting {
         compaction_id: String,
         trigger: CheckpointCompactionTrigger,
         projection: CheckpointCompactionProjection,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Active {
         turn_id: String,
@@ -76,35 +85,43 @@ enum CheckpointTurnStateRepr {
         output_limit_retries: u32,
         /// Absent when the Turn has none, as in checkpoints written before it existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        output_type: Option<OutputType>,
+        output_type: Option<CheckpointOutputType>,
         /// Finds the Turn's input when the model context does not record it.
         #[serde(default, skip_serializing_if = "is_zero")]
         delivered_steering: u32,
         #[serde(default, skip_serializing_if = "is_false")]
         input_reduced: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        program_calls: Vec<ProgramCalls>,
+        program_calls: Vec<CheckpointProgramCalls>,
         /// Omitted when empty. A checkpoint written before the field existed restores it empty,
         /// so the Turn's next search prints the guidance again.
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         connector_guidance_shown: BTreeSet<String>,
+        /// Keys the Active object carries beyond the fields above.
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Terminal {
         turn_id: String,
         outcome: CheckpointTurnOutcome,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 impl CheckpointTurnState {
     pub(super) fn capture(turn: &TurnState) -> Result<Self, String> {
         match turn {
-            TurnState::Idle => Ok(Self(CheckpointTurnStateRepr::Idle)),
+            TurnState::Idle { unknown } => Ok(Self(CheckpointTurnStateRepr::Idle {
+                unknown: unknown.clone(),
+            })),
             TurnState::PostCompaction(pending) => {
                 Ok(Self(CheckpointTurnStateRepr::PostCompaction {
                     pending: Box::new(CheckpointPostCompaction::capture(pending)),
+                    unknown: pending.state_unknown.clone(),
                 }))
             }
-            TurnState::Compacting { pending } => {
+            TurnState::Compacting { pending, unknown } => {
                 let trigger = pending.between_turns_trigger().ok_or_else(|| {
                     "between-turn compaction contains an in-turn continuation".to_string()
                 })?;
@@ -113,6 +130,7 @@ impl CheckpointTurnState {
                     compaction_id: pending.compaction_id().to_string(),
                     trigger: CheckpointCompactionTrigger::capture(trigger),
                     projection: CheckpointCompactionProjection::capture(pending.projection())?,
+                    unknown: unknown.clone(),
                 }))
             }
             TurnState::Active(active) => {
@@ -125,23 +143,37 @@ impl CheckpointTurnState {
                         &active.turn_id,
                         active.iterations,
                     )?,
-                    queued: CheckpointQueuedTurn::Empty,
+                    queued: CheckpointQueuedTurn::Empty {
+                        unknown: active.queued_unknown.clone(),
+                    },
                     pending_steer: Vec::new(),
                     pending_context: capture_pending_context(&active.pending_context)?,
                     model_input_ready: active.model_input_ready,
                     output_limit_retries: active.output_limit_retries,
-                    output_type: active.output_type.clone(),
+                    output_type: active.output_type.as_ref().map(|output_type| {
+                        CheckpointOutputType::capture(output_type, &active.output_type_unknown)
+                    }),
                     delivered_steering: active.delivered_steering,
                     input_reduced: active.input_reduced,
-                    program_calls: active.program_calls.clone(),
+                    program_calls: active
+                        .program_calls
+                        .iter()
+                        .map(CheckpointProgramCalls::capture)
+                        .collect(),
                     connector_guidance_shown: active.connector_guidance_shown.clone(),
+                    unknown: active.unknown.clone(),
                 }))
             }
-            TurnState::Terminal { turn_id, outcome } => {
+            TurnState::Terminal {
+                turn_id,
+                outcome,
+                unknown,
+            } => {
                 validate_identity(turn_id, "terminal checkpoint turn ID")?;
                 Ok(Self(CheckpointTurnStateRepr::Terminal {
                     turn_id: turn_id.clone(),
                     outcome: CheckpointTurnOutcome::capture(outcome),
+                    unknown: unknown.clone(),
                 }))
             }
         }
@@ -163,14 +195,15 @@ impl CheckpointTurnState {
         measure_reply: MeasureReplyContext<'_>,
     ) -> Result<TurnState, String> {
         match self.0 {
-            CheckpointTurnStateRepr::PostCompaction { pending } => {
-                Ok(TurnState::PostCompaction(Box::new(pending.restore()?)))
-            }
-            CheckpointTurnStateRepr::Idle => Ok(TurnState::Idle),
+            CheckpointTurnStateRepr::PostCompaction { pending, unknown } => Ok(
+                TurnState::PostCompaction(Box::new(pending.restore(unknown)?)),
+            ),
+            CheckpointTurnStateRepr::Idle { unknown } => Ok(TurnState::Idle { unknown }),
             CheckpointTurnStateRepr::Compacting {
                 compaction_id,
                 trigger,
                 projection,
+                unknown,
             } => {
                 validate_identity(&compaction_id, "compaction ID")?;
                 Ok(TurnState::Compacting {
@@ -179,6 +212,7 @@ impl CheckpointTurnState {
                         trigger.restore(),
                         projection.restore(compaction)?,
                     ),
+                    unknown,
                 })
             }
             CheckpointTurnStateRepr::Active {
@@ -195,16 +229,27 @@ impl CheckpointTurnState {
                 input_reduced,
                 program_calls,
                 connector_guidance_shown,
+                unknown,
             } => {
-                if !matches!(queued, CheckpointQueuedTurn::Empty) {
-                    return Err("checkpoint contains pending queued requests; resume with the previous build before upgrading".to_string());
-                }
+                let queued_unknown = match queued {
+                    CheckpointQueuedTurn::Empty { unknown } => unknown,
+                    CheckpointQueuedTurn::Pending { .. } => {
+                        return Err("checkpoint contains pending queued requests; resume with the previous build before upgrading".to_string());
+                    }
+                };
 
                 if turn_id.trim().is_empty() {
                     return Err("active checkpoint turn ID must not be empty".to_string());
                 }
                 let phase =
                     phase.restore(&turn_id, iterations, context, compaction, measure_reply)?;
+                let (output_type, output_type_unknown) = match output_type {
+                    Some(output_type) => {
+                        let (output_type, unknown) = output_type.restore();
+                        (Some(output_type), unknown)
+                    }
+                    None => (None, UnknownFields::new()),
+                };
                 Ok(TurnState::Active(ActiveTurn {
                     turn_id,
                     iterations,
@@ -215,25 +260,65 @@ impl CheckpointTurnState {
                     // Not saved: a restored turn starts the count again.
                     text_tool_call_retries: 0,
                     output_type,
+                    output_type_unknown,
                     delivered_steering,
                     input_reduced,
-                    program_calls,
+                    program_calls: program_calls
+                        .into_iter()
+                        .map(CheckpointProgramCalls::restore)
+                        .collect(),
                     connector_guidance_shown,
+                    unknown,
+                    queued_unknown,
                 }))
             }
-            CheckpointTurnStateRepr::Terminal { turn_id, outcome } => {
+            CheckpointTurnStateRepr::Terminal {
+                turn_id,
+                outcome,
+                unknown,
+            } => {
                 validate_identity(&turn_id, "terminal checkpoint turn ID")?;
                 Ok(TurnState::Terminal {
                     turn_id,
                     outcome: outcome.restore()?,
+                    unknown,
                 })
             }
         }
     }
 }
 
+/// The JSON Schema a Turn's answer must match, as saved. Its own keys stay on the object
+/// (ADR 0044), so a newer build's field survives a restore.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointOutputType {
+    name: String,
+    schema: Value,
+    #[serde(flatten)]
+    unknown: UnknownFields,
+}
+
+impl CheckpointOutputType {
+    fn capture(output_type: &OutputType, unknown: &UnknownFields) -> Self {
+        Self {
+            name: output_type.name.clone(),
+            schema: output_type.schema.clone(),
+            unknown: unknown.clone(),
+        }
+    }
+
+    fn restore(self) -> (OutputType, UnknownFields) {
+        (
+            OutputType {
+                name: self.name,
+                schema: self.schema,
+            },
+            self.unknown,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct CheckpointCompactionProjection {
     attempt: u32,
     /// Absent for the in-context phase. Checkpoints captured before the
@@ -255,6 +340,9 @@ struct CheckpointCompactionProjection {
     /// checkpoint written before the summary scope ended at the last reply
     /// holds the fitted request instead, which restores the same way.
     messages: Vec<CheckpointStoredMessage>,
+    /// Keys the projection object carries beyond the fields above.
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -269,7 +357,6 @@ enum CheckpointCompactionPhase {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 struct CheckpointCutOffRetry {
     attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +366,9 @@ struct CheckpointCutOffRetry {
     /// counted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     partial_usage: Option<CheckpointTokenUsage>,
+    /// Keys the cut-off retry object carries beyond the fields above.
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointCompactionPhase {
@@ -293,10 +383,15 @@ fn capture_phase(
     match phase {
         CompactionPhase::InContext => (CheckpointCompactionPhase::InContext, None),
         CompactionPhase::Standalone => (CheckpointCompactionPhase::Standalone, None),
-        CompactionPhase::CutOffRetry { attempt, partial } => (
+        CompactionPhase::CutOffRetry {
+            attempt,
+            partial,
+            unknown,
+        } => (
             CheckpointCompactionPhase::CutOffRetry,
             Some(CheckpointCutOffRetry {
                 attempt: *attempt,
+                unknown: unknown.clone(),
                 partial: partial.as_ref().map(|partial| partial.text.clone()),
                 partial_usage: partial
                     .as_ref()
@@ -330,6 +425,7 @@ fn restore_phase(
             Ok(CompactionPhase::CutOffRetry {
                 attempt: retry.attempt,
                 partial: PartialSummary::new(retry.partial, usage),
+                unknown: retry.unknown,
             })
         }
         (CheckpointCompactionPhase::CutOffRetry, None) => {
@@ -354,10 +450,12 @@ impl CheckpointCompactionProjection {
             cut_off_retry,
             refit_limit: projection.refit_limit(),
             messages,
+            unknown: projection.unknown().clone(),
         })
     }
 
     fn restore(self, compaction: CompactionRestore<'_>) -> Result<CompactionProjection, String> {
+        let unknown = self.unknown;
         let phase = restore_phase(self.phase, self.cut_off_retry)?;
         let mut messages = vec![compaction.generated_system];
         messages.extend(
@@ -371,6 +469,8 @@ impl CheckpointCompactionProjection {
         for message in &mut messages {
             normalize_images(message);
         }
+        let conversation_indices =
+            CompactionProjection::restored_conversation_indices(&messages, compaction.conversation);
         match CompactionProjection::restore(
             messages,
             self.attempt,
@@ -382,7 +482,11 @@ impl CheckpointCompactionProjection {
         )
         .map_err(|error| error.detail().to_string())?
         {
-            CompactionProjectionFit::Fitted(projection) => Ok(projection),
+            CompactionProjectionFit::Fitted(projection) => {
+                Ok(projection.with_unknown(unknown).with_conversation_indices(
+                    conversation_indices.map(|indices| indices.into_boxed_slice()),
+                ))
+            }
             CompactionProjectionFit::TooLarge => {
                 Err("token threshold cannot fit the smallest compaction request".to_string())
             }
@@ -391,16 +495,16 @@ impl CheckpointCompactionProjection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 struct CheckpointPostCompaction {
     input: CheckpointPostCompactionInput,
     bindings: Vec<String>,
     usage: Option<CheckpointTokenUsage>,
     summary_action_id: String,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 struct CheckpointPostCompactionInput {
     compaction_id: String,
     trigger: CheckpointCompactionTrigger,
@@ -409,6 +513,8 @@ struct CheckpointPostCompactionInput {
     tokens_before: u64,
     tokens_after: u64,
     compaction_threshold: Option<u64>,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointPostCompaction {
@@ -423,14 +529,20 @@ impl CheckpointPostCompaction {
                 tokens_before: input.tokens_before,
                 tokens_after: input.tokens_after,
                 compaction_threshold: input.compaction_threshold,
+                unknown: hook.input_unknown.clone(),
             },
             bindings: hook.bindings.clone(),
             usage: hook.usage.as_ref().map(CheckpointTokenUsage::capture),
             summary_action_id: hook.summary_action_id.clone(),
+            unknown: hook.unknown.clone(),
         }
     }
 
-    fn restore(self) -> Result<crate::core::hooks::PendingPostCompaction, String> {
+    /// `state_unknown` holds the fields of the turn state that carries this hook.
+    fn restore(
+        self,
+        state_unknown: UnknownFields,
+    ) -> Result<crate::core::hooks::PendingPostCompaction, String> {
         let input = self.input;
         validate_identity(&input.compaction_id, "compaction ID")?;
         validate_identity(&self.summary_action_id, "summary action ID")?;
@@ -450,6 +562,9 @@ impl CheckpointPostCompaction {
             bindings: self.bindings,
             usage: self.usage.map(CheckpointTokenUsage::restore),
             summary_action_id: self.summary_action_id,
+            unknown: self.unknown,
+            input_unknown: input.unknown,
+            state_unknown,
         })
     }
 }
@@ -480,36 +595,50 @@ impl CheckpointCompactionTrigger {
 
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointActivePhase {
     PostCompaction {
         pending: Box<CheckpointPostCompaction>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AwaitingCompletion {
         action_id: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AwaitingCompaction {
         compaction_id: String,
         projection: CheckpointCompactionProjection,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AwaitingToolBatch {
         batch: CheckpointToolBatch,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AwaitingHook {
         pending: CheckpointPendingLifecycleHook,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 impl CheckpointActivePhase {
     fn capture(phase: &ActivePhase, turn_id: &str, iterations: u32) -> Result<Self, String> {
         match phase {
-            ActivePhase::AwaitingCompletion { action_id } => Ok(Self::AwaitingCompletion {
-                action_id: action_id.clone(),
-            }),
+            ActivePhase::AwaitingCompletion { action_id, unknown } => {
+                Ok(Self::AwaitingCompletion {
+                    action_id: action_id.clone(),
+                    unknown: unknown.clone(),
+                })
+            }
             ActivePhase::PostCompaction(pending) => Ok(Self::PostCompaction {
                 pending: Box::new(CheckpointPostCompaction::capture(pending)),
+                unknown: pending.state_unknown.clone(),
             }),
-            ActivePhase::AwaitingCompaction { pending } => {
+            ActivePhase::AwaitingCompaction { pending, unknown } => {
                 let Some((pending_turn_id, pending_iterations)) = pending.in_turn_identity() else {
                     return Err(
                         "active compaction contains a between-turn continuation".to_string()
@@ -524,13 +653,16 @@ impl CheckpointActivePhase {
                 Ok(Self::AwaitingCompaction {
                     compaction_id: pending.compaction_id().to_string(),
                     projection: CheckpointCompactionProjection::capture(pending.projection())?,
+                    unknown: unknown.clone(),
                 })
             }
-            ActivePhase::AwaitingToolBatch { batch } => Ok(Self::AwaitingToolBatch {
+            ActivePhase::AwaitingToolBatch { batch, unknown } => Ok(Self::AwaitingToolBatch {
                 batch: CheckpointToolBatch::capture(batch)?,
+                unknown: unknown.clone(),
             }),
-            ActivePhase::AwaitingHook { pending } => Ok(Self::AwaitingHook {
+            ActivePhase::AwaitingHook { pending, unknown } => Ok(Self::AwaitingHook {
                 pending: CheckpointPendingLifecycleHook::capture(pending, turn_id)?,
+                unknown: unknown.clone(),
             }),
         }
     }
@@ -544,15 +676,16 @@ impl CheckpointActivePhase {
         measure_reply: MeasureReplyContext<'_>,
     ) -> Result<ActivePhase, String> {
         match self {
-            Self::AwaitingCompletion { action_id } => {
-                Ok(ActivePhase::AwaitingCompletion { action_id })
+            Self::AwaitingCompletion { action_id, unknown } => {
+                Ok(ActivePhase::AwaitingCompletion { action_id, unknown })
             }
-            Self::PostCompaction { pending } => {
-                Ok(ActivePhase::PostCompaction(Box::new(pending.restore()?)))
-            }
+            Self::PostCompaction { pending, unknown } => Ok(ActivePhase::PostCompaction(Box::new(
+                pending.restore(unknown)?,
+            ))),
             Self::AwaitingCompaction {
                 compaction_id,
                 projection,
+                unknown,
             } => Ok(ActivePhase::AwaitingCompaction {
                 pending: PendingCompaction::in_turn(
                     compaction_id,
@@ -560,12 +693,15 @@ impl CheckpointActivePhase {
                     iterations,
                     projection.restore(compaction)?,
                 ),
+                unknown,
             }),
-            Self::AwaitingToolBatch { batch } => Ok(ActivePhase::AwaitingToolBatch {
+            Self::AwaitingToolBatch { batch, unknown } => Ok(ActivePhase::AwaitingToolBatch {
                 batch: batch.restore(super::tool_batch_calls_from_context(context)?)?,
+                unknown,
             }),
-            Self::AwaitingHook { pending } => Ok(ActivePhase::AwaitingHook {
+            Self::AwaitingHook { pending, unknown } => Ok(ActivePhase::AwaitingHook {
                 pending: pending.restore(turn_id, measure_reply)?,
+                unknown,
             }),
         }
     }
@@ -592,60 +728,95 @@ fn restore_pending_context(
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointQueuedTurn {
-    Empty,
+    Empty {
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
     /// Decoded so restore can explain how to recover these requests.
     Pending {
         turn_id: String,
         messages: Vec<CheckpointStoredMessage>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointTurnOutcome {
-    Completed { output: CheckpointContent },
-    Rejected { reason: String },
-    Failed { error: CheckpointProtocolError },
-    Interrupted { reason: Option<String> },
+    Completed {
+        output: CheckpointContent,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+    Rejected {
+        reason: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+    Failed {
+        error: CheckpointProtocolError,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
+    Interrupted {
+        reason: Option<String>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
+    },
 }
 
 impl CheckpointTurnOutcome {
     fn capture(outcome: &TurnOutcome) -> Self {
         match outcome {
-            TurnOutcome::Completed { output } => Self::Completed {
+            TurnOutcome::Completed { output, unknown } => Self::Completed {
                 output: CheckpointContent::capture(output),
+                unknown: unknown.clone(),
             },
-            TurnOutcome::Rejected { reason } => Self::Rejected {
+            TurnOutcome::Rejected { reason, unknown } => Self::Rejected {
                 reason: reason.clone(),
+                unknown: unknown.clone(),
             },
-            TurnOutcome::Failed { error } => Self::Failed {
-                error: CheckpointProtocolError::capture(error),
+            TurnOutcome::Failed {
+                error,
+                unknown,
+                error_unknown,
+            } => Self::Failed {
+                error: CheckpointProtocolError::capture(error, error_unknown),
+                unknown: unknown.clone(),
             },
-            TurnOutcome::Interrupted { reason } => Self::Interrupted {
+            TurnOutcome::Interrupted { reason, unknown } => Self::Interrupted {
                 reason: reason.clone(),
+                unknown: unknown.clone(),
             },
         }
     }
 
     fn restore(self) -> Result<TurnOutcome, String> {
         Ok(match self {
-            Self::Completed { output } => TurnOutcome::Completed {
+            Self::Completed { output, unknown } => TurnOutcome::Completed {
                 output: output.restore_assistant("completed turn output")?,
+                unknown,
             },
-            Self::Rejected { reason } => TurnOutcome::Rejected { reason },
-            Self::Failed { error } => TurnOutcome::Failed {
-                error: error.restore(),
-            },
-            Self::Interrupted { reason } => TurnOutcome::Interrupted { reason },
+            Self::Rejected { reason, unknown } => TurnOutcome::Rejected { reason, unknown },
+            Self::Failed { error, unknown } => {
+                let (error, error_unknown) = error.restore();
+                TurnOutcome::Failed {
+                    error,
+                    unknown,
+                    error_unknown,
+                }
+            }
+            Self::Interrupted { reason, unknown } => TurnOutcome::Interrupted { reason, unknown },
         })
     }
 }
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "hook", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "hook", rename_all = "snake_case")]
 enum CheckpointPendingLifecycleHook {
     PreAgentTurn {
         hook_binding_ids: Vec<String>,
@@ -665,20 +836,28 @@ enum CheckpointPendingLifecycleHook {
         /// so those checkpoints restore; the value is ignored and never written.
         #[serde(default, skip_serializing)]
         previous_turn: IgnoredAny,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     PreLlmCall {
         hook_binding_ids: Vec<String>,
         completion_action_id: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     PostLlmCall {
         hook_binding_ids: Vec<String>,
         completion_action_id: String,
         candidate: CheckpointCompletionCandidate,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     PostAgentTurn {
         hook_binding_ids: Vec<String>,
         completion_action_id: String,
         candidate: CheckpointCompletionCandidate,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
@@ -693,6 +872,7 @@ impl CheckpointPendingLifecycleHook {
                 input_kind,
                 context_input,
                 context_messages,
+                unknown,
             } => {
                 validate_pre_agent_content(user_content, *input_kind, context_input)?;
                 if turn_id != active_turn_id {
@@ -715,12 +895,14 @@ impl CheckpointPendingLifecycleHook {
                         .map(CheckpointHookContextMessage::capture)
                         .collect(),
                     previous_turn: IgnoredAny,
+                    unknown: unknown.clone(),
                 })
             }
             PendingLifecycleHook::PreLlmCall {
                 action_id,
                 hook_binding_ids,
                 completion_action_id,
+                unknown,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -730,6 +912,7 @@ impl CheckpointPendingLifecycleHook {
                 Ok(Self::PreLlmCall {
                     hook_binding_ids: hook_binding_ids.clone(),
                     completion_action_id: completion_action_id.clone(),
+                    unknown: unknown.clone(),
                 })
             }
             PendingLifecycleHook::PostLlmCall {
@@ -738,6 +921,7 @@ impl CheckpointPendingLifecycleHook {
                 completion_action_id,
                 candidate,
                 context: _,
+                unknown,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -748,6 +932,7 @@ impl CheckpointPendingLifecycleHook {
                     hook_binding_ids: hook_binding_ids.clone(),
                     completion_action_id: completion_action_id.clone(),
                     candidate: CheckpointCompletionCandidate::capture(candidate)?,
+                    unknown: unknown.clone(),
                 })
             }
             PendingLifecycleHook::PostAgentTurn {
@@ -756,6 +941,7 @@ impl CheckpointPendingLifecycleHook {
                 completion_action_id,
                 candidate,
                 context: _,
+                unknown,
             } => {
                 validate_derived_hook_action_id(
                     action_id,
@@ -766,6 +952,7 @@ impl CheckpointPendingLifecycleHook {
                     hook_binding_ids: hook_binding_ids.clone(),
                     completion_action_id: completion_action_id.clone(),
                     candidate: CheckpointCompletionCandidate::capture(candidate)?,
+                    unknown: unknown.clone(),
                 })
             }
         }
@@ -784,6 +971,7 @@ impl CheckpointPendingLifecycleHook {
                 context_input,
                 context_messages,
                 previous_turn: _,
+                unknown,
             } => {
                 let user_content = user_content.restore("pre-agent hook user content")?;
                 let context_input = context_input.restore("pre-agent hook context input")?;
@@ -800,20 +988,24 @@ impl CheckpointPendingLifecycleHook {
                     input_kind,
                     context_input,
                     context_messages,
+                    unknown,
                 })
             }
             Self::PreLlmCall {
                 hook_binding_ids,
                 completion_action_id,
+                unknown,
             } => Ok(PendingLifecycleHook::PreLlmCall {
                 action_id: hook_action_id(&completion_action_id, HookPoint::PreLlmCall),
                 hook_binding_ids,
                 completion_action_id,
+                unknown,
             }),
             Self::PostLlmCall {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                unknown,
             } => {
                 let candidate = candidate.restore()?;
                 Ok(PendingLifecycleHook::PostLlmCall {
@@ -822,12 +1014,14 @@ impl CheckpointPendingLifecycleHook {
                     completion_action_id,
                     context: measure_reply(&candidate)?,
                     candidate,
+                    unknown,
                 })
             }
             Self::PostAgentTurn {
                 hook_binding_ids,
                 completion_action_id,
                 candidate,
+                unknown,
             } => {
                 let candidate = candidate.restore()?;
                 Ok(PendingLifecycleHook::PostAgentTurn {
@@ -836,6 +1030,7 @@ impl CheckpointPendingLifecycleHook {
                     completion_action_id,
                     context: measure_reply(&candidate)?,
                     candidate,
+                    unknown,
                 })
             }
         }
@@ -844,15 +1039,17 @@ impl CheckpointPendingLifecycleHook {
 
 /// One context message a pending `pre_agent_turn` hook reads.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 struct CheckpointHookContextMessage {
     content: CheckpointContent,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointHookContextMessage {
     fn capture(message: &HookContextMessage) -> Self {
         Self {
             content: CheckpointContent::capture(&message.content),
+            unknown: message.unknown.clone(),
         }
     }
 
@@ -861,6 +1058,7 @@ impl CheckpointHookContextMessage {
             content: self
                 .content
                 .restore("pre-agent hook context message content")?,
+            unknown: self.unknown,
         })
     }
 }
@@ -895,5 +1093,27 @@ fn validate_pre_agent_content(
         }
         TurnInputKind::User => validate_non_empty_content(user_content, "pre-agent user content")
             .map_err(|error| error.detail().to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn output_type_keeps_unknown_fields_and_writes_them_back() {
+        let saved = json!({"name": "answer", "schema": {"type": "object"}, "newer": true});
+        let loaded: CheckpointOutputType = serde_json::from_value(saved.clone()).unwrap();
+        let (output_type, unknown) = loaded.restore();
+        assert_eq!(output_type.name, "answer");
+        assert_eq!(
+            unknown,
+            UnknownFields::from([("newer".to_string(), json!(true))])
+        );
+        let written =
+            serde_json::to_value(CheckpointOutputType::capture(&output_type, &unknown)).unwrap();
+        assert_eq!(written, saved);
     }
 }

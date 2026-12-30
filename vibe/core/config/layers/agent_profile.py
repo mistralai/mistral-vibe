@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from vibe.core.config._defaults import SHELL_TOOLS
+from vibe.core.config._user_config_only import CREDENTIAL_BASE_URL_KEYS
 from vibe.core.config.builder import InvalidConfigError
 from vibe.core.config.fingerprint import create_dict_fingerprint
 from vibe.core.config.layer import ConfigLayer, RawConfig
@@ -21,11 +22,7 @@ from vibe.observability.logging import logger
 # account call sends the API key to console_base_url, Vibe Code project calls
 # send it to vibe_code_sessions_base_url -- so a profile from an untrusted checkout could
 # otherwise redirect them to an attacker host and exfiltrate the key.
-PROTECTED_FIELDS = frozenset({
-    "vibe_base_url",
-    "console_base_url",
-    "vibe_code_sessions_base_url",
-})
+PROTECTED_FIELDS = CREDENTIAL_BASE_URL_KEYS
 
 
 APPROVAL_POLICY_LAYER = "approval-policy"

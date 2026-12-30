@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
@@ -12,9 +12,18 @@ from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._served_session_peers import PeerHeldElsewhere, ServedSessionPeers
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_peers import SessionPeerError
-from vibe.app_server.models import IdleSessionStatus, PublicSession
+from vibe.app_server._turns_in_flight_peers import HELD_METHODS
+from vibe.app_server.models import (
+    IdleSessionStatus,
+    PublicEntryGenerationStatus,
+    PublicHistoryEntry,
+    PublicMessageEntry,
+    PublicSession,
+    TextContentBlock,
+)
 from vibe.app_server.protocol import (
     LocalProjectCloudOwner,
+    PeerSessionMessage,
     ProtocolErrorCode,
     SessionListParams,
     SessionListResponse,
@@ -586,6 +595,391 @@ async def test_a_session_another_process_holds_reads_from_its_store_as_working()
         "working",
         "Open in another process",
     )
+
+
+class _LongSession(_HeldElsewhereStore):
+    """The target keeps ``count`` messages. As every answerer does,
+    ``session/read`` answers the latest page whatever its cursor, and
+    ``session/history/list`` the page before its cursor.
+
+    The store's cursors are entry IDs; a holder's are positions (``pos:<n>``),
+    as an open Session API session's are, and the store refuses those as
+    stale. ``holder_pages`` False is a holder whose build does not answer
+    ``session/history/list`` from another process. ``overlap`` repeats that many
+    newer entries at the end of an older page, as pages may.
+    """
+
+    def __init__(
+        self, count: int, *, held: bool, holder_pages: bool = True, overlap: int = 0
+    ) -> None:
+        super().__init__()
+        self.held_now = held
+        self._holder_pages = holder_pages
+        self._overlap = overlap
+        self.history: list[PublicHistoryEntry] = [
+            PublicMessageEntry(
+                id=f"entry-{index}",
+                session_id=_TARGET,
+                created_at=index,
+                updated_at=index,
+                generation_status=PublicEntryGenerationStatus.COMPLETED,
+                role="user",
+                content=[TextContentBlock(text=f"message {index}")],
+            )
+            for index in range(count)
+        ]
+
+    async def held(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if not self.held_now:
+            return None
+        if method == "session/history/list" and not self._holder_pages:
+            return None
+        return self._answer(method, params, positions=True)
+
+    async def stored(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self._answer(method, params, positions=False)
+
+    def _answer(
+        self, method: str, params: dict[str, Any], *, positions: bool
+    ) -> dict[str, Any]:
+        if method == "session/history/list":
+            end = self._end_of(params["page"]["cursor"], positions=positions)
+            start = max(0, end - params["page"]["limit"])
+            return {
+                "items": [
+                    _dumped(entry)
+                    for entry in self.history[start : end + self._overlap]
+                ],
+                "nextCursor": self._cursor(start, positions=positions),
+            }
+        assert method == "session/read"
+        start = max(0, len(self.history) - params["history"]["limit"])
+        return {
+            "state": {
+                "eventId": 1,
+                "session": {
+                    "id": _TARGET,
+                    "status": {"type": "idle"},
+                    "createdAt": 1,
+                    "updatedAt": 1,
+                },
+                "history": [_dumped(entry) for entry in self.history[start:]],
+                "historyBeforeCursor": self._cursor(start, positions=positions),
+            }
+        }
+
+    def _cursor(self, start: int, *, positions: bool) -> str | None:
+        if start == 0:
+            return None
+        return f"pos:{start}" if positions else self.history[start].id
+
+    def _end_of(self, cursor: str, *, positions: bool) -> int:
+        if cursor.startswith("pos:") != positions:
+            raise SessionBackendError(
+                ProtocolErrorCode.STALE_CURSOR, "The history cursor is stale."
+            )
+        if positions:
+            return int(cursor.removeprefix("pos:"))
+        # The store reads an empty page for an entry it does not have.
+        return next(
+            (i for i, entry in enumerate(self.history) if entry.id == cursor), 0
+        )
+
+
+def _dumped(entry: PublicHistoryEntry) -> dict[str, Any]:
+    return entry.model_dump(mode="json", by_alias=True)
+
+
+async def _read_back(
+    peers: ServedSessionPeers, between_reads: Callable[[], None] = lambda: None
+) -> list[list[str]]:
+    pages: list[list[str]] = []
+    cursor: str | None = None
+    while len(pages) < 20:
+        answer = await peers.read(
+            SessionPeerReadParams(
+                target_session_id=_TARGET,
+                limit=50,
+                cursor=cursor,
+                max_message_chars=100,
+            )
+        )
+        pages.append([message.text for message in answer.messages])
+        cursor = answer.next_cursor
+        if cursor is None:
+            return pages
+        between_reads()
+    return pages
+
+
+def _in_order(pages: list[list[str]]) -> list[str]:
+    """Newest page first, oldest first within a page: read back to front."""
+    return [text for page in reversed(pages) for text in page]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing",
+    [
+        _LongSession(450, held=False),
+        _LongSession(450, held=True),
+        # Its holder runs a build that answers only the latest page.
+        _LongSession(450, held=True, holder_pages=False),
+        _LongSession(450, held=False, overlap=3),
+    ],
+    ids=["stored", "held", "held_by_an_older_build", "overlapping_pages"],
+)
+async def test_a_read_pages_back_to_the_first_message_of_a_long_session(
+    routing: _LongSession,
+) -> None:
+    pages = await _read_back(ServedSessionPeers(routing))
+
+    assert len(pages) == 9
+    assert _in_order(pages) == [f"message {index}" for index in range(450)]
+
+
+@pytest.mark.asyncio
+async def test_a_read_goes_on_from_the_store_once_its_holder_lets_the_session_go() -> (
+    None
+):
+    routing = _LongSession(450, held=True)
+    reads = 0
+
+    def release_after_the_fifth_read() -> None:
+        nonlocal reads
+        reads += 1
+        if reads == 5:
+            routing.held_now = False
+
+    pages = await _read_back(ServedSessionPeers(routing), release_after_the_fifth_read)
+
+    assert len(pages) == 9
+    assert _in_order(pages) == [f"message {index}" for index in range(450)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["stored", "held"])
+async def test_a_read_from_a_place_a_rewind_removed_is_refused(held: bool) -> None:
+    routing = _LongSession(450, held=held)
+    peers = ServedSessionPeers(routing)
+    first = await peers.read(
+        SessionPeerReadParams(
+            target_session_id=_TARGET, limit=50, max_message_chars=100
+        )
+    )
+    del routing.history[300:]
+
+    with pytest.raises(SessionPeerError, match="not in this session's history"):
+        await peers.read(
+            SessionPeerReadParams(
+                target_session_id=_TARGET,
+                limit=50,
+                cursor=first.next_cursor,
+                max_message_chars=100,
+            )
+        )
+
+
+class _HolderThatLetsGoOfOnePage(_LongSession):
+    """A holder with the store's cursors that refuses its first older page as
+    stale, as one does for a cursor an earlier attach made.
+    """
+
+    def __init__(self, count: int) -> None:
+        super().__init__(count, held=True)
+        self.refused = False
+
+    async def held(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if method == "session/history/list" and not self.refused:
+            self.refused = True
+            raise SessionBackendError(
+                ProtocolErrorCode.STALE_CURSOR, "The history cursor is stale."
+            )
+        return self._answer(method, params, positions=False)
+
+
+@pytest.mark.asyncio
+async def test_a_read_goes_on_from_the_store_cursor_its_holder_refused() -> None:
+    pages = await _read_back(ServedSessionPeers(_HolderThatLetsGoOfOnePage(450)))
+
+    assert len(pages) == 9
+    assert _in_order(pages) == [f"message {index}" for index in range(450)]
+
+
+class _CyclingHolder(_LongSession):
+    """A holder whose older pages ignore their cursor and point back and forth
+    between two cursors.
+    """
+
+    async def held(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        if method == "session/read":
+            return await super().held(session_id, method, params)
+        cursor = params["page"]["cursor"]
+        return {
+            "items": [_dumped(entry) for entry in self.history[100:250]],
+            "nextCursor": "pos:2" if cursor == "pos:1" else "pos:1",
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_read_ends_when_older_pages_point_back_at_each_other() -> None:
+    answer = await ServedSessionPeers(_CyclingHolder(450, held=True)).read(
+        SessionPeerReadParams(
+            target_session_id=_TARGET, limit=400, max_message_chars=100
+        )
+    )
+
+    texts = [message.text for message in answer.messages]
+    assert texts == [f"message {index}" for index in range(100, 450)]
+    assert answer.next_cursor is None
+
+
+# 463 characters of indented lines: the cuts at 100, 200 and 400 end on a line
+# break or a space, which the parts must keep.
+_LONG_TEXT = "".join(f"line {index:03d}\n    " for index in range(36)).strip()
+
+
+def _with_a_long_message(routing: _LongSession, index: int = 0) -> _LongSession:
+    """The message at ``index`` of ``routing`` holds ``_LONG_TEXT``: by default
+    its oldest, on its oldest page.
+    """
+    routing.history[index] = routing.history[index].model_copy(
+        update={"content": [TextContentBlock(text=_LONG_TEXT)]}
+    )
+    return routing
+
+
+async def _first_message(peers: ServedSessionPeers) -> PeerSessionMessage:
+    cursor: str | None = None
+    while True:
+        answer = await peers.read(
+            SessionPeerReadParams(
+                target_session_id=_TARGET,
+                limit=50,
+                cursor=cursor,
+                max_message_chars=100,
+            )
+        )
+        if answer.next_cursor is None:
+            return answer.messages[0]
+        cursor = answer.next_cursor
+
+
+async def _last_message(peers: ServedSessionPeers) -> PeerSessionMessage:
+    answer = await peers.read(
+        SessionPeerReadParams(target_session_id=_TARGET, limit=1, max_message_chars=100)
+    )
+    return answer.messages[-1]
+
+
+async def _rest_of(
+    peers: ServedSessionPeers, message_id: str, offset: int
+) -> PeerSessionMessage:
+    answer = await peers.read(
+        SessionPeerReadParams(
+            target_session_id=_TARGET,
+            limit=10,
+            max_message_chars=100,
+            message_id=message_id,
+            offset=offset,
+        )
+    )
+    assert answer.next_cursor is None
+    [message] = answer.messages
+    return message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "held", [False, True, "by_an_older_build"], ids=["stored", "held", "older"]
+)
+@pytest.mark.parametrize("page", ["oldest", "latest"])
+async def test_a_cut_message_reads_whole_from_its_id(
+    held: bool | str, page: str
+) -> None:
+    routing = _with_a_long_message(
+        _LongSession(450, held=bool(held), holder_pages=held != "by_an_older_build"),
+        0 if page == "oldest" else -1,
+    )
+    peers = ServedSessionPeers(routing)
+    message = await (_first_message if page == "oldest" else _last_message)(peers)
+    chunks = [message.text]
+
+    while message.next_offset is not None:
+        assert message.id is not None
+        message = await _rest_of(peers, message.id, message.next_offset)
+        chunks.append(message.text)
+
+    assert chunks[0] == f"{_LONG_TEXT[:100]}… [363 more characters]"
+    assert "".join(chunk.split("…")[0] for chunk in chunks) == _LONG_TEXT
+    assert len(chunks) == 5
+    assert message.id is None
+
+
+@pytest.mark.asyncio
+async def test_a_cut_message_id_still_reads_after_the_session_grows() -> None:
+    routing = _with_a_long_message(_LongSession(450, held=False), -1)
+    peers = ServedSessionPeers(routing)
+    message = await _last_message(peers)
+    assert message.id is not None and message.next_offset is not None
+    routing.history.extend(
+        entry.model_copy(update={"id": f"later-{index}"})
+        for index, entry in enumerate(routing.history[:250])
+    )
+
+    rest = await _rest_of(peers, message.id, message.next_offset)
+
+    assert rest.text.startswith(_LONG_TEXT[100:200])
+
+
+@pytest.mark.asyncio
+async def test_a_whole_message_carries_no_id() -> None:
+    peers = ServedSessionPeers(_LongSession(3, held=False))
+
+    answer = await peers.read(
+        SessionPeerReadParams(
+            target_session_id=_TARGET, limit=10, max_message_chars=100
+        )
+    )
+
+    assert [message.model_dump() for message in answer.messages] == [
+        {"role": "user", "text": f"message {index}"} for index in range(3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_offset_past_the_end_of_a_message_is_refused() -> None:
+    peers = ServedSessionPeers(_with_a_long_message(_LongSession(450, held=False)))
+    message = await _first_message(peers)
+    assert message.id is not None
+
+    with pytest.raises(SessionPeerError, match="has 463 characters"):
+        await _rest_of(peers, message.id, 463)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_id", ["not-an-id", "rewound"])
+async def test_a_message_id_not_in_the_history_is_refused(message_id: str) -> None:
+    routing = _with_a_long_message(_LongSession(450, held=False))
+    peers = ServedSessionPeers(routing)
+    if message_id == "rewound":
+        message = await _first_message(peers)
+        assert message.id is not None
+        message_id = message.id
+        del routing.history[0]
+
+    with pytest.raises(SessionPeerError, match="not in this session's history now"):
+        await _rest_of(peers, message_id, 100)
+
+
+def test_a_holder_in_another_process_answers_older_history_pages() -> None:
+    assert "session/history/list" in HELD_METHODS
 
 
 class _ClearedWhileOpen(_HeldElsewhereStore):

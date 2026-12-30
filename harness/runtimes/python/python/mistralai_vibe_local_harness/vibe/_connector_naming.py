@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from fnmatch import fnmatch
 import functools
 import hashlib
 import json
 import re
+import threading
 from types import MappingProxyType
+import weakref
 
 from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorRouteSnapshot,
@@ -21,6 +23,7 @@ from mistralai_vibe_local_harness.vibe._connector_models import (
     ResolvedConnector,
     ResolvedConnectorCatalog,
     ResolvedConnectorSelection,
+    identical_connector_values,
 )
 from mistralai_vibe_local_harness.vibe._tool_schemas import type_is_not_object
 
@@ -37,10 +40,83 @@ def build_connector_snapshot(
     suspended_tools: Iterable[tuple[str, str]] = (),
     claimed_groups: Iterable[str] = (),
 ) -> ConnectorRouteSnapshot:
-    overrides = dict(source_overrides or {})
-    suspended = set(suspended_tools)
+    """The route snapshot of ``catalog`` under ``selection``.
+
+    Every Session of a Host plans the same catalog and selection, each from its
+    own equal copy, so a snapshot a Session still holds is reused for equal
+    inputs instead of being planned again.
+    """
+    overrides = frozenset((source_overrides or {}).items())
+    suspended = frozenset(suspended_tools)
+    claimed = frozenset(claimed_groups)
+    return _SHARED_SNAPSHOTS.get_or_plan(
+        (catalog.revision, selection.selection_revision, overrides, suspended, claimed),
+        (catalog, selection, overrides, suspended, claimed),
+        lambda: _plan_snapshot(
+            catalog,
+            selection,
+            overrides=dict(overrides),
+            suspended=set(suspended),
+            claimed=set(claimed),
+        ),
+    )
+
+
+class _SharedSnapshots:
+    """The route snapshots live Sessions hold, by the inputs they were planned from.
+
+    A snapshot is found by its key and kept only while a Session holds it. The
+    stored inputs must hold the same content as the new ones, down to JSON
+    types, so inputs that share a key but differ are planned again.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[
+            Hashable, tuple[tuple[object, ...], weakref.ref[ConnectorRouteSnapshot]]
+        ] = {}
+        self._lock = threading.RLock()
+
+    def get_or_plan(
+        self,
+        key: Hashable,
+        inputs: tuple[object, ...],
+        plan: Callable[[], ConnectorRouteSnapshot],
+    ) -> ConnectorRouteSnapshot:
+        entry = self._entries.get(key)
+        if entry is not None and identical_connector_values(entry[0], inputs):
+            snapshot = entry[1]()
+            if snapshot is not None:
+                return snapshot
+        snapshot = plan()
+        with self._lock:
+            self._entries[key] = (inputs, weakref.ref(snapshot, self._forgetter(key)))
+        return snapshot
+
+    def _forgetter(
+        self, key: Hashable
+    ) -> Callable[[weakref.ref[ConnectorRouteSnapshot]], None]:
+        def forget(reference: weakref.ref[ConnectorRouteSnapshot]) -> None:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry[1] is reference:
+                    self._entries.pop(key, None)
+
+        return forget
+
+
+_SHARED_SNAPSHOTS = _SharedSnapshots()
+
+
+def _plan_snapshot(
+    catalog: ResolvedConnectorCatalog,
+    selection: ResolvedConnectorSelection,
+    *,
+    overrides: dict[str, str],
+    suspended: set[tuple[str, str]],
+    claimed: set[str],
+) -> ConnectorRouteSnapshot:
     connectors = sorted(catalog.connectors, key=lambda item: (item.alias, item.raw_id))
-    group_names = _group_names(connectors, set(claimed_groups))
+    group_names = _group_names(connectors, claimed)
     groups: list[ConnectorToolGroup] = []
     route_inputs: list[tuple[str, str, str, str]] = []
     sources: list[ConnectorSourceState] = []

@@ -990,3 +990,113 @@ async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_r
         )
         assert child_updates == 1
         assert metadata_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_goal_notice_published_during_child_batch_is_not_re_emitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: Any
+) -> None:
+    """*Prepare*: A Session API adapter with an adopted child session whose
+        metadata read yields while a goal continuation notice is recorded.
+    *Do*: Process a child state-changing batch, then process a root batch.
+    *Assert*: The goal notice stays in ``_translated_state.history`` after the
+        child batch, so the following root update does not emit a duplicate
+        ``history/entryAdded`` for it.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        Session,
+        SessionState,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadResponse,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+        VibeSessionReadResponse,
+    )
+    from vibe.app_server._goal_notices import GoalNotice
+    from vibe.app_server.events import HistoryEntryAdded
+    from vibe.app_server.models import GoalNoticeDetail, GoalStatus
+
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        api_path = adapter._api_path
+        assert api_path is not None
+
+        child_id = f"{adapter.session_id}-child"
+        await adapter._event_id_ceilings.load(child_id)
+        await api_path._adopt_child(
+            child_id,
+            SessionReadResponse(
+                state=SessionState(
+                    session=Session(
+                        id=child_id,
+                        root_session_id=adapter.session_id,
+                        parent_session_id=adapter.session_id,
+                        status="waiting",
+                        created_at=1,
+                        updated_at=1,
+                    )
+                ),
+                last_event_id="0",
+            ),
+            VibeSessionReadResponse(
+                session_id=child_id, last_event_id="0", extensions={}
+            ),
+        )
+
+        notice_id = "goal-continuation-race-1"
+        original_read_child_metadata = api_path._read_child_metadata
+
+        async def publish_notice_mid_child_update(child_ids: Any) -> None:
+            await original_read_child_metadata(child_ids)
+            await adapter.record_goal_notice(
+                GoalNotice(
+                    message="Working on the goal",
+                    detail=GoalNoticeDetail(
+                        goal_id="goal-1",
+                        event="continued",
+                        status=GoalStatus.ACTIVE,
+                        continuation=1,
+                    ),
+                    entry_id=notice_id,
+                ),
+                turn_id="turn-root-1",
+            )
+
+        monkeypatch.setattr(
+            api_path, "_read_child_metadata", publish_notice_mid_child_update
+        )
+
+        child_batches = StreamBatches(child_id)
+        await publish(
+            adapter,
+            child_batches.batch(
+                TurnStartedEvent(
+                    turn=TurnState(id="turn-child", status="running", started_at=2)
+                )
+            ),
+            session_id=child_id,
+        )
+
+        assert adapter._translated_state is not None
+        assert any(
+            entry.id == notice_id for entry in adapter._translated_state.history or []
+        )
+
+        root_batches = StreamBatches(adapter.session_id)
+        root_events = await publish(
+            adapter,
+            root_batches.batch(
+                TurnStartedEvent(
+                    turn=TurnState(id="turn-root-1", status="running", started_at=3)
+                )
+            ),
+            session_id=adapter.session_id,
+        )
+        added_notice_ids = [
+            event.event.entry.id
+            for event in root_events
+            if isinstance(event.event, HistoryEntryAdded)
+            and event.event.entry.id == notice_id
+        ]
+        assert added_notice_ids == []

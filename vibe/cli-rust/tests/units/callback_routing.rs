@@ -170,6 +170,223 @@ fn a_question_delivered_during_startup_opens_once_the_session_is_ready() {
 }
 
 #[test]
+fn a_child_question_whose_child_stopped_during_startup_does_not_open_once_the_session_is_ready() {
+    let mut app = with_status(Status::Starting);
+    app.session.session_id = Some(ROOT.into());
+    let child = |status: &str| {
+        json!({
+            "id": "child", "name": "explore-1", "agentType": "explore",
+            "status": {"type": status}, "createdAt": 0, "updatedAt": 0,
+        })
+    };
+    for (method, params) in [
+        (
+            "session/childSessionUpdated",
+            json!({"sessionId": ROOT, "eventId": 2, "childSession": child("running")}),
+        ),
+        (
+            server_method::CALLBACK_CALL,
+            callback("user_input", "cq", json!("child")),
+        ),
+        (
+            "session/childSessionUpdated",
+            json!({"sessionId": ROOT, "eventId": 3, "childSession": child("idle")}),
+        ),
+    ] {
+        let event = Notification {
+            method: method.into(),
+            params,
+        };
+        assert!(event_handler::apply_notification(&mut app, &stub(), &event));
+    }
+
+    // The handshake state covers the stop.
+    app.session.status = Status::Ready;
+    let state: PublicSessionState = serde_json::from_value(json!({
+        "eventId": 3,
+        "session": {"id": ROOT},
+    }))
+    .unwrap();
+    vibe_rs::resync::started(&mut app, &stub(), &state, Vec::new());
+    question_app::show_pending(&mut app);
+    assert!(!app.question_app.open);
+    assert!(app.question_app.pending.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_updates_received_before_a_startup_question_leave_it_open_once_ready() {
+    let child = |status: &str| {
+        json!({
+            "id": "child", "name": "explore-1", "agentType": "explore",
+            "status": {"type": status}, "createdAt": 0, "updatedAt": 0,
+        })
+    };
+    // Attached before or after the events came; the startup state covers them or predates them.
+    // Attached first is a control: the question then knows its root position.
+    for (attached_first, state_event_id) in [(true, 3), (false, 3), (false, 1)] {
+        let mut app = with_status(Status::Starting);
+        let client = stub();
+        let (startup_tx, _startup_rx) = mpsc::channel(16);
+        let attach = |app: &mut App| {
+            event_handler::apply_startup_event(
+                app,
+                &client,
+                &startup_tx,
+                vibe_rs::startup::StartupEvent::Attached(ROOT.into()),
+            );
+        };
+        if attached_first {
+            attach(&mut app);
+        }
+        for (method, params) in [
+            (
+                "session/childSessionUpdated",
+                json!({"sessionId": ROOT, "eventId": 2, "childSession": child("idle")}),
+            ),
+            (
+                "session/childSessionUpdated",
+                json!({"sessionId": ROOT, "eventId": 3, "childSession": child("running")}),
+            ),
+            (
+                server_method::CALLBACK_CALL,
+                callback("user_input", "cq", json!("child")),
+            ),
+        ] {
+            let event = Notification {
+                method: method.into(),
+                params,
+            };
+            assert!(event_handler::apply_notification(&mut app, &client, &event));
+        }
+        if !attached_first {
+            attach(&mut app);
+        }
+
+        let state: PublicSessionState = serde_json::from_value(json!({
+            "eventId": state_event_id,
+            "session": {"id": ROOT},
+            "childSessions": [child("running")],
+        }))
+        .unwrap();
+        vibe_rs::session_state::adopt(
+            &mut app,
+            &client,
+            &state,
+            vibe_rs::session_state::Adopt::Replace,
+        );
+        app.session.status = Status::Ready;
+        vibe_rs::resync::started(&mut app, &client, &state, Vec::new());
+        question_app::show_pending(&mut app);
+        assert!(
+            app.question_app.open,
+            "attached first: {attached_first}, state at {state_event_id}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_updates_the_worktree_wait_stored_order_against_its_question_once_ready() {
+    let child = |status: &str| {
+        json!({
+            "id": "child", "name": "explore-1", "agentType": "explore",
+            "status": {"type": status}, "createdAt": 0, "updatedAt": 0,
+        })
+    };
+    let updated = |event_id: u64, status: &str| Notification {
+        method: "session/childSessionUpdated".into(),
+        params: json!({"sessionId": ROOT, "eventId": event_id, "childSession": child(status)}),
+    };
+    let asked = Notification {
+        method: server_method::CALLBACK_CALL.into(),
+        params: callback("user_input", "cq", json!("child")),
+    };
+    // Stored unapplied during the settle wait: the stop after the question closes it, the one
+    // before it leaves it open.
+    for (absorbed, stopped, open) in [
+        (
+            vec![updated(3, "running"), asked.clone(), updated(4, "idle")],
+            "idle",
+            false,
+        ),
+        (
+            vec![updated(3, "idle"), updated(4, "running"), asked.clone()],
+            "running",
+            true,
+        ),
+    ] {
+        let mut app = with_status(Status::Starting);
+        let client = stub();
+        let (startup_tx, _startup_rx) = mpsc::channel(16);
+        event_handler::apply_startup_event(
+            &mut app,
+            &client,
+            &startup_tx,
+            vibe_rs::startup::StartupEvent::Attached(ROOT.into()),
+        );
+        let state: PublicSessionState = serde_json::from_value(json!({
+            "eventId": 5,
+            "session": {"id": ROOT},
+            "childSessions": [child(stopped)],
+        }))
+        .unwrap();
+        vibe_rs::session_state::adopt(
+            &mut app,
+            &client,
+            &state,
+            vibe_rs::session_state::Adopt::Replace,
+        );
+        app.session.status = Status::Ready;
+        vibe_rs::resync::started(&mut app, &client, &state, absorbed);
+        question_app::show_pending(&mut app);
+        assert_eq!(app.question_app.open, open, "child {stopped}");
+        assert!(app.question_app.pending.is_empty());
+    }
+}
+
+#[test]
+fn a_question_settled_during_startup_does_not_open_once_the_session_is_ready() {
+    for state_event_id in [2, 4] {
+        let mut app = with_status(Status::Starting);
+        app.session.session_id = Some(ROOT.into());
+        let mut entry = callback("user_input", "q1", json!(ROOT))["callback"].clone();
+        entry["id"] = json!("q1");
+        entry["type"] = json!("callback");
+        let added = json!({"sessionId": ROOT, "eventId": 2, "entry": entry});
+        let answered = json!({"status": "answered", "output": {"type": "user_input", "result": {"answers": [], "cancelled": false}}});
+        let settled = json!({
+            "sessionId": ROOT, "eventId": 3, "entryId": "q1",
+            "patch": [{"op": "replace", "path": "/state", "value": answered}],
+        });
+        for (method, params) in [
+            ("history/entryAdded", added),
+            (
+                server_method::CALLBACK_CALL,
+                callback("user_input", "q1", json!(ROOT)),
+            ),
+            ("history/entryUpdated", settled),
+        ] {
+            let event = Notification {
+                method: method.into(),
+                params,
+            };
+            assert!(event_handler::apply_notification(&mut app, &stub(), &event));
+        }
+
+        // The handshake state either predates the settlement or covers it.
+        app.session.status = Status::Ready;
+        let state: PublicSessionState = serde_json::from_value(json!({
+            "eventId": state_event_id,
+            "session": {"id": ROOT},
+        }))
+        .unwrap();
+        vibe_rs::resync::started(&mut app, &stub(), &state, Vec::new());
+        question_app::show_pending(&mut app);
+        assert!(!app.question_app.open, "state at {state_event_id}");
+        assert!(app.question_app.pending.is_empty());
+    }
+}
+
+#[test]
 fn adopting_a_running_turn_keeps_only_a_delivered_callback_waiting_on_the_user() {
     let running: PublicSessionState = serde_json::from_value(json!({
         "eventId": 1,

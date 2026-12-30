@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::state::HarnessState;
 use crate::core::wire::completion::TokenUsage;
+use crate::core::wire::message::UnknownFields;
 
 /// Token counts summed over the Session's committed replies and compactions.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -36,6 +37,28 @@ impl CommittedTokenUsage {
     }
 }
 
+/// A running total owns its checkpoint fields. Only the counts cross the Step Protocol.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TokenTotal {
+    pub(crate) counts: CommittedTokenUsage,
+    pub(crate) unknown: UnknownFields,
+}
+
+impl From<CommittedTokenUsage> for TokenTotal {
+    fn from(counts: CommittedTokenUsage) -> Self {
+        Self {
+            counts,
+            unknown: UnknownFields::new(),
+        }
+    }
+}
+
+impl TokenTotal {
+    fn record(&mut self, usage: &TokenUsage) {
+        self.counts = self.counts.add(usage);
+    }
+}
+
 /// Adds what the provider reported for a committed reply or a successful
 /// compaction to the Session total, and to the Turn total while a Turn is
 /// active. A call without usage leaves both totals unchanged.
@@ -43,9 +66,12 @@ pub(crate) fn record_committed_usage(state: &mut HarnessState, usage: Option<&To
     let Some(usage) = usage else {
         return;
     };
-    state.committed_token_usage = Some(state.committed_token_usage.unwrap_or_default().add(usage));
+    state
+        .committed_token_usage
+        .get_or_insert_default()
+        .record(usage);
     if state.active().is_some() {
-        state.turn_token_usage = Some(state.turn_token_usage.unwrap_or_default().add(usage));
+        state.turn_token_usage.get_or_insert_default().record(usage);
     }
 }
 
@@ -61,6 +87,7 @@ mod tests {
     #[test]
     fn adding_usage_sums_each_count() {
         let usage = TokenUsage {
+            unknown: Default::default(),
             input_tokens: 10,
             output_tokens: 4,
             total_tokens: 14,

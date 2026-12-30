@@ -41,7 +41,7 @@ pub fn page_landed(app: &mut App, client: &Arc<Client>) {
         && app.focus() == Focus::Composer
         && app.chat_input.full_text().is_empty()
         && submission::rewind_hint(app).is_none()
-        && app.session.shell_operation_id.is_none();
+        && app.session.shell_operations.is_empty();
     if app.rewind.open || ready {
         super::prev_with(app, client, warn_empty);
     }

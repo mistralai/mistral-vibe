@@ -31,6 +31,8 @@ pub(crate) fn configuration_update_changes_system_prompt(
                     .tools
                     .background_processes
                     .changes_system_prompt(settings.tools.background_processes)
+                || (settings.tools.background_processes.is_enabled()
+                    && current.settings.tools.bash.descriptions != settings.tools.bash.descriptions)
                 || current
                     .settings
                     .tools
@@ -108,6 +110,7 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
                 .tools
                 .background_processes
                 .ends_wake_idle_agent(),
+            config.settings.tools.bash.descriptions,
         ));
     }
     // An agent that cannot create children reads only the guidance for the tools it has.
@@ -226,6 +229,34 @@ mod tests {
         assert!(!leaf_prompt.contains("list_configs"));
         assert!(!leaf_prompt.contains("spawn"));
     }
+    /// *Prepare*: An agent that can create children, whose children do not wake it.
+    /// *Do*: Build its system prompt.
+    /// *Assert*: It reads that a child's message does not mean the child has finished, and
+    /// that it calls 'wait' again when it needs that child's result.
+    #[test]
+    fn a_parent_reads_that_a_childs_message_is_not_its_result() {
+        let prompt = build_generic_system_prompt(&config());
+
+        assert!(prompt.contains(
+            "A message from a child does not mean it has finished: if you need its result, \
+             call 'wait' again."
+        ));
+    }
+
+    /// *Prepare*: An agent that can create children, whose children do not wake it.
+    /// *Do*: Build its system prompt.
+    /// *Assert*: It reads that after a user message that arrives while children it needs still
+    /// run, it answers the message and calls 'wait' again.
+    #[test]
+    fn a_parent_reads_that_it_waits_again_after_a_user_message() {
+        let prompt = build_generic_system_prompt(&config());
+
+        assert!(prompt.contains(
+            "If a user message arrives while children you need still run, answer it, then \
+             call 'wait' again."
+        ));
+    }
+
     #[test]
     fn spawning_agents_guidance_renders_configured_concurrency_and_depth_limits() {
         let prompt_for = |subagents: serde_json::Value| {
@@ -270,7 +301,10 @@ mod tests {
         assert!(root_shallow.contains(
             "This tree-wide budget counts active non-root turns across the tree (including your own turn and active non-root ancestors if you are a subagent)."
         ));
-        assert!(root_shallow.contains("A spawn past this limit is refused, not queued;"));
+        assert!(root_shallow.contains(
+            "A spawn, or a message that starts a turn in an idle child, past this limit is refused, not queued; stay within this tree-wide limit and start another child turn only once a slot is free."
+        ));
+        assert!(!root_shallow.contains("A spawn past this limit is refused, not queued;"));
         assert!(!root_shallow.contains("reserves the name"));
         assert!(root_shallow.contains(
             "Subagent depth limit below '/root': 1. Subagents you start cannot start subagents of their own."
@@ -746,6 +780,35 @@ mod tests {
 
         assert!(configuration_update_changes_system_prompt(
             &current, &update
+        ));
+    }
+
+    #[test]
+    fn toggling_bash_descriptions_rebuilds_system_prompt_only_with_background_processes() {
+        let mut without_bg = config();
+        let mut enabled_settings = without_bg.settings.clone();
+        enabled_settings.tools.bash.descriptions =
+            crate::core::features::file_system::BashDescriptions::Enabled;
+        let enable = HarnessConfigUpdate {
+            settings: Some(enabled_settings),
+            ..HarnessConfigUpdate::default()
+        };
+        assert!(!configuration_update_changes_system_prompt(
+            &without_bg,
+            &enable
+        ));
+
+        without_bg.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
+        let mut bg_enabled_settings = without_bg.settings.clone();
+        bg_enabled_settings.tools.bash.descriptions =
+            crate::core::features::file_system::BashDescriptions::Enabled;
+        let enable_with_bg = HarnessConfigUpdate {
+            settings: Some(bg_enabled_settings),
+            ..HarnessConfigUpdate::default()
+        };
+        assert!(configuration_update_changes_system_prompt(
+            &without_bg,
+            &enable_with_bg
         ));
     }
 }

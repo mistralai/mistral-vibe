@@ -71,10 +71,10 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
     RustToolFailedEvent,
     RustToolFailureResult,
-    RustToolSucceededEvent,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 from mistralai_vibe_local_harness.vibe import _genai_spans as genai_spans
+from mistralai_vibe_local_harness.vibe._approval_records import PostToolApprovalView
 from mistralai_vibe_local_harness.vibe._completion import (
     _request_config,
     execute_completion,
@@ -90,12 +90,7 @@ from mistralai_vibe_local_harness.vibe._permissions import (
     PermissionOutcome,
     approval_mode,
 )
-from mistralai_vibe_local_harness.vibe._projection import (
-    APPROVAL_META_KEY,
-    APPROVAL_NOTE_META_KEY,
-    SMART_APPROVE_META_KEY,
-    public_notice_entry,
-)
+from mistralai_vibe_local_harness.vibe._projection import public_notice_entry
 from mistralai_vibe_local_harness.vibe._protected_paths import (
     _WRITE_TOOLS,
     protected_target,
@@ -115,10 +110,13 @@ from mistralai_vibe_local_harness.vibe._runtime import (
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDeltaSink,
+    ImageLimitRefusalSink,
     LocalRuntimeAdapterConfig,
     ProviderRetrySink,
+    RequestImages,
     ToolApprovalMode,
     ToolOutputSink,
+    request_images,
 )
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SANDBOX_UNAVAILABLE_CODE,
@@ -146,6 +144,10 @@ from mistralai_vibe_local_harness.vibe._smart_approve import (
     classified_arguments,
     classify_tool_call,
     project_checkouts,
+)
+from mistralai_vibe_local_harness.vibe._storage import (
+    ApprovalDecisionV1,
+    ApprovalRecordV1,
 )
 from mistralai_vibe_local_harness.vibe._tool_policy import (
     ToolPolicy,
@@ -820,6 +822,8 @@ class _LocalActionState:
         # ``configure_background_processes``.
         self._runs_background_processes: Callable[[], bool] = lambda: False
         self._program_time_budget_ms: Callable[[], int | None] = lambda: None
+        # No limit known: the Mistral adapter keeps its 8-image fallback.
+        self._image_limit: Callable[[str], int | None] = lambda _purpose: None
         self._parent_session_id = parent_session_id
         self._config = self._session_config(config)
         # A root or fork session, as opposed to a subagent; fixed for the session.
@@ -854,12 +858,12 @@ class _LocalActionState:
         self._post_agent_retries: dict[str, int] = {}
         # The latest agent model call of each turn: (iteration, max_iterations).
         self._llm_iterations: dict[str, tuple[int, int | None]] = {}
-        # Approval notes recorded when a tool is auto-approved or human-approved,
-        # keyed by the tool action_id; consumed when that builtin tool runs (rides
-        # its result _meta to the UI).
-        self._approval_notes: dict[str, str] = {}
-        self._approval_meta: dict[str, tuple[str, str, str]] = {}
-        self._classifications: dict[str, JsonObject] = {}
+        # How the gate let each tool call run or refused it, by action ID, built up
+        # while the call is gated; the Runtime takes it once the call settles.
+        self._approval_records: dict[str, ApprovalRecordV1] = {}
+        self._approval_for_post_tool: (
+            Callable[[str, str], ApprovalRecordV1 | None] | None
+        ) = None
         # Smart-approve ("classify" tool mode) state, per session.
         self._classifier_factory = classifier_factory
         self._classify_model = classify_model
@@ -875,6 +879,7 @@ class _LocalActionState:
         self._classification_sink: ClassificationSink | None = None
         self._gate_sink: tuple[GateSink, EffectEntryIdOf] | None = None
         self._retry_sink: ProviderRetrySink | None = None
+        self._image_limit_refusal_sink: ImageLimitRefusalSink | None = None
         self._delta_sink: CompletionDeltaSink | None = None
         self._tool_output_sink: ToolOutputSink | None = None
         self._project_roots_for: tuple[Path, ...] | None = None
@@ -939,6 +944,14 @@ class _LocalActionState:
         timeout. Asked at each call, so the cap follows a reconfigure.
         """
         self._program_time_budget_ms = budget_ms
+
+    def configure_image_limit(self, image_limit: Callable[[str], int | None]) -> None:
+        """Say how to read the image limit of a request of each purpose.
+
+        Asked at each model call, so the limit follows a reconfigure, and a Turn
+        replayed under older settings sends what those settings allow.
+        """
+        self._image_limit = image_limit
 
     def configure(self, config: LocalRuntimeAdapterConfig) -> None:
         if config.sandbox is not self._config.sandbox:
@@ -1117,6 +1130,12 @@ class _LocalActionState:
     def bind_retry_sink(self, sink: ProviderRetrySink) -> None:
         self._retry_sink = sink
 
+    def bind_image_limit_refusal_sink(self, sink: ImageLimitRefusalSink) -> None:
+        """Report through ``sink`` the route's image limit when it refuses an agent
+        request for holding more images than it takes.
+        """
+        self._image_limit_refusal_sink = sink
+
     def bind_completion_delta_sink(self, sink: CompletionDeltaSink) -> None:
         self._delta_sink = sink
 
@@ -1268,16 +1287,26 @@ class _LocalActionState:
                     )
                 except Exception:
                     logger.debug("Model execution capture failed", exc_info=True)
-            shown = show_context(self._messages)
-            coro = execute_completion(
-                action,
-                shown,
-                self._tools,
-                config,
-                retry_sink=self._retry_sink,
-                delta_sink=self._delta_sink,
+            images = RequestImages(
+                limit=self._image_limit(action.purpose),
+                # A compaction request can run on another route, whose limit is
+                # not the agent's.
+                refusal_sink=self._image_limit_refusal_sink
+                if action.purpose == "agent"
+                else None,
             )
-            return await self._track_llm(action, config, shown, coro)
+            shown = show_context(self._messages)
+            # Set around the whole tracked call: the coroutine reads it when it runs.
+            with request_images(images):
+                coro = execute_completion(
+                    action,
+                    shown,
+                    self._tools,
+                    config,
+                    retry_sink=self._retry_sink,
+                    delta_sink=self._delta_sink,
+                )
+                return await self._track_llm(action, config, shown, coro)
         if (
             isinstance(action, RustProvidedToolCallAction)
             and self._provided_tool_executor is not None
@@ -1286,7 +1315,7 @@ class _LocalActionState:
                 action, self._provided_tool_mode(action.call)
             )
             if denial is not None:
-                return self._with_approval_note(denial, action.action_id)
+                return denial
             budget_ms = (
                 self._program_time_budget_ms()
                 if action.parent_call_id is not None
@@ -1312,15 +1341,13 @@ class _LocalActionState:
                         f"program's whole time budget of {budget_ms} ms and was cancelled."
                     ),
                 )
-            return await self._saved_if_oversized(
-                action, self._with_approval_note(event, action.action_id)
-            )
+            return await self._saved_if_oversized(action, event)
         if isinstance(action, RustRuntimeBuiltinToolCallAction):
             denial = await self._gate_tool_call(
                 action, self._config.tool_modes.get(action.call.name, "allow")
             )
             if denial is not None:
-                return self._with_approval_note(denial, action.action_id)
+                return denial
             if action.call.name in {
                 "file_system.read_file",
                 "file_system.write_file",
@@ -1331,36 +1358,28 @@ class _LocalActionState:
                     if self._filesystem_root is not None
                     else ()
                 )
-                return self._with_approval_note(
-                    await execute_file_tool(
-                        action,
-                        self._config,
-                        additional_read_roots=additional_read_roots,
-                        workspace_read_roots=self._saved_outputs.read_roots,
-                        authorized_path=self._resolved_authorized_paths.pop(
-                            action.action_id, None
-                        ),
+                return await execute_file_tool(
+                    action,
+                    self._config,
+                    additional_read_roots=additional_read_roots,
+                    workspace_read_roots=self._saved_outputs.read_roots,
+                    authorized_path=self._resolved_authorized_paths.pop(
+                        action.action_id, None
                     ),
-                    action.action_id,
                 )
             if action.call.name == "file_system.bash":
-                return self._with_approval_note(
-                    await execute_shell_tool(
-                        action,
-                        self._config,
-                        session=self._shell_session,
-                        timeout_advice=process_tools_timeout_advice(
-                            background_processes=self._runs_background_processes(),
-                            command_environment=self._config.command_environment,
-                        ),
-                        output_sink=self._tool_output_sink,
+                return await execute_shell_tool(
+                    action,
+                    self._config,
+                    session=self._shell_session,
+                    timeout_advice=process_tools_timeout_advice(
+                        background_processes=self._runs_background_processes(),
+                        command_environment=self._config.command_environment,
                     ),
-                    action.action_id,
+                    output_sink=self._tool_output_sink,
                 )
             if action.call.name == "skill.read":
-                return self._with_approval_note(
-                    await execute_skill_tool(action, self._config), action.action_id
-                )
+                return await execute_skill_tool(action, self._config)
         if isinstance(action, RustFilesystemAction):
             return await self._write_file(action)
         if isinstance(action, RustPreToolCallHookAction):
@@ -1462,6 +1481,7 @@ class _LocalActionState:
                     tool_call_id=call_id,
                 )
             )
+        keep_approval = False
         try:
             output = await run_pre_tool_call_hooks(
                 selected,
@@ -1471,20 +1491,30 @@ class _LocalActionState:
         except Exception as error:
             return _hook_pipeline_failed(action, error)
         else:
+            keep_approval = not isinstance(output, RustHookSkip)
             return RustHookCompletedEvent(
                 action_id=action.action_id,
                 result=RustPreToolCallHookResult(output=output),
             )
         finally:
+            if not keep_approval:
+                # No settled tool call takes a record built by a failed, denied
+                # or cancelled hook; a later call reusing its call ID must not
+                # inherit it.
+                self._approval_records.pop(action.input.tool_call.action_id, None)
             if emit_run:
-                await self._emit_notice(
-                    HookNoticeData(
-                        kind="hook_run_completed",
-                        scope="pre_tool",
-                        turn_id=action.turn_id,
-                        tool_call_id=call_id,
+                try:
+                    await self._emit_notice(
+                        HookNoticeData(
+                            kind="hook_run_completed",
+                            scope="pre_tool",
+                            turn_id=action.turn_id,
+                            tool_call_id=call_id,
+                        )
                     )
-                )
+                except BaseException:
+                    self._approval_records.pop(action.input.tool_call.action_id, None)
+                    raise
 
     async def gate_app_tool_call(
         self, binding_ids: Sequence[str], tool_call: RustHookToolCall
@@ -1604,13 +1634,32 @@ class _LocalActionState:
             )
         try:
             context = self._hook_context(turn_id=action.turn_id)
-            hook_input = action.input
-            for _, handler in selected:
-                result = await handler(hook_input, context)
-                hook_input = hook_input.model_copy(
-                    update={"tool_result": result.output.tool_result}
+            record = (
+                self._approval_for_post_tool(
+                    action.turn_id, action.input.tool_call.action_id
                 )
-            tool_result = hook_input.tool_result
+                if self._approval_for_post_tool is not None
+                else None
+            )
+            tool_result = action.input.tool_result
+            for _, handler in selected:
+                view = (
+                    PostToolApprovalView(tool_result.meta, record)
+                    if record is not None
+                    else None
+                )
+                visible = (
+                    tool_result.model_copy(update={"meta": view.visible})
+                    if view
+                    else tool_result
+                )
+                hook_input = action.input.model_copy(update={"tool_result": visible})
+                result = await handler(hook_input, context)
+                tool_result = result.output.tool_result
+                if view:
+                    tool_result = tool_result.model_copy(
+                        update={"meta": view.tool_metadata(tool_result.meta)}
+                    )
         except SandboxUnavailableError:
             raise
         except Exception as error:
@@ -1925,13 +1974,46 @@ class _LocalActionState:
             turn_id=turn_id,
         )
 
+    def bind_post_tool_approvals(
+        self, lookup: Callable[[str, str], ApprovalRecordV1 | None]
+    ) -> None:
+        self._approval_for_post_tool = lookup
+
+    def take_approval_record(self, action_id: str) -> ApprovalRecordV1 | None:
+        """How the gate let ``action_id`` run or refused it, handed over once."""
+        return self._approval_records.pop(action_id, None)
+
+    def _amend_approval_record(
+        self,
+        action_id: str,
+        *,
+        note: str | None = None,
+        decision: ApprovalDecisionV1 | None = None,
+        classification: JsonObject | None = None,
+    ) -> None:
+        record = self._approval_records.get(action_id) or ApprovalRecordV1()
+        self._approval_records[action_id] = ApprovalRecordV1(
+            note=note if note is not None else record.note,
+            decision=decision if decision is not None else record.decision,
+            classification=(
+                classification if classification is not None else record.classification
+            ),
+        )
+
     def _record_approval_note(self, action_id: str, note: str) -> None:
-        self._approval_notes[action_id] = note
+        self._amend_approval_record(action_id, note=note)
 
     def _record_approval_meta(
         self, action_id: str, decision: str, approval_type: str, approval_source: str
     ) -> None:
-        self._approval_meta[action_id] = (decision, approval_type, approval_source)
+        self._amend_approval_record(
+            action_id,
+            decision=ApprovalDecisionV1(
+                decision=decision,
+                approval_type=approval_type,
+                approval_source=approval_source,
+            ),
+        )
 
     def _outside_writable_roots(self, paths: Sequence[Path]) -> Path | None:
         """The first of ``paths`` outside the writable roots and temporary dirs.
@@ -1978,34 +2060,6 @@ class _LocalActionState:
                 # Already canonical, and resolving them against this host's file
                 # system would follow the host's links instead.
                 return workspace.roots
-
-    def _with_approval_note(self, event: RustEvent, action_id: str) -> RustEvent:
-        """Ride a recorded approval note out on the tool's result ``_meta``.
-
-        UI-only: the projection lifts it into the effect's ``warnings`` for the user;
-        it never enters ``content`` (the model-visible result).
-        """
-        note = self._approval_notes.pop(action_id, None)
-        approval_meta = self._approval_meta.pop(action_id, None)
-        classification = self._classifications.pop(action_id, None)
-        if note is None and approval_meta is None and classification is None:
-            return event
-        if not isinstance(event, (RustToolSucceededEvent, RustToolFailedEvent)):
-            return event
-        meta = dict(event.result.meta or {})
-        if note is not None:
-            meta[APPROVAL_NOTE_META_KEY] = note
-        if approval_meta is not None:
-            meta[APPROVAL_META_KEY] = {
-                "decision": approval_meta[0],
-                "approvalType": approval_meta[1],
-                "approvalSource": approval_meta[2],
-            }
-        if classification is not None:
-            meta[SMART_APPROVE_META_KEY] = classification
-        return event.model_copy(
-            update={"result": event.result.model_copy(update={"meta": meta})}
-        )
 
     def _hook_approver(self, turn_id: str) -> HookApprovalCallback:
         """Bridge a hook body's approval request onto the Runtime approval callback.
@@ -2537,19 +2591,22 @@ class _LocalActionState:
         for the session" -- answering the gate versus switching it off. It is absent
         when no human was asked.
         """
-        self._classifications[action.action_id] = {
-            "verdict": verdict,
-            "outcome": outcome,
-            "reason": reason,
-            "error": error,
-            "risk_level": risk_level,
-            "user_authorization": user_authorization,
-            "approval_grant": approval_grant,
-            "tier": tier.value,
-            "classifier_model": model,
-            "classifier_prompt_version": CLASSIFIER_PROMPT_VERSION,
-            "latency_ms": round(latency_ms, 1),
-        }
+        self._amend_approval_record(
+            action.action_id,
+            classification={
+                "verdict": verdict,
+                "outcome": outcome,
+                "reason": reason,
+                "error": error,
+                "risk_level": risk_level,
+                "user_authorization": user_authorization,
+                "approval_grant": approval_grant,
+                "tier": tier.value,
+                "classifier_model": model,
+                "classifier_prompt_version": CLASSIFIER_PROMPT_VERSION,
+                "latency_ms": round(latency_ms, 1),
+            },
+        )
         sink = self._classification_sink
         if sink is None:
             return
@@ -2779,7 +2836,7 @@ class _LocalActionState:
             )
             return
         if record is not None:
-            self._classifications[action.action_id] = record
+            self._amend_approval_record(action.action_id, classification=record)
 
     def _reset_smart_counters_on_new_turn(self, turn_id: str) -> None:
         if turn_id == self._smart_turn_id:

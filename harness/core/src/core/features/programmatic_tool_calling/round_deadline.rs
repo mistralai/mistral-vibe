@@ -11,15 +11,35 @@
 //! needs a bound on all of them together, not on each one. Without it, each
 //! round gets its own deadline, counted from when it starts.
 
-use std::cell::Cell;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::round_clock::{RoundClock, Signal};
+
 thread_local! {
-    /// When the round deadline of the `apply` running on this thread started,
-    /// while one runs: the start of the Host step that `apply` belongs to.
-    static DEADLINE_STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The `apply` running on this thread, while one runs: the start of the
+    /// Host step it belongs to, and the clock its deadlines are measured on.
+    static CURRENT_APPLY: RefCell<Option<ApplyStart>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone)]
+struct ApplyStart {
+    started: Instant,
+    clock: RoundClock,
+    /// The origin of the deadlines the apply shares.
+    origin: u64,
+}
+
+/// Tells deadlines apart: each one built anew gets its own origin, and the
+/// deadlines an `apply` shares get the apply's.
+static NEXT_ORIGIN: AtomicU64 = AtomicU64::new(0);
+
+fn next_origin() -> u64 {
+    NEXT_ORIGIN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Why Core stopped a program at its round deadline.
@@ -48,75 +68,121 @@ impl RoundCut {
 pub(crate) const PROGRAM_ROUND_DEADLINE_EXCEEDED_CODE: &str = "program_round_deadline_exceeded";
 pub(crate) const PROGRAM_ROUND_NO_TIME_LEFT_CODE: &str = "program_round_no_time_left";
 
-/// When the evaluations of one input must end, and the configured limit the
-/// error names.
-#[derive(Clone, Copy, Debug)]
+/// When the evaluations of one input must end, the configured limit the
+/// error names, and the clock both are measured on. Every wait for the
+/// deadline goes through it.
+#[derive(Clone, Debug)]
 pub(crate) struct RoundDeadline {
     limit: Duration,
     at: Instant,
+    clock: RoundClock,
+    origin: u64,
 }
 
 impl RoundDeadline {
-    /// The deadline `limit` after `started`.
-    pub(crate) fn new(started: Instant, limit: Duration) -> Self {
+    /// A new deadline `limit` after `started`, on `clock`.
+    pub(crate) fn new(clock: RoundClock, started: Instant, limit: Duration) -> Self {
         Self {
             limit,
             at: started + limit,
+            clock,
+            origin: next_origin(),
         }
     }
 
     /// The deadline of an evaluation in the `apply` running on this thread:
     /// `limit` after the start its [`ApplyClock`] holds, the start of the Host
-    /// step. Outside an `apply`, as in evaluator tests, it starts now.
+    /// step. Outside an `apply`, as in evaluator tests, it starts now on the
+    /// default clock.
     pub(crate) fn for_current_apply(limit: Duration) -> Self {
-        let started = DEADLINE_STARTED
-            .with(Cell::get)
-            .unwrap_or_else(Instant::now);
-        Self::new(started, limit)
+        match current_apply() {
+            Some(apply) => Self {
+                origin: apply.origin,
+                ..Self::new(apply.clock, apply.started, limit)
+            },
+            None => Self::from_now(limit),
+        }
+    }
+
+    /// A deadline `limit` from now, on the clock of the `apply` running on
+    /// this thread, or on the default clock outside one.
+    pub(crate) fn from_now(limit: Duration) -> Self {
+        let clock = current_apply().map_or_else(RoundClock::default, |apply| apply.clock);
+        let now = clock.now();
+        Self::new(clock, now, limit)
     }
 
     /// The configured limit, which the error message names.
-    pub(crate) fn limit(self) -> Duration {
+    pub(crate) fn limit(&self) -> Duration {
         self.limit
     }
 
     /// The instant it passes.
-    pub(crate) fn at(self) -> Instant {
+    #[cfg(test)]
+    pub(crate) fn at(&self) -> Instant {
         self.at
     }
 
+    /// Whether `other` is this deadline: taken from the same `apply`, or
+    /// copied from it. Two deadlines from now are two, even when they end at
+    /// the same instant.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.at == other.at
+    }
+
     /// Time left at `now`; zero once the deadline passed.
-    pub(crate) fn time_left_at(self, now: Instant) -> Duration {
+    #[cfg(test)]
+    pub(crate) fn time_left_at(&self, now: Instant) -> Duration {
         self.at.saturating_duration_since(now)
     }
 
-    /// Time left now; zero once the deadline passed.
-    pub(crate) fn time_left(self) -> Duration {
-        self.time_left_at(Instant::now())
+    /// Whether the deadline has passed on its clock.
+    pub(crate) fn passed(&self) -> bool {
+        self.clock.now() >= self.at
+    }
+
+    /// Waits on `signal`, whose lock `guard` holds, until it is notified or
+    /// the deadline passes (see [`RoundClock::wait_until`]). Returns the guard
+    /// and whether the deadline has passed.
+    pub(crate) fn wait_until_passed<'a, T: Send + 'static>(
+        &self,
+        signal: &Arc<Signal<T>>,
+        guard: MutexGuard<'a, T>,
+    ) -> (MutexGuard<'a, T>, bool) {
+        self.clock.wait_until(signal, guard, self.at)
     }
 }
 
+fn current_apply() -> Option<ApplyStart> {
+    CURRENT_APPLY.with_borrow(Clone::clone)
+}
+
 /// Holds the start of the round deadline on this thread, the start of the Host
-/// step the running `apply` belongs to, until it is dropped. Under a round
-/// limit, every evaluation in between shares one deadline, counted from this
-/// start; without one, evaluations do not read it. A clock started inside
-/// another keeps the outer start: the deadline bounds the whole `apply`.
+/// step the running `apply` belongs to, and the clock it is measured on, until
+/// it is dropped. Under a round limit, every evaluation in between shares one
+/// deadline, counted from this start; without one, each evaluation's deadline
+/// starts when it does, on this clock. A clock started inside another keeps
+/// the outer start and clock: the deadline bounds the whole `apply`.
 pub(crate) struct ApplyClock {
-    previous: Option<Instant>,
+    previous: Option<ApplyStart>,
 }
 
 impl ApplyClock {
     #[cfg(test)]
     pub(crate) fn start() -> Self {
-        Self::start_at(Instant::now())
+        Self::start_at(Instant::now(), RoundClock::real())
     }
 
-    /// A clock that counts from `started`, an earlier instant: the start of
-    /// the Host step this `apply` belongs to (see [`HostStepClock`]).
-    pub(crate) fn start_at(started: Instant) -> Self {
-        let previous = DEADLINE_STARTED.with(Cell::get);
+    /// A clock that counts from `started`, an earlier instant on `clock`: the
+    /// start of the Host step this `apply` belongs to (see [`HostStepClock`]).
+    pub(crate) fn start_at(started: Instant, clock: RoundClock) -> Self {
+        let previous = current_apply();
         if previous.is_none() {
-            DEADLINE_STARTED.with(|current| current.set(Some(started)));
+            CURRENT_APPLY.set(Some(ApplyStart {
+                started,
+                clock,
+                origin: next_origin(),
+            }));
         }
         Self { previous }
     }
@@ -124,7 +190,7 @@ impl ApplyClock {
 
 impl Drop for ApplyClock {
     fn drop(&mut self) {
-        DEADLINE_STARTED.with(|started| started.set(self.previous));
+        CURRENT_APPLY.set(self.previous.take());
     }
 }
 
@@ -163,6 +229,7 @@ impl HostStepClock {
 
 #[cfg(test)]
 mod tests {
+    use super::super::round_clock::ManualClock;
     use super::*;
 
     /// *Prepare*: A 300 ms deadline that started at a known instant.
@@ -172,7 +239,7 @@ mod tests {
     fn time_left_counts_down_from_the_start() {
         // Prepare
         let started = Instant::now();
-        let deadline = RoundDeadline::new(started, Duration::from_millis(300));
+        let deadline = RoundDeadline::new(RoundClock::real(), started, Duration::from_millis(300));
 
         // Do / Assert
         assert_eq!(deadline.time_left_at(started), Duration::from_millis(300));
@@ -210,7 +277,32 @@ mod tests {
 
         // Assert
         assert_eq!(first.at(), second.at());
+        assert!(first.is_same_as(&second));
         assert!(outside.at() >= before_outside + limit);
+    }
+
+    /// *Prepare*: An `apply` on a manual clock that does not move.
+    /// *Do*: Take two deadlines from now in it, and two shared by the apply.
+    /// *Assert*: The two from now end at the same instant but are two
+    /// deadlines, one per round; the two of the apply are one.
+    #[test]
+    fn deadlines_from_now_are_distinct_even_at_one_instant() {
+        // Prepare
+        let limit = Duration::from_millis(300);
+        let manual = ManualClock::new();
+        let _clock = ApplyClock::start_at(manual.now(), manual.clock());
+
+        // Do
+        let first = RoundDeadline::from_now(limit);
+        let second = RoundDeadline::from_now(limit);
+        let shared = RoundDeadline::for_current_apply(limit);
+        let shared_again = RoundDeadline::for_current_apply(limit);
+
+        // Assert
+        assert_eq!(first.at(), second.at());
+        assert!(!first.is_same_as(&second));
+        assert!(shared.is_same_as(&shared_again));
+        assert!(!shared.is_same_as(&first));
     }
 
     /// *Prepare*: An `apply` clock started on this thread.
@@ -244,7 +336,7 @@ mod tests {
         // Prepare
         let limit = Duration::from_millis(300);
         let started = Instant::now() - Duration::from_millis(200);
-        let _clock = ApplyClock::start_at(started);
+        let _clock = ApplyClock::start_at(started, RoundClock::real());
 
         // Do
         let deadline = RoundDeadline::for_current_apply(limit);
@@ -308,12 +400,14 @@ mod tests {
 
         // Do
         let first_deadline = {
-            let _clock = ApplyClock::start_at(step.start(1_765_800_000_000, first));
+            let _clock =
+                ApplyClock::start_at(step.start(1_765_800_000_000, first), RoundClock::real());
             RoundDeadline::for_current_apply(limit)
         };
         let second_deadline = {
             let later = first + Duration::from_millis(400);
-            let _clock = ApplyClock::start_at(step.start(1_765_800_000_000, later));
+            let _clock =
+                ApplyClock::start_at(step.start(1_765_800_000_000, later), RoundClock::real());
             RoundDeadline::for_current_apply(limit)
         };
 

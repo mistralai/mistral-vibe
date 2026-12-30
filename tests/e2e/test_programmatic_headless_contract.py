@@ -143,12 +143,12 @@ def test_export_config_is_the_config_the_session_ran_with(
 
 
 @pytest.mark.parametrize("streaming_mock_server", [_text_reply], indirect=True)
-def test_a_headless_session_does_not_offer_cron(
+def test_a_headless_session_needs_no_user_input_or_scheduler(
     streaming_mock_server: StreamingMockServer, e2e_workdir: Path, tmp_path: Path
 ) -> None:
     """*Prepare*: A model that answers with text.
     *Do*: Run `vibe -p`.
-    *Assert*: The model is offered tools, but not `cron`.
+    *Assert*: The model knows no one can answer and gets neither questions nor `cron`.
     """
     # Do
     result = run_vibe_headless(
@@ -158,7 +158,13 @@ def test_a_headless_session_does_not_offer_cron(
     # Assert
     assert result.returncode == 0, result.stderr
     request: dict[str, Any] = dict(streaming_mock_server.requests[0])
+    assert any(
+        "No one can answer questions" in str(message["content"])
+        for message in request["messages"]
+        if message["role"] == "system"
+    )
     names = [tool["function"]["name"] for tool in request["tools"]]
+    assert "ask_user_question" not in names
     assert names
     assert not [name for name in names if "cron" in name], names
 
@@ -812,3 +818,37 @@ def test_a_model_refusal_is_a_refusal_outcome_and_exits_three(
     assert export.outcome == "refusal"
     assert export.exit_code == 3
     assert len(streaming_mock_server.requests) == 1
+
+
+@pytest.mark.parametrize("streaming_mock_server", [_text_reply], indirect=True)
+def test_connectors_without_a_mistral_backend_say_why_on_stderr(
+    streaming_mock_server: StreamingMockServer, e2e_workdir: Path, tmp_path: Path
+) -> None:
+    """*Prepare*: Connectors and the Mistral MCP connector on, and the `mistral`
+    provider on the generic backend, so no provider uses the Mistral backend.
+    *Do*: Run `vibe -p`.
+    *Assert*: It finishes, and stderr and the export say why no connector loaded.
+    """
+    # Prepare
+    write_e2e_config(
+        Path(os.environ["VIBE_HOME"]),
+        streaming_mock_server.api_base,
+        provider_name="mistral",
+        enable_connectors=True,
+        settings=["experimental_enable_mistral_mcp_connector = true"],
+    )
+    output_dir = tmp_path / "out"
+    reason = "Connectors need a provider with the Mistral backend."
+
+    # Do
+    result = run_vibe_headless(
+        e2e_workdir, ["-p", "Say hi", "--output-dir", str(output_dir)]
+    )
+
+    # Assert
+    assert result.returncode == 0, result.stderr
+    assert reason in result.stderr
+    export = read_export(output_dir)
+    assert export.outcome == "finished"
+    assert export.warnings is not None
+    assert any(reason in warning.message for warning in export.warnings)

@@ -3,15 +3,18 @@
 use ratatui::text::{Line, Span};
 
 use super::{entry, markdown, theme};
-use crate::app::App;
+use crate::app::{App, Status};
 
 /// The rows above the entries: the welcome banner, naming a viewed child's own model, the promo and plan offer with their links, then an empty child view's placeholder.
 pub(super) fn banner(app: &App, width: u16, transcript_empty: bool) -> markdown::LinkedLines {
     let model = app.subagents.viewed_model();
-    let mut banner = app
-        .view
-        .banner
-        .view(&app.session.startup_config, model.as_deref(), width);
+    let starting = matches!(app.session.status, Status::Starting);
+    let mut banner = app.view.banner.view(
+        &app.session.startup_config,
+        model.as_deref(),
+        starting,
+        width,
+    );
     if let Some(promo) = &app.view.promo {
         banner.append(markdown::guttered(promo, width, theme::ORANGE));
     }

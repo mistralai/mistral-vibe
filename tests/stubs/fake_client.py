@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from acp import (
     Agent as AcpAgent,
@@ -22,17 +22,22 @@ from acp.schema import (
     AgentPlanRemovedUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
+    AuthAccount,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
-    ConnectMcpResponse,
     CurrentModeUpdate,
-    DisconnectMcpResponse,
     EnvVariable,
+    MessageMcpResponse,
     PermissionOption,
     SessionInfoUpdate,
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
+    SessionUpdateCursorUpdate,
     SessionUpdateNotice,
+    SessionUpdatePromptSuggestionsUpdate,
+    SessionUpdateSessionMessage,
+    SessionUpdateSessionMessageChunk,
+    SessionUpdateSubagentUpdate,
     ToolCallProgress,
     ToolCallStart,
     ToolCallUpdate,
@@ -66,35 +71,38 @@ class FakeClient(Client):
         | UsageUpdate
         | SessionUpdateNotice
         | SessionUpdateCompactionUpdate
-        | SessionUpdateCompactionSummaryChunk,
+        | SessionUpdateCompactionSummaryChunk
+        | SessionUpdatePromptSuggestionsUpdate
+        | SessionUpdateCursorUpdate
+        | SessionUpdateSubagentUpdate
+        | SessionUpdateSessionMessage
+        | SessionUpdateSessionMessageChunk,
         **kwargs: Any,
     ) -> None:
         self._session_updates.append(
             SessionNotification(session_id=session_id, update=update)
         )
 
-    async def connect_mcp(self, server_id: str, **kwargs: Any) -> ConnectMcpResponse:
-        raise NotImplementedError()
-
-    async def disconnect_mcp(
-        self, connection_id: str, **kwargs: Any
-    ) -> DisconnectMcpResponse:
-        raise NotImplementedError()
-
     async def mcp_message(
         self,
-        connection_id: str,
+        server_id: str,
+        request_id: str,
         method: str,
         params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
         **kwargs: Any,
-    ) -> Any:
+    ) -> MessageMcpResponse:
         raise NotImplementedError()
 
-    async def notify_mcp(
+    async def auth_status_update(
         self,
-        connection_id: str,
-        method: str,
-        params: dict[str, Any] | None = None,
+        state: Literal["authenticated"]
+        | Literal["unauthenticated"]
+        | Literal["not_required"]
+        | Literal["unknown"]
+        | str,
+        accounts: list[AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None:
         raise NotImplementedError()

@@ -2,7 +2,8 @@
 
 The security descriptors are written in SDDL, built from the user's SID:
 :func:`pipe_sddl` for the pipe, :func:`owner_only_dir_sddl` and
-:func:`read_only_dir_sddl` for its directories. An existing directory is
+:func:`read_only_dir_sddl` for its directories, :func:`owner_only_file_sddl`
+for each registration of the processes' loopback registry. An existing directory is
 read back ACE by ACE, with every SID as a full string, and checked by
 :func:`owner_only_problem`. These parts are plain Python, tested on every OS.
 
@@ -59,6 +60,14 @@ def owner_only_dir_sddl(user_sid: str) -> str:
     owner otherwise.
     """
     return f"O:{user_sid}D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)"
+
+
+def owner_only_file_sddl(user_sid: str) -> str:
+    """Only the user and SYSTEM may open the file, whatever its directory
+    grants: a protected DACL inherits nothing. The owner is set, as for
+    :func:`owner_only_dir_sddl`.
+    """
+    return f"O:{user_sid}D:P(A;;FA;;;{user_sid})(A;;FA;;;SY)"
 
 
 def read_only_dir_sddl(user_sid: str) -> str:
@@ -127,6 +136,9 @@ _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: Final = 0x1000
 _JOB_OBJECT_LIMIT_BREAKAWAY_OK: Final = 0x800
 _JOB_PROCESS_IDS_LISTED: Final = 16
 _ERROR_MORE_DATA: Final = 234
+_GENERIC_WRITE: Final = 0x40000000
+_CREATE_NEW: Final = 1
+_FILE_ATTRIBUTE_NORMAL: Final = 0x80
 
 PIPE_ACCESS_DUPLEX: Final = 0x3
 FILE_FLAG_OVERLAPPED: Final = 0x40000000
@@ -234,6 +246,17 @@ def _api() -> Any:
         pointer,
     )
     declare(kernel32.CreateDirectoryW, wintypes.BOOL, wintypes.LPCWSTR, pointer)
+    declare(
+        kernel32.CreateFileW,
+        handle,
+        wintypes.LPCWSTR,
+        dword,
+        dword,
+        pointer,
+        dword,
+        dword,
+        handle,
+    )
     declare(
         kernel32.GetNamedPipeClientProcessId,
         wintypes.BOOL,
@@ -784,6 +807,29 @@ def create_directory(path: str, sddl: str) -> None:
 
     with security_attributes(sddl) as attributes:
         _check(_api().kernel32.CreateDirectoryW(path, ctypes.byref(attributes)))
+
+
+def create_file(path: str, sddl: str) -> None:
+    """Create an empty file at ``path`` with ``sddl``. Raises
+    ``FileExistsError`` when something is already there, ``OSError``
+    otherwise.
+    """
+    import ctypes
+
+    api = _api()
+    with security_attributes(sddl) as attributes:
+        handle = api.kernel32.CreateFileW(
+            path,
+            _GENERIC_WRITE,
+            0,
+            ctypes.byref(attributes),
+            _CREATE_NEW,
+            _FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    if not handle or handle == _invalid_handle():
+        raise _win_error()
+    api.kernel32.CloseHandle(handle)
 
 
 def kernel_object_security(handle: int) -> SecurityInfo:

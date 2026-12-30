@@ -201,6 +201,47 @@ fn a_turn_restored_from_a_checkpoint_keeps_its_usage() {
     assert_eq!(reported_usage(&runtime), usage_of_committed_replies(3));
 }
 
+/// *Prepare*: A saved Session and its active Turn have distinct extra fields on their totals.
+/// *Do*: Commit one more reply to both totals, then start and finish a new Turn.
+/// *Assert*: Each total keeps its own fields as it grows. The new Turn inherits none,
+/// and inspection exposes only the counts.
+#[test]
+fn token_totals_keep_their_fields_only_for_the_lifetime_of_each_total() {
+    let mut runtime = SynchronousRuntime::new(config());
+    let tool = start_turn_reading_a_file(&mut runtime, "first");
+    let mut saved = runtime.checkpoint_value();
+    saved["committed_token_usage"]["extra"] = json!({"session": 1});
+    saved["turn_token_usage"]["extra"] = json!({"turn": 2});
+    runtime.restore_checkpoint_value(saved, config());
+
+    finish_turn_reading_a_file(&mut runtime, "first", &tool);
+    let after_reply = runtime.checkpoint_value();
+    assert_eq!(
+        after_reply["committed_token_usage"]["extra"],
+        json!({"session": 1})
+    );
+    assert_eq!(after_reply["turn_token_usage"]["extra"], json!({"turn": 2}));
+    assert_eq!(reported_usage(&runtime), usage_of_committed_replies(2));
+    assert_eq!(
+        reported_turn_usage(&runtime),
+        turn_usage_of_committed_replies(2)
+    );
+
+    let next = queue_turn(&mut runtime, "second", "continue");
+    assert!(runtime.checkpoint_value().get("turn_token_usage").is_none());
+    runtime.finish_turn_with_text("second", &next, "done");
+    let after_turn = runtime.checkpoint_value();
+    assert_eq!(
+        after_turn["committed_token_usage"]["extra"],
+        json!({"session": 1})
+    );
+    assert_eq!(
+        after_turn["turn_token_usage"],
+        turn_usage_of_committed_replies(1)
+    );
+    assert_eq!(reported_usage(&runtime), usage_of_committed_replies(3));
+}
+
 ///
 /// *Prepare*: A Turn has committed a tool-call reply and waits on its tool; its checkpoint
 /// has no `turn_token_usage`, as one captured before Core counted a Turn's usage.

@@ -2,7 +2,7 @@
 
 Vibe's own tools and the tools a client provides are run by the app server, not
 by the runtime. On the Session API path the app server declares them in
-``AgentConfig.tools`` and answers each call, which the runtime asks for with a
+``AgentHarnessState.tools`` and answers each call, which the runtime asks for with a
 ``client_tool`` callback. ``SessionToolBridge`` does both for one root Session
 and its subagents, through two ports: writing the tools and answering a
 callback. It runs a call with the same tool code as the direct path, which
@@ -89,7 +89,7 @@ _FINAL_ANSWER_ERRORS = (
 its Session is gone or no longer one of this tree."""
 
 type ToolWriter = Callable[[Sequence[ToolDefinition]], Awaitable[bool]]
-"""Replaces the app server's tools in the Session's ``AgentConfig.tools``; ``False``
+"""Replaces the app server's tools in the Session's ``AgentHarnessState.tools``; ``False``
 when it only recorded them, for a start that may not deliver them."""
 
 type CallbackAnswerer = Callable[[str, CallbackResult], Awaitable[None]]
@@ -104,7 +104,7 @@ _MODEL_ACCESS: dict[str, Literal["programmatic", "direct", "both"]] = {
 
 
 def tool_definitions(groups: Iterable[RustToolGroupDefinition]) -> list[ToolDefinition]:
-    """The ``AgentConfig.tools`` that offer ``groups``, one entry per tool.
+    """The ``AgentHarnessState.tools`` that offer ``groups``, one entry per tool.
 
     A group's description has no place in ``ToolDefinition`` and is left out.
     """

@@ -169,6 +169,9 @@ from mistralai_vibe_local_harness.vibe._route_profile import (
     rust_model_facts,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import (
+    CompletionPurpose,
+    ImageLimitRefusal,
+    ImageLimitRefusalSink,
     LocalModelRoute,
     LocalProviderRoute,
     LocalRuntimeAdapterConfig,
@@ -277,6 +280,7 @@ __all__ = [
     "CompiledHooks",
     "CompletedWorktreeHistoryEntry",
     "CompletionPricing",
+    "CompletionPurpose",
     "ConnectorGatewayClient",
     "ConnectorRouteSnapshot",
     "ConnectorRuntimeFailure",
@@ -335,6 +339,8 @@ __all__ = [
     "HookProcessResolver",
     "HttpTransportPool",
     "HttpTransportPoolPolicy",
+    "ImageLimitRefusal",
+    "ImageLimitRefusalSink",
     "JudgedRequest",
     "LegacyImportSource",
     "LegacySessionReference",

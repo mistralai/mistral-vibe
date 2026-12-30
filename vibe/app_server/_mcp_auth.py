@@ -93,6 +93,7 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
         self._fingerprints: dict[_ScopeKey, str] = {}
         self._locks: dict[_StateKey, asyncio.Lock] = {}
         self._lock_users: dict[_StateKey, int] = {}
+        self._refresh_failures: dict[_StateKey, int] = {}
         self._login_locks: dict[str, asyncio.Lock] = {}
         self._logins_in_flight: dict[str, int] = {}
         self._login_generations: dict[str, int] = {}
@@ -271,6 +272,7 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
             remaining = self._lock_users.get(state_key, 1) - 1
             if remaining <= 0:
                 self._lock_users.pop(state_key, None)
+                self._refresh_failures.pop(state_key, None)
                 scope = state_key[0]
                 if scope in self._pending_sweep_scopes:
                     self._pending_sweep_scopes.discard(scope)
@@ -477,8 +479,15 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
     async def resolve(self, reference: MCPAuthorizationRef) -> MCPAuthorizationResult:
         self._drain_dirty_scopes()
         state_key = self._reference_state_key(reference)
+        failures = self._refresh_failures.get(state_key, 0)
         async with self._acquire_state_lock(state_key):
-            return await self._resolve_locked(reference, state_key)
+            # A refresh that failed while this call queued behind it is not
+            # retried: every waiter retrying in turn multiplies the outage.
+            return await self._resolve_locked(
+                reference,
+                state_key,
+                refresh=self._refresh_failures.get(state_key, 0) == failures,
+            )
 
     async def reject(
         self,
@@ -757,7 +766,11 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
         return f"mcp-auth-descriptor:{fingerprint[:16]}:{generation}"
 
     async def _resolve_locked(
-        self, reference: MCPAuthorizationRef, state_key: _StateKey
+        self,
+        reference: MCPAuthorizationRef,
+        state_key: _StateKey,
+        *,
+        refresh: bool = True,
     ) -> MCPAuthorizationResult:
         epoch = self._principal_epochs.get(reference.principal_scope, 0)
         server = self._require_server(reference)
@@ -776,10 +789,14 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
             return self._snapshot(state_key, {}, None)
         if isinstance(server.auth, MCPStaticAuth):
             return await self._resolve_declared_static(
-                server, state_key, epoch=epoch, plugin_owned=reference.owner == "plugin"
+                server,
+                state_key,
+                epoch=epoch,
+                plugin_owned=reference.owner == "plugin",
+                refresh=refresh,
             )
         return await self._resolve_oauth(
-            server, state_key, server.http_headers(), epoch=epoch
+            server, state_key, server.http_headers(), epoch=epoch, refresh=refresh
         )
 
     async def _resolve_declared_static(
@@ -789,12 +806,13 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
         *,
         epoch: int,
         plugin_owned: bool,
+        refresh: bool,
     ) -> MCPAuthorizationResult:
         late_bound = self._late_bound_oauth(server, plugin_owned=plugin_owned)
         if late_bound is None:
             return self._resolve_static(server, state_key)
         result = await self._resolve_oauth(
-            late_bound, state_key, server.http_headers(), epoch=epoch
+            late_bound, state_key, server.http_headers(), epoch=epoch, refresh=refresh
         )
         if self._principal_epochs.get(state_key[0], 0) != epoch:
             return self._required(state_key, "invalid")
@@ -822,6 +840,7 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
         declared_headers: Mapping[str, str],
         *,
         epoch: int,
+        refresh: bool,
     ) -> MCPAuthorizationResult:
         from mcp.client.auth import OAuthFlowError
 
@@ -854,16 +873,22 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
             storage.token_expiry_time is not None
             and storage.token_expiry_time <= time.time()
         ):
-            if login_active or self._login_interfered(server.name, login_gen):
+            if (
+                not refresh
+                or login_active
+                or self._login_interfered(server.name, login_gen)
+            ):
                 return self._required(state_key, "expired")
             try:
                 await self._refresh_oauth(server)
             except MCPOAuthInvalidGrant:
+                self._count_refresh_failure(state_key)
                 if self._principal_epochs.get(scope, 0) == epoch:
                     self._advance_descriptor(state_key)
                     self._advance_connection(state_key)
                 return self._required(state_key, "expired")
             except (MCPOAuthTransientRefreshError, OAuthFlowError, MCPOAuthError):
+                self._count_refresh_failure(state_key)
                 return self._required(state_key, "expired")
             if self._principal_epochs.get(scope, 0) != epoch:
                 return self._required(state_key, "invalid")
@@ -931,7 +956,7 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
                 verify=build_ssl_context(),
             ) as client:
                 await provider.discover_authorization_server(client)
-                await client.get(server.url)
+                await provider.refresh_stored_tokens(client)
         except Exception as exc:
             classified = unwrap_oauth_refresh_error(exc)
             if classified is not None:
@@ -1053,6 +1078,9 @@ class MCPAuthenticationService(MCPAuthorizationProvider):
             self._authorization_material, state_key, state.authorization_material
         )
         _restore_entry(self._rejected_material, state_key, state.rejected_material)
+
+    def _count_refresh_failure(self, state_key: _StateKey) -> None:
+        self._refresh_failures[state_key] = self._refresh_failures.get(state_key, 0) + 1
 
     def _lock(self, state_key: _StateKey) -> asyncio.Lock:
         return self._locks.setdefault(state_key, asyncio.Lock())

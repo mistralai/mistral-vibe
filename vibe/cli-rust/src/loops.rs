@@ -1,4 +1,4 @@
-//! `/loop` with no arguments: the session's scheduled loops, to review, edit, run, delete and add.
+//! `/loop` with no arguments: the session's scheduled loops, to review, edit, run, pause, delete and add.
 
 use std::sync::Arc;
 
@@ -18,19 +18,19 @@ use rpc::request;
 
 pub use form::{request_error, Editing, FieldArea, Form, FormField, INSTRUCTIONS_ROWS, STALE_EDIT};
 pub use input::{edit, handle_key, paste};
-pub use run::run;
+pub use run::{run, toggle_pause};
 
 /// The loop manager (a bottom app): the list, or the form that adds or edits a loop.
 #[derive(Default)]
 pub struct LoopsApp {
     pub open: bool,
-    /// Highlighted loop and viewport; a row has several actions (Enter/`e`, `r`, `d`, `n`).
+    /// Highlighted loop and viewport; a row has several actions (Enter/`e`, `r`, `p`, `d`, `n`).
     pub list: OptionList<MultiAction>,
     /// The add or edit form, shown in place of the list while set.
     pub form: Option<Form>,
     /// The loop a `loops/delete` is removing.
     pub deleting: Option<String>,
-    /// The loop a `loops/run` is making due.
+    /// The loop a `loops/run`, `loops/pause` or `loops/resume` is changing.
     pub running: Option<String>,
     /// The last request's failure, shown above the footer until the next action.
     pub error: Option<String>,
@@ -61,6 +61,8 @@ pub enum Event {
     },
     Ran {
         session_id: String,
+        /// `run`, `pause` or `resume`, for the error.
+        verb: &'static str,
         result: Result<ScheduledLoop, String>,
     },
 }
@@ -240,7 +242,7 @@ pub fn apply_event(app: &mut App, event: Event) {
             }
             saved(app, result);
         }
-        Event::Ran { result, .. } => run::ran(app, result),
+        Event::Ran { verb, result, .. } => run::ran(app, verb, result),
     }
 }
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence, Set
+from dataclasses import dataclass, fields, is_dataclass
+import functools
+import operator
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import JsonValue
 
@@ -108,7 +110,7 @@ class ConnectorSourceState:
     error: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class ConnectorRouteSnapshot:
     catalog_revision: str
     selection_revision: str
@@ -116,6 +118,89 @@ class ConnectorRouteSnapshot:
     groups: tuple[ConnectorToolGroup, ...]
     routes: Mapping[tuple[str, str], ConnectorToolRoute]
     sources: tuple[ConnectorSourceState, ...]
+
+
+def identical_connector_values(left: object, right: object) -> bool:
+    """Whether two connector values hold the same content, down to JSON types.
+
+    Python equality treats ``1``, ``1.0`` and ``True`` as one value, and
+    ``0.0`` as ``-0.0``, though each serializes to different JSON and so to a
+    different digest or schema. Values that compare equal here also serialize
+    alike. Shared parts are recognized by identity, so equal copies built from
+    the same source compare in time proportional to what was copied.
+    """
+    if left is right:
+        return True
+    kind = type(left)
+    if kind is not type(right):
+        return False
+    return _comparison_of(kind)(left, right)
+
+
+@functools.cache
+def _comparison_of(kind: type) -> Callable[[Any, Any], bool]:
+    if issubclass(kind, float):
+        return _identical_floats
+    if issubclass(kind, Mapping):
+        return _identical_mappings
+    if issubclass(kind, tuple | list):
+        return _identical_sequences
+    if issubclass(kind, Set):
+        return _identical_sets
+    if is_dataclass(kind):
+        return functools.partial(
+            _identical_fields, tuple(field.name for field in fields(kind))
+        )
+    return operator.eq
+
+
+def _identical_floats(left: float, right: float) -> bool:
+    return left.hex() == right.hex()
+
+
+def _identical_fields(names: tuple[str, ...], left: object, right: object) -> bool:
+    return all(
+        identical_connector_values(getattr(left, name), getattr(right, name))
+        for name in names
+    )
+
+
+def _identical_mappings(
+    left: Mapping[object, object], right: Mapping[object, object]
+) -> bool:
+    return left.keys() == right.keys() and all(
+        identical_connector_values(value, right[key]) for key, value in left.items()
+    )
+
+
+def _identical_sequences(left: Sequence[object], right: Sequence[object]) -> bool:
+    return len(left) == len(right) and all(
+        identical_connector_values(item, other)
+        for item, other in zip(left, right, strict=True)
+    )
+
+
+def _identical_sets(left: Set[object], right: Set[object]) -> bool:
+    if len(left) != len(right):
+        return False
+    if all(type(member) is str for member in left) and all(
+        type(member) is str for member in right
+    ):
+        return left == right
+    unmatched = list(right)
+    for member in left:
+        match = next(
+            (
+                index
+                for index, other in enumerate(unmatched)
+                if identical_connector_values(member, other)
+            ),
+            None,
+        )
+        if match is None:
+            return False
+        del unmatched[match]
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,4 +319,5 @@ __all__ = [
     "connector_authorization_required",
     "connector_sign_in_unavailable",
     "empty_connector_snapshot",
+    "identical_connector_values",
 ]

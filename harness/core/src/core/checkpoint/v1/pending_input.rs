@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::core::pending_input::{PendingEntry, PendingInput};
+use crate::core::pending_input::{PendingEntry, PendingInput, PendingItem, ReceivedId};
+use crate::core::wire::message::UnknownFields;
 
 use super::context::CheckpointStoredMessage;
 use super::schema::CheckpointNotification;
@@ -13,14 +14,20 @@ const STEERING_LABEL: &str = "pending steering";
 #[serde(transparent)]
 pub(super) struct CheckpointPendingInput(Vec<CheckpointPendingEntry>);
 
+/// Each variant carries the fields a newer build wrote on its queue object
+/// (`unknown`), so they survive a restore and write back on the next capture.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointPendingEntry {
     Steering {
         message: CheckpointStoredMessage,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Notification {
         notification: CheckpointNotification,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
@@ -34,20 +41,26 @@ enum CheckpointPendingEntry {
 pub(super) struct CheckpointNotifications(Vec<CheckpointNotificationState>);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointNotificationState {
     Pending {
         notification: CheckpointNotification,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preceding_steers: Option<usize>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Ready {
         notification: CheckpointNotification,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preceding_steers: Option<usize>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Received {
         id: String,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
@@ -60,25 +73,31 @@ impl CheckpointPendingInput {
         let entries = state
             .entries()
             .iter()
-            .map(|entry| {
-                Ok(match entry {
+            .map(|item| {
+                let unknown = item.unknown.clone();
+                Ok(match item.entry() {
                     PendingEntry::Steering(message) => CheckpointPendingEntry::Steering {
                         message: CheckpointStoredMessage::capture_steering(
                             message,
                             STEERING_LABEL,
                         )?,
+                        unknown,
                     },
                     PendingEntry::Notification(notification) => {
                         CheckpointPendingEntry::Notification {
                             notification: CheckpointNotification::capture(notification),
+                            unknown,
                         }
                     }
                 })
             })
             .collect::<Result<_, String>>()?;
         let received = state
-            .delivered_ids()
-            .map(|id| CheckpointNotificationState::Received { id: id.to_string() })
+            .delivered()
+            .map(|received| CheckpointNotificationState::Received {
+                id: received.id.clone(),
+                unknown: received.unknown.clone(),
+            })
             .collect();
         Ok((Self(entries), CheckpointNotifications(received)))
     }
@@ -100,12 +119,16 @@ impl CheckpointPendingInput {
                 CheckpointNotificationState::Pending {
                     notification,
                     preceding_steers,
+                    unknown,
                 }
                 | CheckpointNotificationState::Ready {
                     notification,
                     preceding_steers,
-                } => legacy_notifications.push((notification, preceding_steers)),
-                CheckpointNotificationState::Received { id } => delivered_ids.push(id),
+                    unknown,
+                } => legacy_notifications.push((notification, preceding_steers, unknown)),
+                CheckpointNotificationState::Received { id, unknown } => {
+                    delivered_ids.push(ReceivedId { id, unknown });
+                }
             }
         }
         let legacy = interleave_legacy(legacy_steering, legacy_notifications);
@@ -119,14 +142,17 @@ impl CheckpointPendingInput {
             .into_iter()
             .chain(self.0)
             .map(|entry| {
-                Ok(match entry {
-                    CheckpointPendingEntry::Steering { message } => {
-                        PendingEntry::Steering(message.restore_steering(STEERING_LABEL)?)
-                    }
-                    CheckpointPendingEntry::Notification { notification } => {
-                        PendingEntry::Notification(notification.restore()?)
-                    }
-                })
+                let (entry, unknown) = match entry {
+                    CheckpointPendingEntry::Steering { message, unknown } => (
+                        PendingEntry::Steering(message.restore_steering(STEERING_LABEL)?),
+                        unknown,
+                    ),
+                    CheckpointPendingEntry::Notification {
+                        notification,
+                        unknown,
+                    } => (PendingEntry::Notification(notification.restore()?), unknown),
+                };
+                Ok(PendingItem::from(entry).with_unknown(unknown))
             })
             .collect::<Result<_, String>>()?;
         PendingInput::try_from_parts(entries, delivered_ids)
@@ -140,23 +166,31 @@ impl CheckpointPendingInput {
 /// order.
 fn interleave_legacy(
     steering: Vec<CheckpointStoredMessage>,
-    notifications: Vec<(CheckpointNotification, Option<usize>)>,
+    notifications: Vec<(CheckpointNotification, Option<usize>, UnknownFields)>,
 ) -> Vec<CheckpointPendingEntry> {
     let steering_count = steering.len();
     let mut notifications = notifications.into_iter().peekable();
     let mut entries = Vec::new();
     for (position, message) in steering.into_iter().enumerate() {
-        while let Some((notification, _)) = notifications.next_if(|(_, preceding)| {
+        while let Some((notification, _, unknown)) = notifications.next_if(|(_, preceding, _)| {
             preceding.map_or(steering_count, |count| count.min(steering_count)) <= position
         }) {
-            entries.push(CheckpointPendingEntry::Notification { notification });
+            entries.push(CheckpointPendingEntry::Notification {
+                notification,
+                unknown,
+            });
         }
-        entries.push(CheckpointPendingEntry::Steering { message });
+        entries.push(CheckpointPendingEntry::Steering {
+            message,
+            unknown: UnknownFields::new(),
+        });
     }
-    entries.extend(
-        notifications
-            .map(|(notification, _)| CheckpointPendingEntry::Notification { notification }),
-    );
+    entries.extend(notifications.map(|(notification, _, unknown)| {
+        CheckpointPendingEntry::Notification {
+            notification,
+            unknown,
+        }
+    }));
     entries
 }
 
@@ -180,11 +214,14 @@ mod tests {
         // Prepare
         let state = PendingInput::try_from_parts(
             vec![
-                PendingEntry::Notification(notification("pending-z")),
-                PendingEntry::Steering(StoredMessage::visible(Message::user_text("steer"))),
-                PendingEntry::Notification(notification("pending-a")),
+                PendingEntry::Notification(notification("pending-z")).into(),
+                PendingEntry::Steering(StoredMessage::visible(Message::user_text("steer"))).into(),
+                PendingEntry::Notification(notification("pending-a")).into(),
             ],
-            vec!["received-z".to_string(), "received-a".to_string()],
+            vec![
+                "received-z".to_string().into(),
+                "received-a".to_string().into(),
+            ],
         )
         .unwrap();
 
@@ -242,7 +279,11 @@ mod tests {
         let steer =
             |text: &str| PendingEntry::Steering(StoredMessage::visible(Message::user_text(text)));
         assert_eq!(
-            restored.entries(),
+            restored
+                .entries()
+                .iter()
+                .map(|item| item.entry().clone())
+                .collect::<Vec<_>>(),
             [
                 PendingEntry::Notification(notification("before-first")),
                 steer("first"),
@@ -252,7 +293,13 @@ mod tests {
                 PendingEntry::Notification(notification("too-many")),
             ]
         );
-        assert_eq!(restored.delivered_ids().collect::<Vec<_>>(), ["older"]);
+        assert_eq!(
+            restored
+                .delivered()
+                .map(|received| received.id.as_str())
+                .collect::<Vec<_>>(),
+            ["older"]
+        );
     }
 
     /// *Prepare*: A queue with context that arrived after a notification and before a steer, and an earlier V1 capture that held the same context in its pending steering.
@@ -265,9 +312,9 @@ mod tests {
         let steer = StoredMessage::visible(Message::user_text("steer"));
         let state = PendingInput::try_from_parts(
             vec![
-                PendingEntry::Notification(notification("pending")),
-                PendingEntry::Steering(context.clone()),
-                PendingEntry::Steering(steer.clone()),
+                PendingEntry::Notification(notification("pending")).into(),
+                PendingEntry::Steering(context.clone()).into(),
+                PendingEntry::Steering(steer.clone()).into(),
             ],
             Vec::new(),
         )
@@ -330,14 +377,57 @@ mod tests {
         }
     }
 
+    /// *Prepare*: A pending queue with a notification, a steer and a delivered identity, then fields a newer build wrote on each of the three objects.
+    /// *Do*: Decode the queue, restore it, and capture it again.
+    /// *Assert*: The fields survive the restore and write back beside their own object, unchanged.
+    #[test]
+    fn fields_a_newer_build_wrote_on_queue_objects_write_back() {
+        // Prepare
+        let state = PendingInput::try_from_parts(
+            vec![
+                PendingEntry::Notification(notification("pending")).into(),
+                PendingEntry::Steering(StoredMessage::visible(Message::user_text("steer"))).into(),
+            ],
+            vec!["received".to_string().into()],
+        )
+        .unwrap();
+        let (pending, notifications) = CheckpointPendingInput::capture(&state).unwrap();
+        let mut pending_json = serde_json::to_value(&pending).unwrap();
+        let mut notifications_json = serde_json::to_value(&notifications).unwrap();
+        pending_json[0]["future"] = json!(true);
+        pending_json[1]["future"] = json!({ "kept": 1 });
+        notifications_json[0]["future"] = json!("received");
+
+        // Do
+        let pending: CheckpointPendingInput = serde_json::from_value(pending_json.clone()).unwrap();
+        let notifications: CheckpointNotifications =
+            serde_json::from_value(notifications_json.clone()).unwrap();
+        let restored = pending.restore(Vec::new(), notifications).unwrap();
+        let (captured, captured_notifications) =
+            CheckpointPendingInput::capture(&restored).unwrap();
+
+        // Assert
+        assert_eq!(
+            restored.entries()[1].unknown.get("future"),
+            Some(&json!({ "kept": 1 }))
+        );
+        assert_eq!(serde_json::to_value(&captured).unwrap(), pending_json);
+        assert_eq!(
+            serde_json::to_value(&captured_notifications).unwrap(),
+            notifications_json
+        );
+    }
+
     fn legacy_notifications(value: Value) -> CheckpointNotifications {
         serde_json::from_value(value).unwrap()
     }
 
     fn notification(id: &str) -> Notification {
         Notification {
+            unknown: Default::default(),
             id: id.to_string(),
             source: NotificationSource::AsyncTool {
+                unknown: Default::default(),
                 call_id: "call-1".to_string(),
                 status: AsyncToolNotificationStatus::Completed,
             },

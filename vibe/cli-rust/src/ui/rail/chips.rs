@@ -53,12 +53,13 @@ fn search(compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
     ("⌕", theme::muted_style(), rest)
 }
 
-/// `◷ loop in 4m` for the soonest loop, `◷ 4m` when compact; the list names them all.
+/// `◷ loop in 4m` for the soonest loop, `◷ 4m` when compact, `◷ loop paused` when every loop is; the list names them all.
 fn next_loop(app: &App, compact: bool) -> (&'static str, Style, Vec<Span<'static>>) {
-    let left = app.session.loops.first().map_or(0.0, |next| {
-        next.next_fire_at - crate::clock::unix_now_seconds()
-    });
-    let when = crate::loops::schedule::next_run(left);
+    let now = crate::clock::unix_now_seconds();
+    let when = app.session.loops.first().map_or_else(
+        || crate::loops::schedule::next_run(0.0),
+        |next| crate::loops::schedule::next(next, now),
+    );
     let mut rest = Vec::new();
     if !compact {
         rest.push(Span::styled("loop ", theme::muted_style()));

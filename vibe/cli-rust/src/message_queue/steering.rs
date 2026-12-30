@@ -138,7 +138,6 @@ pub(crate) fn settled(
 }
 
 /// Finalize the queued widgets only when their accepted steer enters history.
-/// The server also steers the queue head on its own into a turn that only waits.
 pub fn history_added(app: &mut App, client: &Arc<Client>, params: &serde_json::Value) -> bool {
     let entry = &params["entry"];
     if entry["type"] != "message" || entry["role"] != "user" || !is_steer(entry) {
@@ -147,29 +146,36 @@ pub fn history_added(app: &mut App, client: &Arc<Client>, params: &serde_json::V
     let Some(entry_id) = entry["id"].as_str() else {
         return false;
     };
-    let Some(item) = app.queue.items.first() else {
+    let Some(item) = app
+        .queue
+        .items
+        .iter()
+        .find(|item| item.server_message_id == entry_id)
+    else {
         return false;
     };
-    if item.server_message_id != entry_id {
-        return false;
-    }
     let server_message_id = item.server_message_id.clone();
-    let Some(steering) = app.queue.steering.as_deref() else {
-        // The server steered the head on its own, maybe before the enqueue
-        // answer named its queue id: settle it as a promotion.
-        if app.queue.replacement_in_flight(&server_message_id) {
-            app.queue.remember_consumed(server_message_id.clone());
-            super::events::retire_group(app, &server_message_id);
-        } else {
-            super::events::consume_group(app, client, &server_message_id, &[]);
-        }
-        return true;
-    };
-    if item.queue_item_id.as_deref() != Some(steering) {
-        return false;
+    let is_our_steer = app
+        .queue
+        .steering
+        .as_deref()
+        .is_some_and(|steering| item.queue_item_id.as_deref() == Some(steering));
+    if is_our_steer {
+        finish(app, client, &server_message_id);
+    } else {
+        settle_external_steer(app, client, &server_message_id);
     }
-    finish(app, client, &server_message_id);
     true
+}
+
+/// Settle a queued prompt steered by the server (e.g. into a waiting turn) or another client.
+fn settle_external_steer(app: &mut App, client: &Arc<Client>, server_message_id: &str) {
+    if app.queue.replacement_in_flight(server_message_id) {
+        app.queue.remember_consumed(server_message_id.to_owned());
+        super::events::retire_group(app, server_message_id);
+    } else {
+        super::events::consume_group(app, client, server_message_id, &[]);
+    }
 }
 
 /// Settle an uncertain steer from a session snapshot, then take its queue as the local one.
@@ -183,6 +189,25 @@ pub fn reconcile_snapshot(
         .collect();
     if let Some(queue_item_id) = app.queue.steering.clone() {
         settle_steer(app, client, state, &queue_item_id, &started);
+    }
+    let steered: Vec<&str> = (state.history.iter().flatten())
+        .filter(|entry| entry["role"] == "user" && is_steer(entry))
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    let steered_ids: Vec<String> = app
+        .queue
+        .items
+        .iter()
+        .filter(|item| steered.contains(&item.server_message_id.as_str()))
+        .map(|item| item.server_message_id.clone())
+        .fold(Vec::new(), |mut ids, id| {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            ids
+        });
+    for server_message_id in steered_ids {
+        settle_external_steer(app, client, &server_message_id);
     }
     if let Some(queue) = &state.turn_queue {
         super::snapshot::apply(app, client, queue, Some(&started));

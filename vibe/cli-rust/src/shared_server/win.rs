@@ -13,11 +13,13 @@ use windows_sys::Win32::Foundation::{
     LocalFree, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenStatistics, TokenUser, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenStatistics, TokenUser, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_STATISTICS, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -79,9 +81,18 @@ fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
     }
     // SAFETY: the call filled a TOKEN_USER at the start of the aligned buffer.
     let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+    // SAFETY: the SID points into `buffer`, alive here.
+    unsafe { sid_string(user.User.Sid) }
+}
+
+/// `sid` as text, such as `S-1-5-21-…-1001`.
+///
+/// # Safety
+/// `sid` points to a valid SID for the duration of the call.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = std::ptr::null_mut();
-    // SAFETY: the SID points into `buffer`, alive here; Windows allocates `text`.
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) } == 0 {
+    // SAFETY: the caller keeps `sid` valid; Windows allocates `text`.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a NUL-terminated string from LocalAlloc, freed right after the copy.
@@ -92,6 +103,36 @@ fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
         sid
     };
     Ok(sid)
+}
+
+/// The owner SID of the file at `path`. Every registration of the app-server registry is
+/// created with the user as its owner (`_win_security.owner_only_file_sddl`).
+pub fn file_owner_sid(path: &Path) -> io::Result<String> {
+    let name = wide(path.as_os_str());
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated and outlives the call; Windows allocates `descriptor`,
+    // which `owner` points into.
+    let error = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if error != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: `owner` points into `descriptor`, freed only after the copy.
+    let sid = unsafe { sid_string(owner) };
+    // SAFETY: allocated by the call above, and no longer used.
+    unsafe { LocalFree(descriptor.cast()) };
+    sid
 }
 
 /// This process's user SID, such as `S-1-5-21-…-1001`.

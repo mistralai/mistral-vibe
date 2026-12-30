@@ -21,7 +21,7 @@ pub(super) struct Walk<'a> {
 impl Walk<'_> {
     /// Vim's `cls()`: 0 for blanks and line ends, 1 for punctuation (or any non-blank with `big`), 2 for words.
     pub(super) fn cls(&self) -> u8 {
-        let class = units(self.input, self.at, right(self.input, self.at)).next();
+        let class = units(self.input, self.at, right(self.input, self.at), false).next();
         match class.map(|(_, class)| class) {
             None | Some(Class::Blank | Class::EmptyLine) => 0,
             Some(_) if self.big => 1,

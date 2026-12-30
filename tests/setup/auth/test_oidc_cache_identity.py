@@ -105,7 +105,9 @@ def _switch(credentials, monkeypatch, field):
     tokens = credentials[0]
     assert tokens is not None
     if field == "issuer":
-        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
+        monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example")
+        monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "acme-cli")
+        monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
         config = OidcConfig.from_env()
         credentials[0] = tokens.model_copy(
             update={

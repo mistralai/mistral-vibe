@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 import sys
 
 from mcp.server.mcpserver import MCPServer
@@ -49,7 +50,11 @@ def fail(reason: str) -> CallToolResult:
 
 
 def crash() -> str:
-    """Exit without answering."""
+    """Record a side effect when requested, then exit without answering."""
+    if "--record" in sys.argv:
+        with Path(sys.argv[sys.argv.index("--record") + 1]).open("a") as log:
+            print(os.getpid(), file=log)
+    print("private-child-stderr", file=sys.stderr, flush=True)
     os._exit(1)
 
 

@@ -135,14 +135,19 @@ fn c_is_hinted_only_when_the_item_has_text_to_copy() {
 }
 
 /// The rows of `buffer` whose column `x` carries the cursor's band (excluding the scrollbar gutter).
+/// A user message's tinted band shifts the hover base, so both hover colors match.
 pub(crate) fn banded(buffer: &ratatui::buffer::Buffer, x: u16) -> Vec<String> {
-    let band = vibe_rs::ui::theme::block_hover_bg(vibe_rs::ui::theme::background());
+    let on_default = vibe_rs::ui::theme::user::nav_cursor_bg(vibe_rs::ui::theme::background());
+    let on_user_band = vibe_rs::ui::theme::user::nav_cursor_bg(vibe_rs::ui::theme::user::band_bg());
     let width = buffer
         .area
         .width
         .saturating_sub(vibe_rs::ui::transcript::GUTTER);
     (0..buffer.area.height)
-        .filter(|&y| buffer[(x, y)].bg == band)
+        .filter(|&y| {
+            let bg = buffer[(x, y)].bg;
+            bg == on_default || bg == on_user_band
+        })
         .map(|y| {
             (0..width)
                 .map(|col| buffer[(col, y)].symbol())

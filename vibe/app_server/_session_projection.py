@@ -466,6 +466,38 @@ class ProjectedHistory:
     names the first entry's ID instead, which that route reads as a cursor."""
 
 
+def project_older_page(
+    snapshot: HarnessSessionSnapshot, cwd: str | None, params: SessionHistoryListParams
+) -> ProjectedHistory | None:
+    """Project a page around an entry-ID cursor, or leave the full window to the caller."""
+    cursor = params.cursor
+    if (
+        params.sort_direction != "backward"
+        or params.turn_id is not None
+        or cursor is None
+    ):
+        return None
+    entries = snapshot.state.history.entries
+    end = next(
+        (i for i, entry in enumerate(entries) if entry.get("id") == cursor), None
+    )
+    if end is None or end <= params.limit:
+        return None
+
+    # Keep the cursor itself and one visible entry before the page, so both
+    # directions have the same anchors as in the full projection. Raw entries
+    # may disappear or expand; only take the shortcut when the public page fits.
+    roots = display_roots_for(cwd, ())
+    history = [
+        entry
+        for raw in entries[end - params.limit - 1 : end + 1]
+        for entry in project_raw_history_entry(raw, roots, session_id=params.session_id)
+    ]
+    if not any(entry.id == cursor for entry in history[params.limit + 1 :]):
+        return None
+    return ProjectedHistory(entries=history, has_older=True)
+
+
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
     snapshot: HarnessSessionSnapshot,
     cwd: str | None,
@@ -1320,6 +1352,7 @@ def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
         interval_seconds=loop.interval_seconds,
         cron=loop.cron,
         next_fire_at=loop.next_fire_at,
+        paused=loop.paused,
     )
 
 
@@ -1755,6 +1788,7 @@ __all__ = [
     "metadata_bumped_at_ms",
     "metadata_pinned_at_ms",
     "paginate_listed_sessions",
+    "project_older_page",
     "project_scheduled_loop",
     "public_preview",
     "public_session",

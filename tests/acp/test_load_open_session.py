@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
+import shutil
 import socket
-from typing import Any
+from typing import Any, cast
+from unittest.mock import MagicMock
 
 from acp.agent.connection import AgentSideConnection
 import httpx
@@ -13,10 +16,18 @@ import pytest
 import pytest_asyncio
 import respx
 
+from tests.app_server.test_interrupted_session_listing import (
+    _pausable_stores,
+    _persist_sessions,
+)
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.mistral_responses import mistral_sse_payload
-from vibe.acp.agent import VibeAcpAgent
-from vibe.app_server.local import LocalHarnessHost
+from vibe.acp.agent import VibeAcpAgent, _paths_match
+from vibe.acp.session import AcpSession
+from vibe.app_server.client import AppServerConnectionClosed
+from vibe.app_server.host import AppServerHost
+from vibe.app_server.local import LocalHarnessHost, ResumeSessionIntent
+from vibe.app_server.session import AppServerSession
 
 _local_actions = pytest.importorskip("mistralai_vibe_local_harness.vibe._local_actions")
 
@@ -56,9 +67,21 @@ class _Editor:
         response = await self.call("session/new", {"cwd": str(cwd), "mcpServers": []})
         return response["result"]["sessionId"]
 
-    async def load_session(self, session_id: str, cwd: Path) -> Any:
+    async def load_session(self, session_id: str, cwd: Path | str) -> Any:
+        return await self.open_existing("session/load", session_id, cwd)
+
+    async def open_existing(self, method: str, session_id: str, cwd: Path | str) -> Any:
         return await self.call(
-            "session/load", {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []}
+            method, {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []}
+        )
+
+    async def close_session(self, session_id: str) -> Any:
+        return await self.call("session/close", {"sessionId": session_id})
+
+    async def resume_session(self, session_id: str, cwd: Path) -> Any:
+        return await self.call(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []},
         )
 
     async def prompt(self, session_id: str) -> asyncio.Future[Any]:
@@ -193,17 +216,284 @@ async def test_loading_a_session_mid_turn_replays_it_and_keeps_the_turn_running(
 
 
 @pytest.mark.asyncio
-async def test_loading_a_session_another_window_holds_says_so_without_reporting(
+async def test_loading_a_session_another_process_holds_names_its_pid_without_reporting(
     connect: Any, tmp_path: Path, sentry_events: list[dict[str, Any]]
 ) -> None:
     holder = await connect()
     session_id = await holder.new_session(tmp_path)
-    other_window = await connect()
+    other = await connect()
 
-    response = await other_window.load_session(session_id, tmp_path)
+    response = await other.load_session(session_id, tmp_path)
 
     assert response["error"]["code"] == -31011
+    assert response["error"]["data"]["process_id"] == os.getpid()
     assert response["error"]["message"] == (
-        "This session is open in another Vibe window. Close it there, then try again."
+        f"This session is open in another Vibe process (pid {os.getpid()}). "
+        "Close it there, or end that process, then try again."
     )
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+@pytest.mark.parametrize("close_first", [False, True], ids=["warm", "cold"])
+async def test_reopening_session_rejects_mismatched_cwd(
+    connect: Any,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    sentry_events: list[dict[str, Any]],
+    method: str,
+    close_first: bool,
+) -> None:
+    _answer_hi(respx_mock)
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    # Give workspace-b project config so its trust details differ from workspace-a.
+    (workspace_b / ".vibe").mkdir()
+    (workspace_b / ".vibe" / "config.toml").write_text("", encoding="utf-8")
+
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+    await asyncio.wait_for(await editor.prompt(session_id), timeout=10)
+    if close_first:
+        assert (await editor.close_session(session_id)).get("error") is None
+    editor.updates.clear()
+
+    rejected = await editor.open_existing(method, session_id, workspace_b)
+
+    assert "result" not in rejected
+    assert rejected["error"]["code"] == -32602
+    assert editor.replayed_messages() == []
+    assert sentry_events == []
+
+    # Warm session stays intact / cold open released its lease; workspace-a succeeds.
+    accepted = await editor.open_existing(method, session_id, workspace_a)
+
+    assert accepted.get("error") is None
+    assert accepted["result"]["_meta"]["workspace_trust"]["details"] is None
+    if method == "session/load":
+        assert editor.replayed_messages() == [
+            ("user_message_chunk", "hello"),
+            ("agent_message_chunk", "Hi."),
+        ]
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_cold_reopen_with_mismatched_cwd_fails_before_resuming(
+    connect: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sentry_events: list[dict[str, Any]],
+    method: str,
+) -> None:
+    # A cold resume settles a turn left running: a rejected open must not reach it.
+    _answer_hi(respx_mock)
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    resumes: list[str] = []
+    original_start = LocalHarnessHost.start
+
+    async def recording_start(self: LocalHarnessHost, options: Any) -> Any:
+        if isinstance(options.session, ResumeSessionIntent):
+            resumes.append(options.session.session_id)
+        return await original_start(self, options)
+
+    monkeypatch.setattr(LocalHarnessHost, "start", recording_start)
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+    await asyncio.wait_for(await editor.prompt(session_id), timeout=10)
+    assert (await editor.close_session(session_id)).get("error") is None
+
+    rejected = await editor.open_existing(method, session_id, workspace_b)
+
+    assert rejected["error"]["code"] == -32602
+    assert resumes == []
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_cold_reopen_falls_back_to_the_open_check_when_the_stored_read_fails(
+    connect: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sentry_events: list[dict[str, Any]],
+    method: str,
+) -> None:
+    _answer_hi(respx_mock)
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+
+    async def closed_read(*_args: Any, **_kwargs: Any) -> Any:
+        raise AppServerConnectionClosed
+
+    monkeypatch.setattr(AppServerHost, "read_session", closed_read)
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+    await asyncio.wait_for(await editor.prompt(session_id), timeout=10)
+    assert (await editor.close_session(session_id)).get("error") is None
+
+    rejected = await editor.open_existing(method, session_id, workspace_b)
+    accepted = await editor.open_existing(method, session_id, workspace_a)
+
+    assert rejected["error"]["code"] == -32602
+    assert accepted.get("error") is None
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_reusing_open_session_accepts_symlinked_equivalent_cwd(
+    connect: Any, tmp_path: Path, sentry_events: list[dict[str, Any]], method: str
+) -> None:
+    workspace_a = tmp_path / "workspace-a"
+    workspace_a.mkdir()
+    link_to_a = tmp_path / "link-to-a"
+    link_to_a.symlink_to(workspace_a, target_is_directory=True)
+
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+
+    response = await editor.open_existing(method, session_id, link_to_a)
+
+    assert response.get("error") is None
+    assert "modes" in response["result"]
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_reusing_open_session_rejects_empty_cwd(
+    connect: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sentry_events: list[dict[str, Any]],
+    method: str,
+) -> None:
+    workspace_a = tmp_path / "workspace-a"
+    workspace_a.mkdir()
+    monkeypatch.chdir(workspace_a)
+
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+
+    rejected = await editor.open_existing(method, session_id, "")
+
+    assert "result" not in rejected
+    assert rejected["error"]["code"] == -32602
+    assert sentry_events == []
+
+
+def test_acp_session_cwd_tracks_app_server_state_cwd(tmp_path: Path) -> None:
+    requested = tmp_path / "requested"
+    actual = tmp_path / "actual-worktree"
+    moved = tmp_path / "moved-worktree"
+
+    app_server = MagicMock(spec=AppServerSession)
+    app_server.state = MagicMock()
+    app_server.state.session = MagicMock()
+    app_server.state.session.cwd = str(actual)
+
+    session = AcpSession(
+        session_id="session-1",
+        app_server=app_server,
+        cwd=requested.resolve(),
+        commands=MagicMock(),
+    )
+    assert session.cwd == actual.resolve()
+
+    app_server.state.session.cwd = str(moved)
+    assert session.cwd == moved.resolve()
+
+
+def test_paths_match_prefers_samefile_and_exact_string_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+
+    monkeypatch.setattr(os.path, "samefile", lambda _a, _b: False)
+    assert not _paths_match(workspace, workspace)
+
+    def raise_not_found(_a: object, _b: object) -> bool:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(os.path, "samefile", raise_not_found)
+    upper = cast(Path, PureWindowsPath(r"C:\repo\Foo"))
+    lower = cast(Path, PureWindowsPath(r"C:\repo\foo"))
+    assert upper == lower
+    assert _paths_match(upper, upper)
+    assert not _paths_match(lower, upper)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_cold_acp_reopen_settles_a_turn_left_in_progress_by_a_crashed_process(
+    connect: Any,
+    config_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sentry_events: list[dict[str, Any]],
+    method: str,
+) -> None:
+    """A session whose previous process died mid-turn must settle the left turn
+    on cold ACP load/resume so subsequent prompts succeed immediately instead
+    of resurrecting the dead turn or failing with a turn conflict.
+    """
+    _answer_hi(respx_mock)
+    stores = _pausable_stores(monkeypatch)
+    _persist_sessions(config_dir, tmp_path)
+
+    first = await connect()
+    session_id = await first.new_session(tmp_path)
+    await asyncio.wait_for(await first.prompt(session_id), timeout=10)
+
+    original_complete = _local_actions.execute_completion
+    model_called, release_model = _hold_model_calls(monkeypatch)
+    in_flight = await first.prompt(session_id)
+    await asyncio.wait_for(model_called.wait(), timeout=10)
+
+    # Snapshot the persisted session store mid-turn without its active lease,
+    # matching the on-disk state left behind by a hard-killed process.
+    with stores:
+        shutil.copytree(tmp_path / "logs", tmp_path / "dead")
+    release_model.set()
+    await asyncio.wait_for(in_flight, timeout=10)
+
+    # Point a fresh ACP agent at the crashed snapshot and count every model call:
+    # if cold load/resume failed to interrupt the left turn, the resurrected
+    # turn would invoke the model before the client's follow-up prompt.
+    _persist_sessions(config_dir, tmp_path, "dead")
+    _answer_hi(respx_mock)
+    completion_calls = 0
+
+    async def counting_completion(*args: Any, **kwargs: Any) -> Any:
+        nonlocal completion_calls
+        completion_calls += 1
+        return await original_complete(*args, **kwargs)
+
+    monkeypatch.setattr(_local_actions, "execute_completion", counting_completion)
+    second = await connect()
+    reopen = (
+        await second.load_session(session_id, tmp_path)
+        if method == "session/load"
+        else await second.resume_session(session_id, tmp_path)
+    )
+    assert reopen.get("error") is None
+
+    follow_up = await asyncio.wait_for(await second.prompt(session_id), timeout=10)
+    assert follow_up.get("error") is None
+    assert follow_up["result"]["stopReason"] == "end_turn"
+    assert completion_calls == 1
     assert sentry_events == []

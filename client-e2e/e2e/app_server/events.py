@@ -427,10 +427,23 @@ def runtime_updated(
     )
 
 
-def reasoning(text: str, *, generation_status: str = "completed") -> AppServerEvent:
+def reasoning(
+    text: str, *, generation_status: str = "completed", entry_id: str | None = None
+) -> AppServerEvent:
     return _added(
-        _entry("reasoning", generation_status=generation_status, text=text, summary=[])
+        _entry(
+            "reasoning",
+            entry_id=entry_id,
+            generation_status=generation_status,
+            text=text,
+            summary=[],
+        )
     )
+
+
+def reasoning_delta(entry_id: str, text: str) -> AppServerEvent:
+    """Append one streaming reasoning delta without completing its entry."""
+    return _updated(entry_id, [{"op": "append", "path": "/text", "value": text}])
 
 
 def _bash_detail(command: str, suffix: str = "") -> dict[str, Any]:
@@ -1284,6 +1297,23 @@ def ask_user_question_answered(
                         "result": {"answers": answers, "cancelled": False},
                     },
                 },
+            },
+            {"op": "replace", "path": "/generationStatus", "value": "completed"},
+        ],
+    )
+
+
+def ask_user_question_cancelled(
+    *, callback_id: str = "callback-ask_user_question", reason: str = "Turn interrupted"
+) -> AppServerEvent:
+    """Move the callback history entry to `cancelled`, as the server does when its turn is interrupted."""
+    return _updated(
+        callback_id,
+        [
+            {
+                "op": "replace",
+                "path": "/state",
+                "value": {"status": "cancelled", "reason": reason},
             },
             {"op": "replace", "path": "/generationStatus", "value": "completed"},
         ],

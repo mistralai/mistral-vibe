@@ -51,6 +51,7 @@ from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import McpAppToolResult, ProtocolErrorCode
 from vibe.core.tools.base import BaseToolConfig
 from vibe.core.tools.models import ToolPermission
+from vibe.core.utils.matching import harness_mcp_server_prefix, namespace_excluded
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import (
@@ -319,7 +320,11 @@ class LocalMCPTools:
                 UNKNOWN_SERVER,
                 f"No local MCP server named {params.server!r}",
             )
-        if server.disabled:
+        if server.disabled or namespace_excluded(
+            harness_mcp_server_prefix(server.name),
+            config.enabled_tools,
+            config.disabled_tools,
+        ):
             raise _server_disabled(params.server)
         if tool_approval(config, params.server, params.tool) is None:
             raise _refusal(
@@ -349,7 +354,9 @@ class LocalMCPTools:
                     arguments=params.arguments,
                 )
             except MCPRuntimeFailure as exc:
-                raise _call_failure(params, exc) from exc
+                raise _call_failure(
+                    params, exc, stdio=server.transport == "stdio"
+                ) from exc
         try:
             return LocalMCPToolsCallResponse(result=mcp_app_tool_result(result))
         except StructuredContentNotObjectError as exc:
@@ -410,7 +417,13 @@ class LocalMCPTools:
         )
         return LocalMCPServersListResponse(
             enabled=True,
-            servers=project_local_mcp_servers(servers, snapshot, waited=params.wait),
+            servers=project_local_mcp_servers(
+                servers,
+                snapshot,
+                waited=params.wait,
+                enabled_tools=config.enabled_tools,
+                disabled_tools=config.disabled_tools,
+            ),
         )
 
     async def aclose(self) -> None:
@@ -721,24 +734,32 @@ def _shutting_down() -> RequestFailure:
 
 
 def _call_failure(
-    params: LocalMCPToolsCallParams, exc: MCPRuntimeFailure
+    params: LocalMCPToolsCallParams, exc: MCPRuntimeFailure, *, stdio: bool
 ) -> RequestFailure:
-    """A failed call as the caller sees it: the runtime's text can name a
-    command, a path or a URL, so it is logged here and the caller gets the
-    code only.
+    """The failure code is safe to report; a chained exception may include
+    the command, URL or payload.
     """
     if exc.code == _RUNTIME_CLOSED:
         return _shutting_down()
     logger.warning(
-        "A local MCP tool call failed",
+        "A local MCP tool call failed (%s)",
+        exc.code,
         extra={"server": params.server, "tool": params.tool, "code": exc.code},
-        exc_info=exc,
+        exc_info=None if stdio else exc,
     )
     if exc.code == "mcp_authorization_required":
         return _refusal(
             ProtocolErrorCode.UNAUTHORIZED,
             AUTHORIZATION_REQUIRED,
             f"The MCP server {params.server!r} needs the user to sign in",
+        )
+    if stdio and exc.before_call_step is not None:
+        # Only a call known not to have reached the process can be refused:
+        # a refusal tells the caller that the tool did not run.
+        return RequestFailure(
+            ProtocolErrorCode.CONFLICT,
+            f"The MCP server {params.server!r} could not take the call ({exc.code})",
+            {"code": SERVER_UNAVAILABLE, "mcpCode": exc.code},
         )
     return RequestFailure(
         ProtocolErrorCode.INTERNAL_ERROR,

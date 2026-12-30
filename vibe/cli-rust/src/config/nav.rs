@@ -23,7 +23,8 @@ pub(super) fn step(app: &mut App, down: bool) {
 pub(super) fn page(app: &mut App, down: bool) {
     if groups::pane(app) == Pane::Settings {
         let count = super::filtered(app).len();
-        app.config_screen.list.page(down, count, 10);
+        let page = app.config_screen.list_rows.clamp(1, 10);
+        app.config_screen.list.page(down, count, page);
     }
 }
 

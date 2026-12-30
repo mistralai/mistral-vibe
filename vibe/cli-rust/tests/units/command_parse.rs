@@ -4,6 +4,36 @@ use vibe_rs::commands::{argument_hint, is_side_channel, parse, waits_for_jobs};
 use vibe_rs::input_modes::{classify, ClassifiedInput};
 
 #[test]
+fn sandbox_follows_the_runtime_flag_in_completion_help_and_tips() {
+    use serde_json::json;
+    use vibe_rs::commands::{builtin, entries, Feature};
+    use vibe_rs::user_hints::{catalog, context};
+
+    let mut app = vibe_rs::app::App::default();
+    for (config, enabled) in [
+        (json!({"experimentalEnableSandbox": false}), false),
+        (json!({"experimentalEnableSandbox": true}), true),
+        (json!({}), false),
+    ] {
+        let runtime = json!({"runtime": {"config": config}});
+        vibe_rs::event_handler::apply_runtime_value(&mut app, &runtime);
+        let on = |feature: Feature| feature.is_on(&app);
+        assert_eq!(
+            entries(&[], on).iter().any(|e| e.label == "/sandbox"),
+            enabled
+        );
+        assert_eq!(
+            builtin(on)
+                .iter()
+                .any(|(label, _)| label.contains("/sandbox")),
+            enabled
+        );
+        let tips = catalog::eligible(context(&app));
+        assert_eq!(tips.iter().any(|tip| tip.contains("`/sandbox`")), enabled);
+    }
+}
+
+#[test]
 fn aliases_resolve_to_their_canonical_command() {
     for (input, canonical) in [
         ("/help", "/help"),
@@ -100,6 +130,7 @@ fn commands_a_turn_never_reads_run_while_busy_and_the_others_wait_for_idle() {
     }
     for command in [
         "/config",
+        "/sandbox",
         "/resume",
         "/clear",
         "/compact",

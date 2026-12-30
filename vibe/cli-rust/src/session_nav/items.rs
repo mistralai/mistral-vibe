@@ -50,11 +50,11 @@ pub struct Item {
 /// Rows a group's opening adds above its first member: the gap row and the header row.
 const OPENING: u16 = 2;
 
-/// The rule closing a prompt, under its text.
+/// The blank row closing a prompt, under its band.
 const SEPARATOR: u16 = 1;
 
-/// Whether a prompt, its local echo included, paints the rule closing it: not before another prompt, and a plain one not when steered.
-fn closes_with_rule(entry: &TranscriptEntry<'_>) -> bool {
+/// Whether a prompt, its local echo included, paints the blank row closing it: not before another prompt, and a plain one not when steered.
+fn closes_with_separator(entry: &TranscriptEntry<'_>) -> bool {
     let HistoryEntry::Message(message) = entry.entry else {
         return false;
     };
@@ -186,7 +186,7 @@ pub fn list(
             continue;
         };
         // A prompt's band stops above the separator closing it, where it paints one.
-        let bottom = match closes_with_rule(&entry) {
+        let bottom = match closes_with_separator(&entry) {
             true => bottom.saturating_sub(SEPARATOR).max(top.saturating_add(1)),
             false => bottom,
         };

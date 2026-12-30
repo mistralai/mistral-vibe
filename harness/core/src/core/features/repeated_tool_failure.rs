@@ -18,14 +18,13 @@
 //! The count comes from the model context and the active turn's program calls, so a checkpoint
 //! restore keeps it. The turn keeps only the program calls the newest count read.
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::features::large_output::same_for_the_model;
 use crate::core::model_context::ModelContext;
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{
-    AssistantPart, AssistantSemanticPart, Message, ToolArguments, ToolOutcome,
+    AssistantPart, AssistantSemanticPart, Message, ToolArguments, ToolOutcome, UnknownFields,
 };
 
 /// The Turn's output when Core stops it.
@@ -33,37 +32,53 @@ pub(crate) const STOP_MESSAGE: &str = "Stopped this turn because the same tool c
 
 pub(crate) const PROGRAM_STOPPED: &str = "RepeatedToolFailure";
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// The fields a newer build wrote beside a known one are kept in `unknown`, and a checkpoint
+/// writes them back; the checkpoint form lives in `checkpoint::v1::program_calls`.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProgramFailure {
     pub(crate) tool: String,
     pub(crate) arguments: Value,
     pub(crate) error: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) content: Vec<ContentBlock>,
+    pub(crate) unknown: UnknownFields,
+}
+
+impl ProgramFailure {
+    /// The same failure as the model reads it. The fields a newer build wrote are not part of the
+    /// call, so a saved failure that carries them still matches this build's read of it.
+    fn same_for_the_model(&self, other: &Self) -> bool {
+        self.tool == other.tool
+            && self.arguments == other.arguments
+            && self.error == other.error
+            && self.content.len() == other.content.len()
+            && self
+                .content
+                .iter()
+                .zip(other.content.iter())
+                .all(|(a, b)| same_for_the_model(a, b))
+    }
 }
 
 pub(crate) enum ProgramCall {
     Succeeded,
-    Failed(ProgramFailure),
+    Failed(Box<ProgramFailure>),
 }
 
 /// The newest failing calls of one `run_typescript` program.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ProgramCalls {
     pub(crate) call_id: String,
     pub(crate) failing: FailingCalls,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) stopped: bool,
+    pub(crate) unknown: UnknownFields,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FailingCalls {
     pub(crate) failure: ProgramFailure,
     pub(crate) count: u32,
     pub(crate) every_call: bool,
+    pub(crate) unknown: UnknownFields,
 }
 
 impl ProgramCalls {
@@ -74,14 +89,17 @@ impl ProgramCalls {
         for call in calls {
             failing = match (call, failing) {
                 (ProgramCall::Succeeded, _) => None,
-                (ProgramCall::Failed(failure), Some(mut run)) if run.failure == failure => {
+                (ProgramCall::Failed(failure), Some(mut run))
+                    if run.failure.same_for_the_model(&failure) =>
+                {
                     run.count = run.count.saturating_add(1);
                     Some(run)
                 }
                 (ProgramCall::Failed(failure), _) => Some(FailingCalls {
-                    failure,
+                    failure: *failure,
                     count: 1,
                     every_call: !made_calls,
+                    unknown: UnknownFields::new(),
                 }),
             };
             made_calls = true;
@@ -90,6 +108,7 @@ impl ProgramCalls {
             call_id: call_id.to_string(),
             failing,
             stopped: false,
+            unknown: UnknownFields::new(),
         })
     }
 }
@@ -127,7 +146,7 @@ impl Failure<'_> {
                         .zip(other_content.iter())
                         .all(|(a, b)| same_for_the_model(a, b))
             }
-            (Self::Program(a), Self::Program(b)) => a == b,
+            (Self::Program(a), Self::Program(b)) => a.same_for_the_model(b),
             _ => false,
         }
     }
@@ -217,7 +236,7 @@ impl<'a> ProgramLimit<'a> {
                 return count >= self.limit;
             }
             match sibling {
-                Some(sibling) if sibling.failing.failure == failing.failure => {
+                Some(sibling) if sibling.failing.failure.same_for_the_model(&failing.failure) => {
                     count = count.saturating_add(sibling.failing.count);
                     every_call = sibling.failing.every_call;
                 }
@@ -277,7 +296,7 @@ fn newest_run<'a>(
                 *outcome,
                 content.as_slice(),
             )),
-            Message::Assistant { content } if !results.is_empty() => {
+            Message::Assistant { content, .. } if !results.is_empty() => {
                 // The results of this reply's calls, newest first.
                 for (call_id, tool_name, outcome, result) in results.drain(..) {
                     if let Some(program) = stored_calls(programs, call_id) {
@@ -333,6 +352,7 @@ mod tests {
 
     use super::*;
     use crate::core::features::large_output::{Policy, ResultDisposition, evaluate_result};
+    use crate::core::wire::content::CheckpointContentBlock;
     use crate::core::wire::message::StoredMessage;
     use crate::core::wire::tool::{ProtocolError, ToolResult};
 
@@ -381,9 +401,11 @@ mod tests {
             let content = large_failure(&call_id, output, saved.then_some(path.as_str()));
             messages.push(Message::assistant(vec![AssistantPart::Semantic(
                 AssistantSemanticPart::ToolCall {
+                    unknown: Default::default(),
                     id: call_id.clone(),
                     name: "bash".to_string(),
                     arguments: ToolArguments::Json {
+                        unknown: Default::default(),
                         raw: r#"{"command":"pytest"}"#.to_string(),
                         value: json!({"command": "pytest"}),
                     },
@@ -431,5 +453,85 @@ mod tests {
             // Assert
             assert_eq!(reached, expected, "{case}");
         }
+    }
+
+    /// *Prepare*: One program's two failing calls are the same call and read the same way, but
+    /// the first was saved with fields a newer build wrote, on the failure and on its content.
+    /// *Do*: Count the program's failures.
+    /// *Assert*: The two count as one failure repeated: the fields a build does not read are not
+    /// part of the call.
+    #[test]
+    fn a_failure_with_fields_a_newer_build_wrote_counts_as_the_same_call() {
+        // Prepare
+        let newer_content = serde_json::from_value::<CheckpointContentBlock>(json!({
+            "type": "text",
+            "text": "boom",
+            "saved_by_newer_build": 1,
+        }))
+        .unwrap()
+        .into_block();
+        let mut newer_failure = UnknownFields::new();
+        newer_failure.insert("saved_by_newer_build".to_string(), json!(2));
+        let failure = |content: ContentBlock, unknown: UnknownFields| {
+            ProgramCall::Failed(Box::new(ProgramFailure {
+                tool: "bash".to_string(),
+                arguments: json!({"command": "pytest"}),
+                error: json!({"code": "command_failed"}),
+                content: vec![content],
+                unknown,
+            }))
+        };
+
+        // Do
+        let calls = ProgramCalls::new(
+            "program",
+            [
+                failure(newer_content, newer_failure),
+                failure(ContentBlock::text("boom"), UnknownFields::new()),
+            ],
+        );
+
+        // Assert
+        assert_eq!(calls.map(|calls| calls.failing.count), Some(2));
+    }
+
+    /// *Prepare*: A program's fresh call failed twice, and an earlier sibling call failed once with
+    /// the same failure as the model reads it, but the sibling was saved with a field a newer build
+    /// wrote on its failure.
+    /// *Do*: Check the limit of three for the fresh call.
+    /// *Assert*: The sibling counts as the same failure, so the limit is reached.
+    #[test]
+    fn a_saved_sibling_with_fields_a_newer_build_wrote_counts_toward_the_limit() {
+        // Prepare
+        let failure = |unknown: UnknownFields| ProgramFailure {
+            tool: "bash".to_string(),
+            arguments: json!({"command": "pytest"}),
+            error: json!({"code": "command_failed"}),
+            content: vec![ContentBlock::text("boom")],
+            unknown,
+        };
+        let mut newer_failure = UnknownFields::new();
+        newer_failure.insert("saved_by_newer_build".to_string(), json!(2));
+        let calls = |call_id: &str, failure: ProgramFailure, count: u32| ProgramCalls {
+            call_id: call_id.to_string(),
+            failing: FailingCalls {
+                failure,
+                count,
+                every_call: true,
+                unknown: UnknownFields::new(),
+            },
+            stopped: false,
+            unknown: UnknownFields::new(),
+        };
+        let fresh = calls("program", failure(UnknownFields::new()), 2);
+        let sibling = calls("sibling", failure(newer_failure), 1);
+        let context = ModelContext::new(Vec::new());
+
+        // Do
+        let reached =
+            ProgramLimit::new(&context, &[], LIMIT).reached(Some(&fresh), &[Some(sibling)]);
+
+        // Assert
+        assert!(reached);
     }
 }

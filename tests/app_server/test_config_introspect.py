@@ -764,6 +764,8 @@ def test_the_sandbox_settings_show_once_the_flag_is_on() -> None:
 
     sandbox = effective.config["sandbox"]
     assert SANDBOX_KEYS <= wires.keys()
+    assert wires["sandbox"].group == "Permissions"
+    assert wires["sandbox"].path == "/sandbox"
     assert wires["sandbox"].description.startswith("Experimental:")
     assert isinstance(sandbox, dict)
     assert sandbox["enabled"] is True

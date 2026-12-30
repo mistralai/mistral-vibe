@@ -21,7 +21,7 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         .map(|scheduled| {
             let next = match app.loops.deleting.as_deref() == Some(scheduled.id.as_str()) {
                 true => DELETING.to_owned(),
-                false => schedule::next_run(scheduled.next_fire_at - now),
+                false => schedule::next(scheduled, now),
             };
             [
                 schedule::title(scheduled).to_owned(),

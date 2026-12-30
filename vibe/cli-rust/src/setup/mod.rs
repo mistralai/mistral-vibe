@@ -92,7 +92,10 @@ pub async fn onboarding_round(run: EventLoop, provider: Option<String>) -> Resul
         // Shared: it stays up for its other clients; the wizard and this session use a private child.
         Some(ServerHandle::Shared) | None => {}
     }
-    let (client, child, notifications, crash_rx) = match Client::spawn(run.launch.clone()).await {
+    run.app.session.server_mode = run.app.session.server_mode.after_onboarding();
+    let spawned =
+        crate::shared_server::spawn_private(run.launch.clone(), &run.app.session.server_mode).await;
+    let (client, child, notifications, crash_rx) = match spawned {
         Ok(spawned) => spawned,
         Err(error) => {
             let error = error.context("respawn app-server");

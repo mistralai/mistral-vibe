@@ -16,5 +16,5 @@ handshake = {
 _SHIFT_DOWN = "\x1b[1;2B"
 
 timeline: Timeline = [resize(20, 120), "/config\r", *[_SHIFT_DOWN] * 6]
-screen_excludes = ("Default value",)
-screen_contains = ("scroll details",)
+screen_excludes = ("Default value", "scroll details")
+screen_contains = ("Sentence",)

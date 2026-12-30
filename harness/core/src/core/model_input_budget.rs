@@ -49,7 +49,7 @@ pub(crate) fn model_input_message_bytes(
 /// the image file size cannot influence the estimate. Any other block has its
 /// model-hidden fields stripped and returns `None`.
 fn budget_block(block: &mut ContentBlock, image_cost: ImageCostRule) -> Option<u64> {
-    if matches!(block, ContentBlock::Image(_)) {
+    if matches!(block.block(), rmcp::model::ContentBlock::Image(_)) {
         return Some(image_cost.image_tokens());
     }
     strip_model_hidden_content_fields(block);
@@ -61,10 +61,10 @@ fn budget_block(block: &mut ContentBlock, image_cost: ImageCostRule) -> Option<u
 fn budget_message(message: &mut Message, image_cost: ImageCostRule) -> u64 {
     let mut image_tokens = 0u64;
     match message {
-        Message::System { content } | Message::User { content, .. } => {
+        Message::System { content, .. } | Message::User { content, .. } => {
             budget_contents(content, image_cost, &mut image_tokens);
         }
-        Message::Assistant { content } => content.retain_mut(|part| match part {
+        Message::Assistant { content, .. } => content.retain_mut(|part| match part {
             AssistantPart::Content(block) => {
                 keep_budgeted_block(block, image_cost, &mut image_tokens)
             }

@@ -175,7 +175,7 @@
             </g>
         
     <g transform="translate(9, 41)" clip-path="url(#vibe-clip-terminal)">
-    <rect fill="#7f7f7f" x="317.2" y="953.1" width="12.2" height="24.65" shape-rendering="crispEdges" />
+    <rect fill="#000000" x="0" y="294.3" width="24.4" height="24.65" shape-rendering="crispEdges" /><rect fill="#000000" x="24.4" y="294.3" width="195.2" height="24.65" shape-rendering="crispEdges" /><rect fill="#000000" x="219.6" y="294.3" width="122" height="24.65" shape-rendering="crispEdges" /><rect fill="#7f7f7f" x="317.2" y="953.1" width="12.2" height="24.65" shape-rendering="crispEdges" />
     <g class="vibe-matrix">
     <text class="vibe-r1" x="1464" y="20" textLength="12.2" clip-path="url(#vibe-line-0)">
 </text><text class="vibe-r1" x="1464" y="44.4" textLength="12.2" clip-path="url(#vibe-line-1)">
@@ -190,7 +190,7 @@
 </text><text class="vibe-r1" x="1464" y="264" textLength="12.2" clip-path="url(#vibe-line-10)">
 </text><text class="vibe-r1" x="1464" y="288.4" textLength="12.2" clip-path="url(#vibe-line-11)">
 </text><text class="vibe-r2" x="0 12.2" y="312.8" clip-path="url(#vibe-line-12)" style="font-variant-ligatures:none;font-kerning:none">&gt; </text><text class="vibe-r4" x="24.4 36.6 48.8 61 73.2 85.4 97.6 109.8 122 134.2 146.4 158.6 170.8 183 195.2 207.4" y="312.8" clip-path="url(#vibe-line-12)" style="font-variant-ligatures:none;font-kerning:none">start a subagent</text><text class="vibe-r1" x="1464" y="312.8" textLength="12.2" clip-path="url(#vibe-line-12)">
-</text><text class="vibe-r5" x="0 12.2 24.4 36.6 48.8 61 73.2 85.4 97.6 109.8 122 134.2 146.4 158.6 170.8 183 195.2 207.4 219.6 231.8 244 256.2 268.4 280.6 292.8 305 317.2 329.4" y="337.2" clip-path="url(#vibe-line-13)" style="font-variant-ligatures:none;font-kerning:none">────────────────────────────</text><text class="vibe-r1" x="1464" y="337.2" textLength="12.2" clip-path="url(#vibe-line-13)">
+</text><text class="vibe-r1" x="1464" y="337.2" textLength="12.2" clip-path="url(#vibe-line-13)">
 </text><text class="vibe-r1" x="1464" y="361.6" textLength="12.2" clip-path="url(#vibe-line-14)">
 </text><text class="vibe-r1" x="1464" y="386" textLength="12.2" clip-path="url(#vibe-line-15)">
 </text><text class="vibe-r1" x="1464" y="410.4" textLength="12.2" clip-path="url(#vibe-line-16)">

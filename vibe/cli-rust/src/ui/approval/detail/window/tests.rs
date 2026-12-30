@@ -50,7 +50,7 @@ fn keeps_every_folded_row_within_the_width() {
 fn verbatim_header_wrap_preserves_every_space_across_wrap_boundaries() {
     let text = "Resolved path: \"/tmp/a   b \"";
     let mut builder = Builder::new(0, 100, None);
-    push_header_verbatim_wrapped(&mut builder, text, 10, Style::default());
+    push_header_verbatim_wrapped(&mut builder, text, 10, Style::default(), None);
     let rows: Vec<String> = builder
         .finish()
         .lines
@@ -66,4 +66,26 @@ fn verbatim_header_wrap_preserves_every_space_across_wrap_boundaries() {
     assert!(rows
         .iter()
         .all(|row| UnicodeWidthStr::width(row.as_str()) <= 10));
+}
+
+#[test]
+fn cached_window_skips_offscreen_blocks_and_remeasures_after_rewrap() {
+    let mut items = (0..150).map(|n| format!("path-{n:03}")).collect::<Vec<_>>();
+    let mut offsets = Vec::new();
+    for width in [5, 12] {
+        let mut full = Builder::unbounded();
+        full.indexed(&mut items, &mut offsets, |rows, path| {
+            push_wrapped(rows, path, width, Style::default());
+        });
+        let full = full.finish();
+        let start = full.total - 7;
+        let mut window = Builder::new(start, 7, Some(full.total));
+        let mut visits = 0;
+        window.indexed(&mut items, &mut offsets, |rows, path| {
+            visits += 1;
+            push_wrapped(rows, path, width, Style::default());
+        });
+        assert!(visits < 64);
+        assert_eq!(window.finish().lines, full.lines[start..]);
+    }
 }

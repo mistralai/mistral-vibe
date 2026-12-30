@@ -29,7 +29,7 @@ fn config(display_name: &str, thinking: &str, extra: Value) -> StartupConfig {
 
 fn text(banner: &Banner, config: &StartupConfig) -> Vec<String> {
     banner
-        .view(config, None, 120)
+        .view(config, None, false, 120)
         .lines()
         .iter()
         .map(|line| {
@@ -58,7 +58,7 @@ fn the_model_label_shows_the_display_name_and_thinking_level() {
 fn a_given_model_replaces_the_session_s_in_the_banner() {
     let config = config("Medium", "high", json!({}));
     let lines: Vec<String> = Banner::default()
-        .view(&config, Some("deepseek[off]"), 120)
+        .view(&config, Some("deepseek[off]"), false, 120)
         .lines()
         .iter()
         .map(|line| {
@@ -78,6 +78,21 @@ fn a_given_model_replaces_the_session_s_in_the_banner() {
         !lines.iter().any(|line| line.contains("Medium")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn an_unknown_model_shows_a_placeholder_only_while_starting() {
+    let config = StartupConfig::default();
+    let model_line = |starting| {
+        let lines = Banner::default().view(&config, None, starting, 120);
+        let row = &lines.lines()[2];
+        let span = row.spans.last().unwrap().clone();
+        (span.content.into_owned(), span.style)
+    };
+    let (text, style) = model_line(true);
+    assert_eq!(text, "Loading model\u{2026}");
+    assert_eq!(style, vibe_rs::ui::theme::muted_style());
+    assert!(!model_line(false).0.contains("Loading"));
 }
 
 #[test]
@@ -138,7 +153,7 @@ fn every_cat_keeps_the_text_at_column_14() {
 #[test]
 fn the_cat_uses_the_banner_text_color() {
     let config = config("Medium", "off", json!({}));
-    let lines = Banner::default().view(&config, None, 120);
+    let lines = Banner::default().view(&config, None, false, 120);
     let row = &lines.lines()[1];
     assert_eq!(
         row.spans[0].style.fg,

@@ -45,7 +45,7 @@ pub fn apply_startup_event(
             }
         }
         StartupEvent::Config(config) => {
-            show_startup_config(app, *config);
+            show_startup_config(app, config.settings_only());
             show_dangerous_directory_warning(app);
         }
         StartupEvent::Ready(ready) => apply_ready(app, client, config_tx, *ready),
@@ -191,10 +191,9 @@ fn apply_ready(
         absorbed,
     } = ready;
     observability::level::set_config_log_level(config.log_level.as_deref());
-    observability::sentry::apply_ready_gate(
-        config.crash_reports_enabled,
-        [("entrypoint".to_owned(), "vibe-rs".to_owned())].into(),
-    );
+    let mut tags = app.session.server_mode.tags();
+    tags.insert("entrypoint".to_owned(), "vibe-rs".to_owned());
+    observability::sentry::apply_ready_gate(config.crash_reports_enabled, tags);
     let state = match serde_json::from_value::<crate::server::PublicSessionState>(state) {
         Ok(state) => state,
         Err(error) => {
@@ -210,6 +209,7 @@ fn apply_ready(
     app.terminal_notifier.set_default_title(title);
     app.subagents.status_list_enabled = startup::read_show_subagent_status_list(&runtime);
     app.artifacts_modal.enabled = startup::read_pr_monitoring(&runtime);
+    app.config_screen.sandbox_available = startup::read_sandbox_available(&runtime);
     app.view.sticky_prompt_enabled = startup::read_enable_sticky_prompt(&runtime);
     app.user_hints
         .set_enabled(startup::read_enable_user_hints(&runtime));
@@ -335,6 +335,8 @@ fn record_startup(app: &mut App, attach: &startup::Attach, is_cold_start: bool) 
         "is_cold_start": is_cold_start,
         "mouse_capture": app.session.startup_config.enable_mouse_capture,
         "vim_keybindings": app.vim.enabled,
+        "app_server_mode": app.session.server_mode.name(),
+        "app_server_reason": app.session.server_mode.reason(),
         "environment": crate::telemetry::environment::properties(),
     }));
     app.session.startup_telemetry = Some(properties);
@@ -384,6 +386,7 @@ pub fn apply_runtime_value(app: &mut App, runtime: &Value) {
     crate::terminal_notifier::configure(app, runtime);
     app.subagents.status_list_enabled = startup::read_show_subagent_status_list(runtime);
     app.artifacts_modal.enabled = startup::read_pr_monitoring(runtime);
+    app.config_screen.sandbox_available = startup::read_sandbox_available(runtime);
     app.view.sticky_prompt_enabled = startup::read_enable_sticky_prompt(runtime);
     app.user_hints
         .set_enabled(startup::read_enable_user_hints(runtime));
@@ -515,7 +518,7 @@ fn updated_entry_raw(app: &App, params: &EntryParams) -> Option<Value> {
 }
 
 fn sync_loading_label(app: &mut App, params: &EntryParams) {
-    if !matches!(app.session.status, Status::Generating { .. }) {
+    if !matches!(app.session.status, Status::Generating { .. }) || beside_turn(app, params) {
         return;
     }
     let entry = &params.entry;
@@ -563,6 +566,13 @@ fn sync_loading_label(app: &mut App, params: &EntryParams) {
     }
 }
 
+/// A turnless effect is a `!` command run beside the turn: it leaves the turn's label alone.
+fn beside_turn(app: &App, params: &EntryParams) -> bool {
+    let id = params.entry_id.as_deref().or(params.entry.id.as_deref());
+    id.and_then(|id| app.view.transcript.entry_raw(id))
+        .is_some_and(|raw| raw["type"] == "effect" && raw["turnId"].is_null())
+}
+
 /// Any other row (a settled call, a steer, a reply) shows a running call's `statusText`, else the default.
 fn restore_loading_label(app: &mut App) {
     let label = (app.session.active_turn_id.as_deref())
@@ -596,6 +606,7 @@ pub fn adopt_active_turn(app: &mut App, state: &crate::server::PublicSessionStat
     let since = crate::clock::now();
     app.set_status(Status::Generating { since });
     app.restart_loading();
+    crate::turn_tokens::start(app, true);
     if let Some(label) = action_required {
         app.view.loading.begin_action_required(&label);
     }
@@ -674,9 +685,35 @@ fn is_session_event(event: &Notification) -> bool {
 
 /// Apply one notification, or return `false` when the event loop must retain it.
 pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notification) -> bool {
+    apply(app, client, event, true)
+}
+
+/// Apply a notification the resync or startup gate held after it was received, once its read
+/// answered. A child stop is not applied to questions again: on receipt it closed those asked
+/// before it, and one asked since is newer.
+pub(crate) fn apply_held_notification(
+    app: &mut App,
+    client: &Arc<Client>,
+    event: &Notification,
+) -> bool {
+    apply(app, client, event, false)
+}
+
+/// Apply `event`, `received` now rather than replayed from the resync or startup gate.
+fn apply(app: &mut App, client: &Arc<Client>, event: &Notification, received: bool) -> bool {
     if event.method == notification::CONNECTION_RESYNC {
         crate::resync::on_resync(app, client);
         return true;
+    }
+    question_app::note_event(app, &event.params);
+    if matches!(
+        event.method.as_str(),
+        notification::HISTORY_ENTRY_ADDED | notification::HISTORY_ENTRY_UPDATED
+    ) {
+        question_app::on_history_entry_updated(app, event.params.get("entry"), &event.params);
+    }
+    if received && event.method == notification::CHILD_SESSION_UPDATED {
+        question_app::on_child_session_updated(app, &event.params);
     }
     if crate::resync::intercept(app, client, event) {
         return true;
@@ -777,6 +814,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             sync_loading_label(app, &params);
             turn_summary::track_narrator_added(app, &event.params, entry);
             if let Some(entry) = event.params.get("entry") {
+                crate::turn_tokens::on_added(app, entry);
                 approval::on_history_entry_updated(app, Some(entry), &event.params);
                 subagents::remember_parent_instruction_from_entry(app, entry);
             }
@@ -792,6 +830,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             record_todos(app, entry.as_ref());
             sync_loading_label(app, &params);
             turn_summary::track_narrator_updated(app, &event.params);
+            crate::turn_tokens::on_patch(app, &event.params);
             if let Some(entry) = entry {
                 subagents::remember_parent_instruction_from_entry(app, &entry);
             }
@@ -835,6 +874,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
             let since = crate::clock::now();
             app.set_status(Status::Generating { since });
+            crate::turn_tokens::start(app, false);
             // An unsolicited turn ends the previous turn's open data, drops
             // whatever summary it still had in flight, and opens a fresh one.
             turn_summary::on_turn_end(app, client);
@@ -886,8 +926,10 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             }
             message_queue::turn_completed(app, client, turn.queue_item_id.as_deref());
             settle_turn_end(app, client, &turn);
-            // Another queued turn follows: no completion yet, and no idle flicker.
-            let more = status != Some("interrupted") && message_queue::runs_next(app);
+            // Another queued turn follows: no completion yet, and no idle flicker. A running `!` takes the line until it starts.
+            let more = status != Some("interrupted")
+                && message_queue::runs_next(app)
+                && !crate::commands::gate::shell_in_flight(app);
             if !more {
                 app.set_status(Status::Ready);
             }
@@ -947,6 +989,7 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             if app.subagents.viewed_subagent_id.is_none() {
                 app.session.tokens = (current, max);
             }
+            crate::turn_tokens::on_stats(app, stats.session_completion_tokens);
             app.session.stats = stats;
             app.session.stats_generation = app.session.stats_generation.wrapping_add(1);
             // The `/context` app, when open, re-reads so its estimates follow the new reading.
@@ -971,7 +1014,6 @@ pub fn apply_notification(app: &mut App, client: &Arc<Client>, event: &Notificat
             {
                 let session = params.child_session.clone();
                 app.subagents.replace_child_session(params.child_session);
-                question_app::on_child_updated(app, &session);
                 let announced = app.subagents.transcripts.announce_transition(&session);
                 if app.subagents.viewed_subagent_id.as_deref() == Some(session.id.as_str()) {
                     if announced {

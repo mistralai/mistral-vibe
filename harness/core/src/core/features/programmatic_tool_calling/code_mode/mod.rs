@@ -12,12 +12,20 @@ use crate::core::features::programmatic_tool_calling::RoundCut;
 use crate::core::features::programmatic_tool_calling::RoundDeadline;
 use crate::core::features::programmatic_tool_calling::TypeScriptTool;
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
+use crate::core::features::programmatic_tool_calling::model::ToolFunction;
 use crate::core::features::programmatic_tool_calling::model::ToolState;
+use crate::core::features::programmatic_tool_calling::model::ToolStateItem;
 use crate::core::step_protocol::DeterminismContext;
 
 mod v8;
 
+pub(crate) use v8::Evaluator;
 pub(crate) use v8::MAX_SOURCE_BYTES;
+#[cfg(test)]
+pub(crate) use v8::{
+    isolate_permits_taken_on_this_thread, isolates_created_on_this_thread,
+    wait_for_a_running_program,
+};
 
 pub(crate) struct EvaluationRequest<'a> {
     pub(crate) partial_evaluation: &'a PartialEvaluation,
@@ -38,6 +46,81 @@ pub(crate) struct EvaluationRequest<'a> {
     /// `apply` share it: sibling programs, settled rounds, validation
     /// replays and the wait for an evaluator all count toward it.
     pub(crate) deadline: RoundDeadline,
+    /// Core's decisions on the program's new tool calls, asked while the
+    /// program runs. With it, a round whose calls Core settles itself goes
+    /// on in the running program instead of ending; without it, every round
+    /// ends at its first batch of new calls.
+    pub(crate) settlement: Option<&'a mut dyn RoundSettlement>,
+}
+
+/// Core's side of a round that does not end for calls Core settles itself.
+///
+/// The evaluator records each round exactly as a replay of the program
+/// would: it asks `settle_call` for each new call, and at the end of the
+/// round's batch of calls it asks `next_round` for the records the next
+/// round starts from. Core holds the records of the round the program runs,
+/// so only the records a round changed cross between the two. When the
+/// program could take a path a replay would not take, the evaluator calls
+/// `abandon` and evaluates the round again without settlement, so the
+/// records always match those of a replay.
+pub(crate) trait RoundSettlement {
+    /// The rejection Core records for a new call when it settles the call
+    /// itself, without the Host: denied, or not fit for the time budget.
+    /// `None` when the Host must take part.
+    fn settle_call(&mut self, id: &str, function: &ToolFunction) -> Option<Value>;
+
+    /// Ends the current round. Its records are the first `from` records of
+    /// the round's start followed by `operations`, and its pending calls are
+    /// the ones `settle_call` settled. The next round's start when Core
+    /// settles all of them with those rejections and the program goes on;
+    /// `None` when the round ends as it would without settlement.
+    fn next_round(&mut self, from: usize, operations: Vec<ToolState>) -> Option<NextRound>;
+
+    /// Gives up settling rounds in this evaluation. With `undo_last_round`,
+    /// also takes back the round the last `next_round` started.
+    fn abandon(&mut self, undo_last_round: bool);
+
+    /// The round the program runs now: the request's, or the last one
+    /// `next_round` started and `abandon` did not take back.
+    fn current_round(&self) -> RoundStart;
+
+    /// The deadline of the replay that evaluates the current round again
+    /// after `abandon`: the one Core gives a round it starts now.
+    fn replay_deadline(&self) -> RoundDeadline;
+}
+
+/// Where the next round starts, as a replay of the program would start it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NextRound {
+    /// Index of the first record in `tool_state`. The records before it are
+    /// those of the round that ended.
+    pub(crate) from: usize,
+    pub(crate) tool_state: Vec<ToolState>,
+    pub(crate) execution_id: String,
+    pub(crate) round: u32,
+    pub(crate) budget_error: Option<Value>,
+}
+
+/// Where one round of the program starts: the records it replays and what
+/// it names its new operations by.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RoundStart {
+    pub(crate) evaluation: PartialEvaluation,
+    pub(crate) execution_id: String,
+    pub(crate) round: u32,
+    pub(crate) budget_error: Option<Value>,
+}
+
+impl RoundStart {
+    /// The round `request` starts.
+    pub(crate) fn of(request: &EvaluationRequest<'_>) -> Self {
+        Self {
+            evaluation: request.partial_evaluation.clone(),
+            execution_id: request.execution_id.to_string(),
+            round: request.round,
+            budget_error: request.budget_error.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -74,7 +157,7 @@ pub(crate) enum EvaluationOutcome {
         stdout: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stderr: Option<String>,
-        tool_state: Vec<ToolState>,
+        tool_state: Vec<ToolStateItem>,
         /// For each `console.log` line, the number of `tool_state` entries
         /// recorded before it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -103,6 +186,7 @@ impl ProgramLogs {
     }
 }
 
+/// Evaluates one round on its own.
 pub(crate) fn evaluate(request: EvaluationRequest<'_>) -> Result<EvaluationOutcome, String> {
-    v8::evaluate(request)
+    Evaluator::new().evaluate(request)
 }

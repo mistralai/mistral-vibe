@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
+from tests.app_server._context_builder_stub import as_runtime_context_builder
 from vibe.app_server import _runtime, _target_session_store
 from vibe.app_server._connection_protocol import ClientCapabilities, ClientInfo
 from vibe.app_server._process_services import ProcessServices
@@ -2486,7 +2487,7 @@ async def test_continue_without_read_context_configures_storage_when_target_flag
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=None,
@@ -2611,7 +2612,7 @@ async def test_read_context_fallback_configures_storage_when_target_flag_on(
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=None,
@@ -2816,7 +2817,7 @@ async def test_same_host_reopen_shuts_down_previous_target_session_and_unloads_o
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,
@@ -2982,7 +2983,7 @@ async def test_cancelled_post_reopen_setup_still_releases_target_session_owner(
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,
@@ -3051,7 +3052,7 @@ async def test_failing_superseded_target_shutdown_does_not_fail_reopen(
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,
@@ -3168,7 +3169,7 @@ async def test_close_session_unloads_even_when_transport_close_fails(
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,
@@ -3377,7 +3378,7 @@ async def test_close_session_waits_for_slow_transport_stream_release_without_100
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,
@@ -3507,7 +3508,7 @@ async def test_failed_post_open_same_owner_reopen_restores_live_session_bindings
     )
     adapter = adapt_harness_host(
         None,
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         host_factory=process._local_harness_host,
         target_runtimes=process_services.target_runtimes,
         build_read_context=process.build_unified_read_context,

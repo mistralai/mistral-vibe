@@ -17,6 +17,7 @@ mod hooks;
 mod model_context;
 mod model_input_budget;
 mod model_input_projection;
+mod older_images;
 mod pending_input;
 mod prompt;
 mod router;
@@ -33,8 +34,6 @@ mod contract;
 pub(crate) mod testing;
 pub(crate) use checkpoint::Checkpoint;
 #[allow(unused_imports)]
-pub(crate) use checkpoint::decode_checkpoint;
-#[allow(unused_imports)]
 pub(crate) use checkpoint::{
     checkpoint_requires_newer_reader, checkpoint_requires_newer_reader_from,
 };
@@ -46,6 +45,8 @@ pub(crate) use features::file_system::{BashTimeout, BashTimeoutSettings, restore
 #[cfg(test)]
 pub(crate) use features::large_output::Policy as LargeOutputPolicy;
 pub(crate) use features::permissions::{PermissionPolicy, UnmatchedToolPattern};
+#[cfg(test)]
+pub(crate) use features::programmatic_tool_calling::ManualClock;
 pub(crate) use features::usage::CommittedTokenUsage;
 #[cfg(feature = "python-binding")]
 pub(crate) use helpers::{NormalizedImage, normalize_image_bytes};
@@ -226,6 +227,7 @@ pub(crate) fn initial_state_with_history(
         initial_history,
     )?;
     Ok(HarnessState {
+        unknown: Default::default(),
         compiled: Arc::new(compiled),
         context: ModelContext::new(messages),
         compaction_count: 0,
@@ -235,7 +237,7 @@ pub(crate) fn initial_state_with_history(
         rebuilt_since_reply: false,
         committed_token_usage: None,
         turn_token_usage: None,
-        turn: TurnState::Idle,
+        turn: TurnState::idle(),
         last_finished_turn_id: None,
         pending_input: PendingInput::default(),
         tool_catalog: Default::default(),
@@ -514,13 +516,17 @@ fn patched_system_prompt(
     }
     match messages.first_mut() {
         Some(stored) if stored.is_generated_system() => {
-            let Message::System { content } = &mut stored.message else {
+            let Message::System { content, .. } = &mut stored.message else {
                 return Err(CoreError::invariant(
                     "generated system message has a non-system role",
                 ));
             };
             match content.first_mut() {
-                Some(ContentBlock::Text(content)) => content.text = system_prompt,
+                Some(block) if matches!(block.block(), rmcp::model::ContentBlock::Text(_)) => {
+                    if let rmcp::model::ContentBlock::Text(text) = block.block_mut() {
+                        text.text = system_prompt;
+                    }
+                }
                 _ => content.insert(0, ContentBlock::text(system_prompt)),
             }
         }
@@ -672,11 +678,14 @@ mod tests {
             ]),
             Message::assistant(vec![
                 AssistantPart::Semantic(AssistantSemanticPart::Reasoning {
+                    unknown: Default::default(),
                     content: vec![
                         ReasoningContent::Text {
+                            unknown: Default::default(),
                             text: "Need the file".to_string(),
                         },
                         ReasoningContent::Summary {
+                            unknown: Default::default(),
                             text: "Inspect the requested file".to_string(),
                         },
                     ],
@@ -684,9 +693,11 @@ mod tests {
                 }),
                 AssistantPart::Content(ContentBlock::text("I will inspect it.")),
                 AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                    unknown: Default::default(),
                     id: "lookup-1".to_string(),
                     name: "lookup".to_string(),
                     arguments: ToolArguments::Json {
+                        unknown: Default::default(),
                         raw: r#"{"path":"/workspace/doc.md"}"#.to_string(),
                         value: json!({"path": "/workspace/doc.md"}),
                     },
@@ -725,8 +736,8 @@ mod tests {
         assert_eq!(message_content(&messages[0].message).len(), 1);
         assert_eq!(message_text(&messages[0]), "Imported system context");
         assert!(matches!(
-            message_content(&messages[1].message)[1],
-            ContentBlock::Image(_)
+            message_content(&messages[1].message)[1].block(),
+            rmcp::model::ContentBlock::Image(_)
         ));
         assert_eq!(messages[2].message.tool_calls()[0].id, "lookup-1");
         let Message::Tool {
@@ -738,12 +749,15 @@ mod tests {
             panic!("expected tool message")
         };
         assert_eq!(tool_call_id, "lookup-1");
-        assert!(matches!(content[0], ContentBlock::Resource(_)));
+        assert!(matches!(
+            content[0].block(),
+            rmcp::model::ContentBlock::Resource(_)
+        ));
 
         let encoded = serde_json::to_string(&checkpoint).unwrap();
         let restored = crate::core::HarnessSession::restore(
             config,
-            crate::core::decode_checkpoint(&encoded).unwrap(),
+            crate::core::Checkpoint::load(&encoded).unwrap(),
             0,
         )
         .unwrap();

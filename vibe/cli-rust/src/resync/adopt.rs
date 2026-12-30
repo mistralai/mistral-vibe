@@ -73,7 +73,8 @@ fn settle_take_back(
 /// dropped leaves the session ready, one that started shows the loader. A `!` command whose
 /// answer came before its final entry ends on the entry the read brings; one with no entry in the
 /// read is settled after the events kept beside it replay.
-pub(super) fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState) {
+/// Adopt the state read number `read` answered.
+pub(super) fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionState, read: u64) {
     let newest = state
         .turns
         .as_deref()
@@ -87,7 +88,7 @@ pub(super) fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionSt
     let previous = app.session.active_turn_id.clone();
     // A `session/updated` that moved the session to another folder was dropped with the rest.
     session_state::adopt_following_cwd(app, client, state, Adopt::Resync);
-    crate::program_status::shell_history_updated(app);
+    crate::question_app::reconcile_children(app, read, &state.child_sessions);
     let active = state
         .session
         .status
@@ -101,6 +102,8 @@ pub(super) fn adopt(app: &mut App, client: &Arc<Client>, state: &PublicSessionSt
         crate::event_handler::adopt_active_turn(app, state);
         session_state::sync_retrying_label(app, state);
     }
+    // Once the read's turn is adopted: an ended `!` settles the busy state against it.
+    crate::program_status::shell_history_updated(app);
     settle_take_back(app, client, newest.as_ref(), previous.as_deref(), active);
     follow_retry(app, client, newest, unseen, previous.as_deref(), active);
     // A `/retry` whose turn started while events were dropped is no longer in flight.

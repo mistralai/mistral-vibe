@@ -326,6 +326,9 @@ class _VibePluginExtension(BaseModel):
         default_factory=list, max_length=_MAX_PLUGIN_VOLUMES
     )
     default_enabled: bool = Field(default=True, alias="defaultEnabled")
+    # Read by hosts that show Vibe Annotations; the CLI shows none and only
+    # validates it, so that it keeps the extensions other readers keep.
+    annotations: bool = False
     # Read by hosts that open files; the CLI only validates it, so that it
     # keeps the extensions other readers keep.
     opens: list[_Opener] = Field(default_factory=list, max_length=16)
@@ -864,6 +867,9 @@ class PluginResolver:
         dirs: list[Path] = []
         for root in self._builtin_roots:
             try:
+                if (root / "plugin.json").is_file():
+                    dirs.append(root)
+                    continue
                 dirs.extend(
                     sorted(
                         (

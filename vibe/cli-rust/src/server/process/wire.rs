@@ -30,10 +30,11 @@ impl Client {
         let active_session: ActiveSession = Arc::new(Mutex::new(None));
         let (notif_tx, notif_rx) = mpsc::channel::<Notification>(MAX_PENDING_NOTIFICATIONS);
         let (crash_tx, crash_rx) = watch::channel(false);
+        let closing = crate::server::reader::Closing::default();
         crate::server::reader::spawn(
             input,
             pending.clone(),
-            notif_tx.clone(),
+            (notif_tx.clone(), closing.clone()),
             to_writer.clone(),
             crash_tx,
             shutdown_requested.clone(),
@@ -53,8 +54,14 @@ impl Client {
             server_pid: AtomicU32::new(0),
             cli_auth_mechanism: AtomicU8::new(0),
             shell_syntax: AtomicU8::new(0),
+            closing,
         };
         (client, notif_rx, crash_rx)
+    }
+
+    /// The `reason` of the `server/closing` the shared server sent before it ended this connection.
+    pub fn closing_reason(&self) -> Option<String> {
+        self.closing.get().cloned()
     }
 
     /// A client over a connected stream to a shared app-server, which outlives it.
@@ -161,6 +168,13 @@ where
         }
         let _ = output.shutdown().await;
     });
+}
+
+impl Client {
+    /// When the app-server last sent a frame, and whether a request is waiting on it.
+    pub fn liveness(&self) -> (std::time::Instant, bool) {
+        (self.pending.last_heard(), !self.pending.is_empty())
+    }
 }
 
 #[cfg(test)]

@@ -26,8 +26,9 @@ _KEY_HEX_LENGTH = 16
 
 
 class RunDirRejected(Exception):
-    """The run directory, or the Vibe home, fails a check. The message names
-    the path and the reason.
+    """The run directory, the Vibe home, or the processes' loopback registry
+    (``_turns_in_flight_peers``) fails a check. The message names the path
+    and the reason.
     """
 
 
@@ -242,22 +243,42 @@ def prepare_run_dir(run_dir: Path, *, euid: int) -> None:
 
 
 def check_run_dir(run_dir: Path, *, euid: int) -> None:
+    check_private_dir(run_dir, euid=euid)
+
+
+def check_private_dir(path: Path, *, euid: int, fix_mode: bool = False) -> int | None:
+    """Require a real directory, not a symlink, owned by ``euid``, with mode
+    exactly 0700. Another mode is refused, or with ``fix_mode`` set to 0700,
+    and the mode it had is returned; None when it had 0700 already. A mode
+    that lets others write in it is refused even then: what they may have put
+    there stays after the change. Raises :class:`RunDirRejected`.
+    """
     try:
-        status = os.lstat(run_dir)
+        status = os.lstat(path)
     except OSError as e:
-        raise RunDirRejected(f"{run_dir} cannot be read: {e.strerror}") from e
+        raise RunDirRejected(f"{path} cannot be read: {e.strerror}") from e
     if stat.S_ISLNK(status.st_mode):
-        raise RunDirRejected(f"{run_dir} is a symbolic link")
+        raise RunDirRejected(f"{path} is a symbolic link")
     if not stat.S_ISDIR(status.st_mode):
-        raise RunDirRejected(f"{run_dir} is not a directory")
+        raise RunDirRejected(f"{path} is not a directory")
     if status.st_uid != euid:
         raise RunDirRejected(
-            f"{run_dir} belongs to uid {status.st_uid}, not to this process's "
-            f"uid {euid}"
+            f"{path} belongs to uid {status.st_uid}, not to this process's uid {euid}"
         )
     mode = stat.S_IMODE(status.st_mode)
-    if mode != RUN_DIR_MODE:
-        raise RunDirRejected(f"{run_dir} has mode {mode:o}, not {RUN_DIR_MODE:o}")
+    if mode == RUN_DIR_MODE:
+        return None
+    if not fix_mode:
+        raise RunDirRejected(f"{path} has mode {mode:o}, not {RUN_DIR_MODE:o}")
+    if mode & 0o022:
+        raise RunDirRejected(f"{path} has mode {mode:o}: others may have written in it")
+    try:
+        os.chmod(path, RUN_DIR_MODE)
+    except OSError as e:
+        raise RunDirRejected(
+            f"{path} cannot be made owner-only: {e.strerror or e}"
+        ) from e
+    return mode
 
 
 def prepare_server_cwd(endpoint: SharedEndpoint) -> Path:
@@ -281,6 +302,7 @@ __all__ = [
     "RunDirRejected",
     "SharedEndpoint",
     "boot_id",
+    "check_private_dir",
     "check_run_dir",
     "check_vibe_home_owner",
     "current_rendezvous_key",

@@ -12,7 +12,7 @@ from pydantic import JsonValue
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
     BackgroundProcess,
     BackgroundProcessesUpdatedEvent,
     Event,
@@ -243,12 +243,12 @@ class _AnthropicConfigTransport:
     """A started Anthropic Session's config; records each write."""
 
     def __init__(self) -> None:
-        self.written: list[AgentConfig] = []
+        self.written: list[AgentHarnessState] = []
 
     async def request(self, method: str, params: Any, result: Any) -> Any:
         if method == "app_server/session/config/read":
             return ConfigReadResponse(
-                config=AgentConfig(
+                config=AgentHarnessState(
                     completion={
                         "type": "anthropic",
                         "model": "large",
@@ -331,11 +331,13 @@ async def test_a_model_write_waits_for_a_turn_the_reopened_session_still_runs() 
 
 class _ConfigTransport:
     def __init__(self) -> None:
-        self.written: list[AgentConfig] = []
+        self.written: list[AgentHarnessState] = []
 
     async def request(self, method: str, params: Any, result: Any) -> Any:
         if method == "app_server/session/config/read":
-            return ConfigReadResponse(config=AgentConfig(completion={"model": "a"}))
+            return ConfigReadResponse(
+                config=AgentHarnessState(completion={"model": "a"})
+            )
         self.written.append(params.config)
         return ConfigWriteResponse(config=params.config, last_event_id="")
 

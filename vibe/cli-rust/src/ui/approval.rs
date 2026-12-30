@@ -1,6 +1,7 @@
 //! Tool-approval bottom app.
 
 mod detail;
+mod header;
 
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -12,14 +13,24 @@ use super::theme::{self, on_bg};
 use super::{list_cursor, popup_box, scrollbar};
 use crate::app::App;
 use crate::approval::ApprovalOption;
-use crate::hints::{self, action, key};
 use crate::server::ApprovalDecisionType;
 use crate::utils::text::wrap_hard;
 
 const MAX_HEIGHT_RATIO: (u16, u16) = (7, 10);
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let max_height = (area.height * MAX_HEIGHT_RATIO.0 / MAX_HEIGHT_RATIO.1).max(2);
+    let mut max_height = (area.height * MAX_HEIGHT_RATIO.0 / MAX_HEIGHT_RATIO.1).max(2);
+    if app
+        .approval
+        .active
+        .as_ref()
+        .is_some_and(|cb| cb.detail.effect.kind == "shell")
+    {
+        // Two borders, heading, command, four answers and two hint rows.
+        max_height = max_height
+            .max(10)
+            .min(super::bottom_app::room_for_box(app, area, 1));
+    }
     let can_draw_box = area.height >= 3 && max_height >= 3;
     let rows = rows(
         app,
@@ -88,36 +99,23 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
         };
     };
     let mut options = crate::approval::options(&callback.detail);
-    let labels = callback
-        .detail
-        .required_permissions
-        .iter()
-        .filter_map(|permission| {
-            (!permission.label.is_empty()).then_some(permission.label.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let title = if labels.is_empty() {
-        format!(
-            "Permission for the {} tool",
-            callback.detail.effect.tool_name
-        )
-    } else {
-        format!(
-            "Permission for the {} tool ({labels})",
-            callback.detail.effect.tool_name
-        )
-    };
+    let detail = &callback.detail;
+    let outside = detail.is_outside_default_scope();
+    let read = detail.effect.kind == "file_read";
+    let title = header::title(detail);
     let title_style = theme::text(theme::warning()).add_modifier(Modifier::BOLD);
     // Navigation mode over the box shows its own keys instead.
     let nav = crate::rail::nav::hints(app);
-    let help = super::hint_line::lines(nav.as_deref().unwrap_or(HELP), width);
-    let reserved = options.len() + 2 + help.len();
-    let title_limit = (max_rows as usize).saturating_sub(reserved);
+    let shell = &mut app.approval.shell;
+    let mut help = header::help(shell, nav.as_deref(), width);
+    let is_shell = detail.effect.kind == "shell";
+    let compact = is_shell && max_rows as usize <= options.len() + help.len() + 3;
+    let reserved = options.len() + help.len() + if compact { 0 } else { 2 };
+    let title_limit = (max_rows as usize).saturating_sub(reserved + usize::from(is_shell));
     let mut title_rows = styled_title_rows(&title, width, title_limit, title_style);
+    let heading_rows = title_rows.len();
     let mut available_below_title = (max_rows as usize).saturating_sub(title_rows.len() + reserved);
-    let outside = callback.detail.is_outside_default_scope();
-    let outside_header = detail::outside_header(&callback.detail, width);
+    let outside_header = detail::outside_header(detail, width);
     let effect = &callback.detail.effect;
     if effect.kind == "shell" && available_below_title > outside_header.len() + 1 {
         let description = effect
@@ -139,17 +137,16 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
         && (!can_draw_box
             || !has_resolved_path
             || outside_header.is_empty()
-            || available_below_title < outside_header.len());
-    let outside_notice_visible = !outside_blocked;
-    let prev_notice_visible = app.approval.outside_scope_notice_visible;
-    app.approval.outside_scope_notice_visible = Some(outside_notice_visible);
-    if outside
-        && prev_notice_visible.is_some()
-        && prev_notice_visible != Some(outside_notice_visible)
-    {
+            || available_below_title < outside_header.len() + usize::from(read));
+    let shell_blocked = is_shell
+        && (width < 3 || heading_rows == 0 || available_below_title <= outside_header.len());
+    let review_visible = !outside_blocked && !shell_blocked;
+    let prev_notice_visible = app.approval.review_visible;
+    app.approval.review_visible = Some(review_visible);
+    if prev_notice_visible.is_some() && prev_notice_visible != Some(review_visible) {
         app.approval.list.cancel();
     }
-    let detail_capacity = if outside_notice_visible {
+    let detail_capacity = if review_visible {
         available_below_title.saturating_sub(outside_header.len())
     } else {
         0
@@ -159,18 +156,23 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
         && app.approval.detail_width == width;
     if !same_detail {
         app.approval.detail_scroll = 0;
+        shell.collapsed_scroll = 0;
+        shell.collapsed_scrollbar = false;
     }
+    let same_layout = same_detail && shell.expanded == app.approval.detail_expanded;
     let previous_scrollbar = same_detail
+        && (same_layout || shell.expanded || shell.collapsed_scrollbar)
         && app.approval.detail_rows > app.approval.detail_viewport
         && app.approval.detail_viewport > 0;
-    let known_total = same_detail.then_some(app.approval.detail_rows);
-    let max_scroll = known_total.unwrap_or(0).saturating_sub(detail_capacity);
+    let known_total = same_layout.then_some(app.approval.detail_rows);
+    let max_scroll = app.approval.detail_rows.saturating_sub(detail_capacity);
     let mut detail_scroll = app.approval.detail_scroll.min(max_scroll);
     let detail_width = width.saturating_sub(u16::from(previous_scrollbar));
-    let mut detail_rows = if outside_notice_visible {
+    let mut detail_rows = if review_visible {
         detail::window(
             &callback.detail,
             app.approval.detail_preview.as_ref(),
+            shell,
             detail_width,
             detail_scroll,
             detail_capacity,
@@ -180,11 +182,13 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
         detail::Rows::default()
     };
     let scrollbar = detail_capacity > 0 && detail_rows.total > detail_capacity;
-    if outside_notice_visible && scrollbar != previous_scrollbar {
-        detail_scroll = 0;
+    let last = detail_rows.total.saturating_sub(detail_capacity);
+    if review_visible && (scrollbar != previous_scrollbar || detail_scroll > last) {
+        detail_scroll = detail_scroll.min(last);
         detail_rows = detail::window(
             &callback.detail,
             app.approval.detail_preview.as_ref(),
+            shell,
             width.saturating_sub(u16::from(scrollbar)),
             detail_scroll,
             detail_capacity,
@@ -195,16 +199,29 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
     app.approval.detail_scroll = detail_scroll;
     app.approval.detail_rows = detail_rows.total;
     app.approval.detail_viewport = detail_viewport;
-    app.approval.detail_callback_id =
-        outside_notice_visible.then(|| callback.address.callback_id.clone());
+    app.approval.detail_callback_id = review_visible.then(|| callback.address.callback_id.clone());
     app.approval.detail_width = width;
-    if outside_notice_visible {
+    app.approval.detail_expanded = shell.expanded;
+    if is_shell && scrollbar && !detail.required_permissions.is_empty() {
+        let notice = header::notice(shell, width, heading_rows);
+        let heading = styled_title_rows(notice, width, heading_rows, title_style);
+        title_rows.splice(..heading_rows, heading);
+    }
+    if review_visible {
         title_rows.extend(outside_header);
     } else {
-        options.retain(|option| option.decision != ApprovalDecisionType::Approve);
-        let short_reserved = options.len() + 2 + help.len();
+        options.retain(|option| option.decision == ApprovalDecisionType::Deny);
+        if shell_blocked {
+            help = super::hint_line::lines(
+                &[(crate::hints::key::ESC, crate::hints::action::REJECT)],
+                width,
+            );
+        }
+        let short_reserved = options.len() + help.len() + if compact { 0 } else { 2 };
         let short_title_limit = (max_rows as usize).saturating_sub(short_reserved);
-        let notice_text = if has_resolved_path {
+        let notice_text = if shell_blocked {
+            "Enlarge terminal to review command, or Deny"
+        } else if has_resolved_path {
             "Outside workspace — enlarge terminal to review path, or Deny"
         } else {
             "Outside workspace — resolved path missing; Deny only"
@@ -213,10 +230,14 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
     }
     let detail_start = title_rows.len() as u16;
     title_rows.extend(detail_rows.lines);
-    title_rows.push(Line::default());
+    if !compact {
+        title_rows.push(Line::default());
+    }
     let options_start = title_rows.len() as u16;
     let option_count = options.len();
-    let selected = if outside && outside_notice_visible && prev_notice_visible != Some(true) {
+    let selected = if review_visible
+        && (prev_notice_visible == Some(false) || (outside && prev_notice_visible.is_none()))
+    {
         options
             .iter()
             .position(|option| option.decision == ApprovalDecisionType::Deny)
@@ -231,7 +252,9 @@ fn rows(app: &mut App, width: u16, max_rows: u16, can_draw_box: bool) -> Approva
         app.approval.list.highlight(selected);
     }
     title_rows.extend(option_rows(options, selected, width));
-    title_rows.push(Line::default());
+    if !compact {
+        title_rows.push(Line::default());
+    }
     title_rows.extend(help);
     ApprovalRows {
         lines: title_rows,
@@ -273,5 +296,3 @@ fn option_rows(
         Line::from(Span::styled(text, theme::text(color)))
     })
 }
-
-const HELP: &[hints::Hint] = &[hints::NAVIGATE, hints::SELECT, (key::ESC, action::REJECT)];

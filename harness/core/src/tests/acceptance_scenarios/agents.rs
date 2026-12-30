@@ -546,6 +546,47 @@ fn pending_agent_message_survives_restore_and_is_seen_once_before_new_input() {
     runtime.finish_turn_with_text("parent-turn", &first, "done");
 }
 
+/// *Prepare*: An idle Session holds an agent result whose saved stop reason a newer build wrote
+/// and this build does not know.
+/// *Do*: Restore it and start a Turn.
+/// *Assert*: The delivered result leaves the stop reason out of the wire form, which carries only
+/// the reasons this build's Runtime reads; the rest of the result is delivered as saved.
+#[test]
+fn an_agent_result_with_a_newer_builds_stop_reason_is_delivered_without_it() {
+    // Prepare
+    let mut runtime = SynchronousRuntime::new(config());
+    let notification = json!({
+        "id": "private-delivery-id",
+        "source": {
+            "type": "agent_result", "sender_agent_path": "/root/child",
+            "termination": {"outcome": "completed", "output": [], "stop_reason": "iteration_limit"},
+        },
+        "level": "info", "message": "Private delivery summary",
+    });
+    runtime.apply(
+        json!({"type": "notification", "notification": notification}),
+        idle().observe(json!({"type": "notification_received", "notification": notification})),
+    );
+    let mut saved = runtime.checkpoint_value();
+    saved["pending_input"][0]["notification"]["source"]["termination"]["stop_reason"] =
+        json!("future_reason");
+    runtime.restore_checkpoint_value(saved, config());
+    let mut delivered = notification.clone();
+    delivered["source"]["termination"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stop_reason");
+
+    // Do
+    runtime.apply(
+        user_message("parent-turn", "new work", "queue"),
+        running("parent-turn")
+            .dispatch(llm_call(0))
+            .observe(turn_started("parent-turn", "new work"))
+            .observe(notification_delivered("parent-turn", delivered)),
+    );
+}
+
 /// *Prepare*: An idle Session receives a typed result without starting a Turn.
 /// *Do*: Restore, retry delivery, and start ordinary user work.
 /// *Assert*: Core retains the exact result and renders it once without delivery identities.

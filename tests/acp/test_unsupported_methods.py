@@ -27,7 +27,15 @@ def test_every_acp_route_has_a_vibe_handler(attr: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "params"), [("providers/list", {}), ("nes/start", {})]
+    ("method", "params"),
+    [
+        ("providers/list", {}),
+        ("session/archive", {"sessionId": "session-1"}),
+        ("session/unarchive", {"sessionId": "session-1"}),
+        ("session/status", {"sessionId": "session-1"}),
+        ("session/options", {"cwd": "/tmp"}),
+        ("auth/status", {}),
+    ],
 )
 async def test_unsupported_acp_requests_answer_method_not_found(
     method: str, params: dict[str, Any]

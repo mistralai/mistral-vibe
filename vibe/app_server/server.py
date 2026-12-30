@@ -58,6 +58,7 @@ from vibe.app_server._connection_protocol import (
 from vibe.app_server._credential_selection import (
     MISTRAL_API_KEY_ENV,
     AuthMechanism,
+    AuthTelemetrySnapshot,
     ConnectionCredentialSelection,
     ResolvedAuthMechanism,
     _uses_extension_oidc,
@@ -133,7 +134,10 @@ from vibe.app_server._platform_credential_lenders import (
     PlatformCredentialLenders,
     account_key,
 )
-from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
+from vibe.app_server._platform_credentials import (
+    ConnectionPlatformCredentialProvider,
+    aliases_from_declaration,
+)
 from vibe.app_server._project_links import PROJECT_LINK_METHODS
 from vibe.app_server._resident_sessions import ResidentSessions
 from vibe.app_server._runtime_host_port import stored_session_id
@@ -230,10 +234,12 @@ from vibe.app_server._session_states import (
     followed_state,
 )
 from vibe.app_server._settled_callbacks import SettledCallbacksStore
+from vibe.app_server._setup import SetupAuthContext
 from vibe.app_server._setup_browser_sign_in import SetupBrowserSignInHandler
 from vibe.app_server._setup_oidc import (
     OidcSelectTenantParams,
     OidcSelectTenantResponse,
+    OidcSignOutIncompleteFailure,
     SetupOidcHandler,
 )
 from vibe.app_server._setup_oidc_migration import validate_select_tenant_params
@@ -490,6 +496,7 @@ from vibe.observability.sentry import (
 from vibe.setup.auth._oidc_tenant import OidcTenantResolver
 from vibe.utils.api_keys import connection_api_key_policy
 from vibe.utils.http import mcp_user_agent
+from vibe.utils.keyring_reads import after_keyring_reads
 from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 from vibe.utils.session_id import shorten_session_id
 
@@ -719,7 +726,8 @@ class ChannelRuntime:
     """
 
     link: SessionLink
-    session_backend_host: SessionBackendHost
+    _session_backend_host: SessionBackendHost | None
+    _session_backend_host_factory: Callable[[], SessionBackendHost] | None
     host_handler: HostRequestHandler
     mcp_catalog_service: MCPCatalogService | None
     connector_catalog_service: ConnectorCatalogService | None
@@ -737,6 +745,26 @@ class ChannelRuntime:
     )
     # The hosts of the sessions this process does not run.
     session_hosts: SessionHosts
+
+    @property
+    def session_backend_host(self) -> SessionBackendHost:
+        if self._session_backend_host is None:
+            factory = self._session_backend_host_factory
+            if factory is None:
+                raise TypeError(
+                    "session_backend_host_factory must return a SessionBackendHost"
+                )
+            host = factory()
+            if host is None:
+                raise TypeError(
+                    "session_backend_host_factory must return a SessionBackendHost"
+                )
+            self._session_backend_host = host
+            self._session_backend_host_factory = None
+        return self._session_backend_host
+
+    def session_backend_host_if_ready(self) -> SessionBackendHost | None:
+        return self._session_backend_host
 
 
 # `session/list` takes at most this many ids a page.
@@ -807,6 +835,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         refresh_experiments: Callable[[], None] | None = None,
         park_on_close: bool = True,
         client_pid: int | None = None,
+        lazy_session_backend_host: bool = False,
     ) -> None:
         self._root: SessionBackend | None = None
         self._root_owner: Owner | None = None
@@ -909,9 +938,22 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._storage_usage = storage_usage
         self._startup_timing = startup_timing
         link = SessionLink(self)
+        if lazy_session_backend_host:
+            eager_host: SessionBackendHost | None = None
+            deferred_factory: Callable[[], SessionBackendHost] | None = lambda: (
+                session_backend_host_factory(link)
+            )
+        else:
+            eager_host = session_backend_host_factory(link)
+            if eager_host is None:
+                raise TypeError(
+                    "session_backend_host_factory must return a SessionBackendHost"
+                )
+            deferred_factory = None
         self._runtime = ChannelRuntime(
             link=link,
-            session_backend_host=session_backend_host_factory(link),
+            _session_backend_host=eager_host,
+            _session_backend_host_factory=deferred_factory,
             host_handler=host_handler,
             mcp_catalog_service=mcp_catalog_service,
             connector_catalog_service=connector_catalog_service,
@@ -921,10 +963,6 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             configure_client_hooks=configure_client_hooks,
             session_hosts=session_hosts,
         )
-        if self._runtime.session_backend_host is None:
-            raise TypeError(
-                "session_backend_host_factory must return a SessionBackendHost"
-            )
         self._vibe_bot = self._new_vibe_bot(vibe_bot_sessions)
         # The user's local MCP tools, served without a session.
         self._local_mcp_tools = (
@@ -1406,7 +1444,14 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 raise
             finally:
                 self._close_client_hooks("The client disconnected")
-                if close_on_disconnect:
+                if close_on_disconnect or (
+                    self._closed and not self._shutdown_complete
+                ):
+                    # Also run close() on an in-process disconnect when
+                    # session/stop already set _closed and exited before
+                    # _after_response could call close(). close() itself is
+                    # single-flight and non-retrying, matching the one-shot
+                    # local-harness shutdown contract.
                     await self.close()
                 else:
                     await self._detach_connection(transport)
@@ -1415,6 +1460,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self, transport: JsonRpcTransport, *, close_on_disconnect: bool
     ) -> None:
         self._close_client_hooks("The client disconnected")
+        host = self._runtime.session_backend_host_if_ready()
         if (
             close_on_disconnect
             and not self._closed
@@ -1422,9 +1468,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 not isinstance(transport, ClientLossAwareTransport)
                 or transport.client_lost
             )
-            and isinstance(self._session_backend_host, SessionBackendHostClientLoss)
+            and isinstance(host, SessionBackendHostClientLoss)
         ):
-            self._session_backend_host.mark_client_disconnected()
+            host.mark_client_disconnected()
 
     async def close(self) -> None:
         async with self._close_lock:
@@ -1670,7 +1716,10 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                         if self._held_requests:
                             await self._held_requests_drained.wait()
                         await self._drain_backend_deletes()
-                        await self._session_backend_host.shutdown()
+                        if (
+                            host := self._runtime.session_backend_host_if_ready()
+                        ) is not None:
+                            await host.shutdown()
                     finally:
                         self._set_root(None)
                         self._replay_attached_root_id = None
@@ -1806,10 +1855,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                 await self._local_mcp_tools.aclose()
             except Exception as exc:
                 errors.append(exc)
-        if isinstance(self._session_backend_host, SessionBackendHostBackgroundTasks):
-            errors.extend(
-                await self._session_backend_host.stop_background_tasks(current)
-            )
+        host = self._runtime.session_backend_host_if_ready()
+        if isinstance(host, SessionBackendHostBackgroundTasks):
+            errors.extend(await host.stop_background_tasks(current))
         return errors
 
     async def _stop_request_tasks(
@@ -1920,24 +1968,24 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         It also carries the environment the client sent, which replaces the
         process environment for everything the connection runs.
         """
-        if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
-            return connection_api_key_policy(
-                allow_cli_oidc=True,
-                allow_ambient_mistral_api_key=True,
-                environment=self._environment,
-            )
-        if (
+        init_capabilities = (
+            request.params.get("capabilities")
+            if request is not None and request.method == "initialize"
+            else None
+        )
+        host_authenticated = self._platform_credentials is not None or (
+            isinstance(init_capabilities, dict)
+            and init_capabilities.get("platformCredentials") is not None
+        )
+        desktop_entrypoint = (
+            self._client_info is not None and self._client_info.entrypoint == "desktop"
+        ) or (
             request is not None
             and request.method == "initialize"
             and _initialize_requests_desktop_isolation(request.params)
-        ):
-            return connection_api_key_policy(
-                allow_cli_oidc=False,
-                allow_ambient_mistral_api_key=False,
-                environment=self._environment,
-            )
-        if self._platform_credentials is not None or (
-            self._client_info is not None and self._client_info.entrypoint == "desktop"
+        )
+        if host_authenticated or (
+            desktop_entrypoint and not _uses_extension_oidc(MISTRAL_API_KEY_ENV)
         ):
             return connection_api_key_policy(
                 allow_cli_oidc=False,
@@ -1955,6 +2003,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             )
         return connection_api_key_policy(
             allow_cli_oidc=True,
+            cli_oidc_bound=self._credential_selection is not None
+            and self._credential_selection.uses_cli_oidc(),
             allow_ambient_mistral_api_key=True,
             environment=self._environment,
         )
@@ -2335,6 +2385,21 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     else None
                 ),
                 desktop_credentials=self._platform_credentials is not None,
+                auth_context=(
+                    SetupAuthContext(
+                        environment=(
+                            None
+                            if self._environment is None
+                            else self._environment.vars
+                        ),
+                        on_auth_telemetry=self._connection_auth_telemetry,
+                        on_oidc_sign_out=self._sign_out_cli_oidc,
+                        on_oidc_sign_out_complete=self._complete_oidc_sign_out,
+                        on_api_key_sign_out_complete=self._complete_api_key_sign_out,
+                    )
+                    if method in {"setup/auth-status", "setup/sign-out", "setup/status"}
+                    else None
+                ),
             )
             if isinstance(result.response, SetupStoreCredentialResponse):
                 await self._credential_stored(
@@ -2938,8 +3003,9 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
     async def _on_routed_session_mutation(
         self, session_id: str, response: ProtocolModel
     ) -> None:
-        if isinstance(self._session_backend_host, SessionBackendHostListingCache):
-            self._session_backend_host.invalidate_listings()
+        host = self._runtime.session_backend_host_if_ready()
+        if isinstance(host, SessionBackendHostListingCache):
+            host.invalidate_listings()
         if isinstance(response, SessionArchiveResponse):
             self.notify_scheduled_loops_changed(session_id)
         if self._open_sessions is not None:
@@ -3178,6 +3244,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if method not in _SESSION_BACKEND_HOST_LIFECYCLE_METHODS:
             return None
         async with self._lifecycle_transition():
+            if self._credential_selection is not None:
+                await self._credential_selection.prepare_session_open()
             # A resume reattaching the compacting root replaces nothing, but
             # that compaction refuses another one anyway.
             with self._replacing_root():
@@ -3733,12 +3801,15 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         self._environment = environment
         self._client_capabilities = params.capabilities
         self._listen_to_session_states()
-        if params.capabilities.platform_credentials is not None:
+        if (capability := params.capabilities.platform_credentials) is not None:
             self._platform_credentials = ConnectionPlatformCredentialProvider(
                 self._resolve_platform_credentials,
-                kind=params.capabilities.platform_credentials.kind,
-                audience=params.capabilities.platform_credentials.audience,
+                kind=capability.kind,
+                audience=capability.audience,
                 tenants=self._oidc_tenants,
+                declared_aliases=aliases_from_declaration(
+                    params.capabilities.platform_credentials_registration
+                ),
             )
         # The mechanism a CLI connection binds reads its environment: an
         # explicit key there is this client's, not the process's. It is bound
@@ -4699,7 +4770,7 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if self._open_sessions is not None:
             self._open_sessions.refresh_experiments_for_auth_change()
         runtime = getattr(self, "_runtime", None)
-        host = None if runtime is None else runtime.session_backend_host
+        host = None if runtime is None else runtime.session_backend_host_if_ready()
         if isinstance(host, SessionBackendExperimentsRefresh):
             if self._open_sessions is None or not self._open_sessions.has_host(host):
                 host.refresh_experiments_for_auth_change()
@@ -4839,6 +4910,13 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
                     else reload_result.response.runtime
                 )
                 result = result.model_copy(update={"runtime": runtime})
+        except OidcSignOutIncompleteFailure:
+            if invalidates_principals:
+                if self._invalidate_account is not None:
+                    for principal in cleared_principals:
+                        self._invalidate_account(principal)
+                self._refresh_experiments()
+            raise
         except BaseException:
             if session_id is not None and persisted:
                 prior, persisted_tenant, generation = persisted[-1]
@@ -4923,17 +5001,20 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if self._invalidate_account is not None:
             self._invalidate_account(old_principal)
 
-    def _check_cli_login_supported(
+    async def _check_cli_login_supported(
         self, client_info: ClientInfo | None, environ: Mapping[str, str] | None
     ) -> str | None:
         from vibe.setup.auth._oidc_recovery import cli_login_unavailable_reason
 
         del client_info
-        config = (
-            self._root.connector_config_orchestrator.config
-            if isinstance(self._root, SessionConnectorCatalogBinding)
-            else None
-        )
+        config: VibeConfigSchema | None
+        if isinstance(self._root, SessionConnectorCatalogBinding):
+            config = self._root.connector_config_orchestrator.config
+        else:
+            try:
+                config = await self._host_handler.setup_config()
+            except Exception:
+                config = None
         return cli_login_unavailable_reason(config=config, environ=environ)
 
     async def _check_oidc_migration_eligibility(
@@ -5052,6 +5133,81 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
         if self._credential_selection is not None:
             with using_session_environment(self._environment):
                 self._credential_selection.rebind_cli_mechanism(resolved)
+
+    async def _connection_auth_telemetry(
+        self, env_var: str, base_url: str | None = None
+    ) -> AuthTelemetrySnapshot | None:
+        selection = self._credential_selection
+        if selection is None:
+            return None
+        with using_session_environment(self._environment):
+            return await after_keyring_reads(
+                lambda: selection.current_auth_telemetry(env_var, base_url)
+            )
+
+    async def _sign_out_cli_oidc(self, _env_var: str) -> bool:
+        from vibe.setup.auth._oidc_config import OidcConfig, OidcError
+        from vibe.setup.auth._oidc_credentials import (
+            OidcSignOutIncompleteError,
+            OidcStorageError,
+        )
+
+        invalid_config = False
+        try:
+            OidcConfig.from_env()
+        except OidcError:
+            invalid_config = True
+        if not invalid_config:
+            await self._dispatch_setup_oidc("setup/oidc-clear", {})
+            return True
+        cleared_principals = self._cli_oidc_principals_for_invalidation()
+        snapshot = self._oidc_tenants.snapshot()
+        self._pre_clear_oidc_tenants.append(snapshot)
+        invalidate = False
+        try:
+            with using_session_environment(self._environment):
+                cleared = await self._setup_oidc.clear_for_logout()
+            invalidate = True
+        except OidcSignOutIncompleteError as exc:
+            invalidate = True
+            raise OidcSignOutIncompleteFailure(
+                ProtocolErrorCode.INTERNAL_ERROR, str(exc)
+            ) from None
+        except OidcStorageError as exc:
+            raise RequestFailure(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from None
+        finally:
+            self._pre_clear_oidc_tenants.remove(snapshot)
+            if invalidate:
+                if self._invalidate_account is not None:
+                    for principal in cleared_principals:
+                        self._invalidate_account(principal)
+                self._refresh_experiments()
+        return cleared
+
+    def _complete_api_key_sign_out(self) -> None:
+        self._refresh_experiments()
+        self._announce_credential_change()
+
+    def _complete_oidc_sign_out(self, mechanism: AuthMechanism | None) -> None:
+        from vibe.setup.auth._auth_mechanism import (
+            AuthMechanismSource,
+            ResolvedAuthMechanism,
+            resolve_post_logout_auth_mechanism,
+        )
+
+        with using_session_environment(self._environment):
+            resolved = (
+                ResolvedAuthMechanism(
+                    mechanism=mechanism, source=AuthMechanismSource.INFERRED
+                )
+                if mechanism is not None
+                else resolve_post_logout_auth_mechanism(
+                    None if self._environment is None else self._environment.vars
+                )
+            )
+        self.rebind_cli_credentials(resolved)
+        self._refresh_experiments()
+        self._announce_credential_change()
 
     def platform_credentials(self, api_key_env_var: str) -> PlatformCredentialProvider:
         if self._credential_selection is not None:
@@ -5238,6 +5394,8 @@ class AppServer:  # noqa: PLR0904 - serves every session request a client and it
             dispatched = await self._dispatch_backend_host_operation(
                 method, params, route_held=False, publish_started_archives=False
             )
+            if dispatched is None and method == "session/history/list":
+                dispatched = await self._dispatch_stored_session(method, params)
         if dispatched is None:
             raise method_not_found(method)
         if dispatched.after_response is not None:

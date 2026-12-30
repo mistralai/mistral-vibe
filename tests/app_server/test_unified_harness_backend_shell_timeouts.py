@@ -218,9 +218,9 @@ async def test_target_session_and_subagents_apply_bash_timeouts(
 ) -> None:
     """*Prepare*: A target Session with `[tools.bash]` unset, set in `config.toml`,
     or overridden by the active agent profile, plus a declared subagent type.
-    *Do*: Build the target `AgentConfig` and resolve both a generic and a named
+    *Do*: Build the target `AgentHarnessState` and resolve both a generic and a named
     subagent definition from it.
-    *Assert*: The root `AgentConfig` and both subagent definitions carry the
+    *Assert*: The root `AgentHarnessState` and both subagent definitions carry the
     exact `BashTimeout(default_seconds, max_seconds)` matching local Sessions.
     """
     # Prepare

@@ -10,7 +10,6 @@ import re
 from typing import Any, ClassVar, Literal
 from urllib.parse import parse_qsl, urlsplit
 
-import httpx2
 from pydantic import (
     BaseModel,
     Field,
@@ -288,6 +287,8 @@ def parse_and_validate_url(
         )
     if "@" in split.netloc:
         raise ValueError("URLs with embedded credentials (userinfo) are not allowed.")
+
+    import httpx2
 
     try:
         parsed = httpx2.URL(url)

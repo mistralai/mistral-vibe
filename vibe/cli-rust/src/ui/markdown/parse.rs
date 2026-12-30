@@ -2,11 +2,13 @@
 
 use pulldown_cmark::{Event, Options, Parser};
 use ratatui::style::{Modifier, Style};
+use std::cell::OnceCell;
 
 use super::math::{MathMarkdown, Piece};
 use super::parse_html::{self, HtmlBlock};
 use super::parse_list::Lists;
 use super::parse_table::TableB;
+use super::spans::Spans;
 use super::text::collapse_ws;
 use super::{Block, Profile, Sc};
 use crate::ui::theme;
@@ -60,7 +62,13 @@ pub(super) fn parse_with_links(
     if b.answer {
         options |= Options::ENABLE_TASKLISTS;
     }
-    let math = MathMarkdown::new(text, options, answer_width);
+    let spans = OnceCell::new();
+    let spans = || spans.get_or_init(|| Spans::scan(text, options));
+    let mut math = MathMarkdown::new(text, answer_width, spans);
+    // After math, so a formula's text, masked as a `$` run by then, is never touched.
+    if let Some(protected) = super::autolink::protect(&math.markdown, || &spans().verbatim) {
+        math.markdown = protected.into();
+    }
     for (event, range) in Parser::new_ext(&math.markdown, options).into_offset_iter() {
         match event {
             Event::Text(_) if math.holds_math(&range) => math.pieces(range, |piece| b.piece(piece)),
@@ -163,6 +171,7 @@ impl Builder {
 
     /// Append body text, styling bare URLs and emails as links (markdown-it linkify).
     fn push_body(&mut self, s: &str) {
+        let s = &super::autolink::restore(s);
         if self.link.is_some() {
             self.push_str(s);
             return;

@@ -247,6 +247,10 @@ class LegacyMCPDescriptorCache:
             prefix=f".{path.name}.", suffix=".tmp", dir=self._root
         )
         temporary_path = Path(temporary)
+        # Track raw FD ownership until ``os.fdopen(..., closefd=True)`` adopts
+        # it; calling ``os.close`` again after ``fdopen`` closes the FD can
+        # close an unrelated descriptor reused by another thread.
+        fd_owned = True
         try:
             fchmod = getattr(os, "fchmod", None)
             if fchmod is not None:
@@ -254,7 +258,9 @@ class LegacyMCPDescriptorCache:
                     fchmod(descriptor, 0o600)
                 except OSError:
                     pass
-            with os.fdopen(descriptor, "wb", closefd=True) as output:
+            output = os.fdopen(descriptor, "wb", closefd=True)
+            fd_owned = False
+            with output:
                 output.write(payload)
                 output.flush()
                 os.fsync(output.fileno())
@@ -264,10 +270,11 @@ class LegacyMCPDescriptorCache:
             except OSError:
                 pass
         except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
+            if fd_owned:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             try:
                 temporary_path.unlink(missing_ok=True)
             except OSError:

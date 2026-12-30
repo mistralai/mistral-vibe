@@ -72,7 +72,8 @@ pub fn tip_lines(text: &str, width: u16) -> Option<TipLines> {
     if width < PREFIX.width() {
         return None;
     }
-    let body = theme::fixed::tip_style();
+    // On ANSI the bold spans are DIM+BOLD on the default foreground; terminals render that differently.
+    let body = theme::muted_style();
     let bold = body.add_modifier(Modifier::BOLD);
     let spans: Vec<_> = std::iter::once(Span::styled(PREFIX, bold))
         .chain(text.split('`').enumerate().map(|(index, part)| {
