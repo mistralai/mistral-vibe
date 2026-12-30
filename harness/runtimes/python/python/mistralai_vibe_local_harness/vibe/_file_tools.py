@@ -22,7 +22,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSucceededEvent,
     RustToolSuccessResult,
 )
-from mistralai_vibe_local_harness.vibe import _sandbox_helper
+from mistralai_vibe_local_harness.vibe import _posix_spawn, _sandbox_helper
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox import (
     SandboxAdapter,
@@ -60,6 +60,9 @@ class ReadFileResult(BaseModel):
     total_lines: int | None = None
     next_offset: int | None = None
     was_truncated: bool = False
+    warnings: list[str] = Field(
+        default_factory=list, exclude_if=lambda warnings: not warnings
+    )
 
 
 class WriteFileArgs(BaseModel):
@@ -73,6 +76,9 @@ class WriteFileResult(BaseModel):
     path: str
     bytes_written: int
     file_existed: bool
+    warnings: list[str] = Field(
+        default_factory=list, exclude_if=lambda warnings: not warnings
+    )
 
 
 class WriteFileAnnotations(BaseModel):
@@ -111,7 +117,8 @@ class EditAnnotations(BaseModel):
     ``previous_content`` is the file's whole pre-edit text, carried so readers
     that need the before-state (diffing, restore) can take it exactly instead
     of reversing the previews. It is None when the file did not decode as
-    UTF-8 or was larger than the write annotation cap.
+    UTF-8, had bytes that are not valid UTF-8, or was larger than the write
+    annotation cap.
     """
 
     blocks: list[EditPreviewBlock]
@@ -218,6 +225,8 @@ async def execute_file_tool(
         response = tool.response.model_validate(raw_response)
     except (OSError, UnicodeError, ValueError) as exc:
         return _failed(action, str(exc))
+    except _posix_spawn.PosixSpawnBackpressureError as exc:
+        return _failed(action, str(exc))
     return _succeeded(
         action,
         response.result.model_dump(mode="json"),
@@ -280,7 +289,9 @@ async def _run_file_tool(
     # the whole after-state, never a torn one.
     async with _file_tool_lock(raw_path, config, authorized_path):
         if on_host or sandbox is None:
-            return await asyncio.to_thread(_sandbox_helper.run_file_tool, request)
+            return await _posix_spawn.run_in_executor(
+                "captured", _sandbox_helper.run_file_tool, request
+            )
         return await run_helper(
             sandbox,
             "file",

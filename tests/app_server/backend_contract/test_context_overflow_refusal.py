@@ -16,6 +16,7 @@ import tomli_w
 
 from tests.app_server.backend_contract.conftest import connect_backend_contract_host
 from tests.stubs.mistral_responses import mistral_completion
+from vibe.app_server._context_limits import PROCESS_CONTEXT_LIMITS
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.events import ServerWarning
 from vibe.app_server.models import PublicCheckpointEntry, PublicMessageEntry
@@ -95,7 +96,8 @@ async def test_a_prompt_too_long_refusal_warns_then_compacts_and_answers(
     *Do*: Run both turns.
     *Assert*: The second turn shows Core's request_too_long warning, Core then sends
     the compaction request and records a checkpoint, and the retried turn answers
-    from the compacted context.
+    from the compacted context. The window the refusal states is the one the
+    model has, so nothing is learned.
     """
     # Prepare
     payloads: list[dict[str, Any]] = []
@@ -145,3 +147,4 @@ async def test_a_prompt_too_long_refusal_warns_then_compacts_and_answers(
         if isinstance(entry, PublicMessageEntry) and entry.role == "assistant"
     ]
     assert assistant[-1] == "second"
+    assert PROCESS_CONTEXT_LIMITS.learned() == {}

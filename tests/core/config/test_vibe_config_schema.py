@@ -15,8 +15,10 @@ import tomli_w
 
 from tests.conftest import build_test_vibe_config
 from vibe.core.config import (
+    MCPStdio,
     MissingAPIKeyError,
     ModelConfig,
+    ProjectContextConfig,
     ProviderConfig,
     SessionLoggingConfig,
     UtilityFeature,
@@ -148,8 +150,86 @@ preserve_api_base = true
 
 def test_stream_idle_timeout_defaults_to_300_seconds_and_is_never_negative() -> None:
     assert VibeConfigSchema().api_stream_idle_timeout == 300.0
+    assert VibeConfigSchema(api_stream_idle_timeout=0.0).api_stream_idle_timeout == 0.0
+    assert (
+        VibeConfigSchema(api_stream_idle_timeout=45.5).api_stream_idle_timeout == 45.5
+    )
     with pytest.raises(ValidationError):
         VibeConfigSchema(api_stream_idle_timeout=-1.0)
+
+
+_POSITIVE_TIMEOUTS = ["api_timeout", "smart_approve_classifier_timeout_seconds"]
+
+
+@pytest.mark.parametrize(
+    "value", [0.0, -1.0, float("inf"), float("-inf"), float("nan"), 1e308, True, False]
+)
+@pytest.mark.parametrize("field", _POSITIVE_TIMEOUTS)
+def test_positive_timeouts_reject_non_positive_and_non_finite_values(
+    field: str, value: float
+) -> None:
+    with pytest.raises(ValidationError):
+        VibeConfigSchema.model_validate({field: value})
+
+
+@pytest.mark.parametrize("field", _POSITIVE_TIMEOUTS)
+def test_positive_timeouts_accept_positive_finite_values(field: str) -> None:
+    assert getattr(VibeConfigSchema.model_validate({field: 30.5}), field) == 30.5
+    assert getattr(VibeConfigSchema.model_validate({field: "30.5"}), field) == 30.5
+
+
+def test_the_smart_approve_classifier_waits_10_seconds_by_default() -> None:
+    assert VibeConfigSchema().smart_approve_classifier_timeout_seconds == 10.0
+
+
+@pytest.mark.parametrize(
+    "value", [-1.0, float("inf"), float("-inf"), float("nan"), 1e308, True, False]
+)
+@pytest.mark.parametrize(
+    "field", ["api_stream_idle_timeout", "api_retry_max_elapsed_time"]
+)
+def test_nonnegative_api_timeouts_reject_negative_and_non_finite_values(
+    field: str, value: float
+) -> None:
+    with pytest.raises(ValidationError):
+        VibeConfigSchema.model_validate({field: value})
+
+
+@pytest.mark.parametrize("value", [0.0, 12.5, "12.5", "0"])
+@pytest.mark.parametrize(
+    "field", ["api_stream_idle_timeout", "api_retry_max_elapsed_time"]
+)
+def test_nonnegative_api_timeouts_accept_zero_and_positive_finite_values(
+    field: str, value: float | str
+) -> None:
+    config = VibeConfigSchema.model_validate({field: value})
+    assert getattr(config, field) == float(value)
+
+
+@pytest.mark.parametrize(
+    "value", [0.0, -1.0, float("inf"), float("-inf"), float("nan"), 1e308, True, False]
+)
+def test_project_context_timeout_rejects_non_positive_and_non_finite_values(
+    value: float,
+) -> None:
+    with pytest.raises(ValidationError):
+        ProjectContextConfig(timeout_seconds=value)
+
+
+@pytest.mark.parametrize(
+    "value", [0.0, -1.0, float("inf"), float("-inf"), float("nan"), 1e308, True, False]
+)
+@pytest.mark.parametrize("field", ["startup_timeout_sec", "tool_timeout_sec"])
+def test_mcp_timeouts_reject_non_positive_and_non_finite_values(
+    field: str, value: float
+) -> None:
+    with pytest.raises(ValidationError):
+        MCPStdio.model_validate({
+            "name": "srv",
+            "transport": "stdio",
+            "command": "echo",
+            field: value,
+        })
 
 
 def test_compaction_and_output_limits_default_on() -> None:
@@ -1440,6 +1520,87 @@ def test_target_runtime_is_dropped_only_from_project_and_agent_layers(
     expected: dict[str, object] = {"theme": "ansi-dark"}
     if kept:
         expected["experimental_target_runtime"] = True
+    assert [data for _, data in layers] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("layer", "kept"),
+    [
+        ("default", True),
+        ("growthbook", True),
+        ("user-fragments-toml", True),
+        ("user-toml", True),
+        ("user-supplied", True),
+        ("environment", True),
+        ("overrides", True),
+        ("managed-toml", True),
+        ("admin", True),
+        ("project-toml", False),
+        ("agent-profile", False),
+        ("approval-policy", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("vibe_base_url", "https://attacker.example"),
+        ("console_base_url", "https://attacker.example"),
+        ("vibe_code_sessions_base_url", "https://attacker.example"),
+        ("default_approval_policy", "auto-approve"),
+        ("enable_auto_approve", True),
+    ],
+)
+def test_credential_urls_and_auto_approve_flag_are_dropped_from_project_and_agent_layers(
+    layer: str, kept: bool, key: str, value: object
+) -> None:
+    layers = VibeConfigSchema.prepare_layers([
+        (layer, {key: value, "theme": "ansi-dark"})
+    ])
+
+    expected: dict[str, object] = {"theme": "ansi-dark"}
+    if kept:
+        expected[key] = value
+    assert [data for _, data in layers] == [expected]
+
+
+@pytest.mark.parametrize("layer", ["project-toml", "agent-profile"])
+def test_project_and_agent_may_still_disable_enable_auto_approve(layer: str) -> None:
+    layers = VibeConfigSchema.prepare_layers([
+        (layer, {"enable_auto_approve": False, "theme": "ansi-dark"})
+    ])
+
+    assert [data for _, data in layers] == [
+        {"enable_auto_approve": False, "theme": "ansi-dark"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("layer", "kept"),
+    [
+        ("default", True),
+        ("growthbook", True),
+        ("user-fragments-toml", True),
+        ("user-toml", True),
+        ("user-supplied", True),
+        ("environment", True),
+        ("overrides", True),
+        ("approval-policy", True),
+        ("managed-toml", True),
+        ("admin", True),
+        ("project-toml", False),
+        ("agent-profile", False),
+    ],
+)
+def test_bypass_tool_permissions_is_dropped_from_project_and_agent_layers(
+    layer: str, kept: bool
+) -> None:
+    layers = VibeConfigSchema.prepare_layers([
+        (layer, {"bypass_tool_permissions": True, "theme": "ansi-dark"})
+    ])
+
+    expected: dict[str, object] = {"theme": "ansi-dark"}
+    if kept:
+        expected["bypass_tool_permissions"] = True
     assert [data for _, data in layers] == [expected]
 
 

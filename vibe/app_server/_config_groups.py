@@ -35,6 +35,7 @@ SETTING_GROUPS: tuple[tuple[str, str, frozenset[str]], ...] = (
             "bypass_tool_permissions",
             "enable_auto_approve",
             "approval_timeout_seconds",
+            "smart_approve_classifier_timeout_seconds",
             "outside_workdir",
             "show_dangerous_directory_warning",
             "sandbox",

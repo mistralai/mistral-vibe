@@ -83,7 +83,7 @@ fn create_with_history_is_reflected_in_first_model_input() {
     let action_id = dispatched_action_id(&started).to_string();
     let checkpoint = session.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored =
         HarnessSession::restore(session_config, decoded, 0).expect("checkpoint restores");
     let refreshed = accepted_value(restored.apply(input(

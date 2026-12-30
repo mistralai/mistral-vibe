@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{Checkpoint, decode_checkpoint};
+use super::Checkpoint;
 use crate::core::HarnessState;
 
 mod cases;
@@ -53,8 +53,16 @@ fn checkpoint_v1_fixtures_match_live_semantic_state() {
             case.file_name
         );
 
-        let decoded = decode_checkpoint(&expected)
+        let decoded = Checkpoint::load(&expected)
             .unwrap_or_else(|error| panic!("fixture {} did not decode: {error}", case.file_name));
+        // `checkpoint` is captured from live Rust state with empty `unknown` maps/lists, and
+        // `Checkpoint` derives `PartialEq` across every `v1/` type including `unknown`, so this
+        // fails if any checked-in fixture key was silently captured as an unknown field.
+        assert_eq!(
+            decoded, checkpoint,
+            "fixture {} decoded differently from live checkpoint",
+            case.file_name
+        );
         let restored = decoded
             .restore(case.state.config().clone())
             .unwrap_or_else(|error| panic!("fixture {} did not restore: {error}", case.file_name));
@@ -89,7 +97,7 @@ fn checkpoint_estimate_correction_defaults_to_none_and_is_validated() {
 
     root.remove("estimate_correction");
     let older = serde_json::to_string(&value).unwrap();
-    let restored = decode_checkpoint(&older)
+    let restored = Checkpoint::load(&older)
         .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
         .expect("a checkpoint without a correction restores");
     assert_eq!(
@@ -99,7 +107,7 @@ fn checkpoint_estimate_correction_defaults_to_none_and_is_validated() {
 
     value["estimate_correction"] = serde_json::json!(0.5);
     let invalid = serde_json::to_string(&value).unwrap();
-    let error = decode_checkpoint(&invalid)
+    let error = Checkpoint::load(&invalid)
         .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
         .expect_err("a correction below 1 is refused");
     assert!(error.contains("estimate correction"), "{error}");
@@ -121,7 +129,7 @@ fn checkpoint_compaction_phase_accepts_the_earlier_shape_and_is_validated() {
         let stored = fs::read_to_string(fixture_path(case.file_name)).unwrap();
         let mut value: Value = serde_json::from_str(&stored).unwrap();
         edit(&mut value["turn"]["phase"]["projection"]);
-        decode_checkpoint(&serde_json::to_string(&value).unwrap())
+        Checkpoint::load(&serde_json::to_string(&value).unwrap())
             .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
     };
 
@@ -210,6 +218,32 @@ fn checkpoint_compaction_phase_accepts_the_earlier_shape_and_is_validated() {
         let error = restore(file_name, edit).expect_err("an invalid phase is refused");
         assert!(error.contains(expected), "{file_name}: {error}");
     }
+}
+
+/// *Prepare*: The saved tool batch fixture, with a field a newer build wrote on every object of
+/// the batch: the direct pre-hook, pending and post-hook stages with their calls and result,
+/// each completed result, the program execution and each of its operations, stages, calls and
+/// results. The approval stages are covered by the permission scenarios.
+/// *Do*: Load and restore it, then capture it again.
+/// *Assert*: Each field is written back on the object it was on (ADR 0044 rule 7).
+#[test]
+fn every_object_of_a_saved_tool_batch_writes_back_the_fields_a_newer_build_wrote_on_it() {
+    let case = fixture_cases()
+        .into_iter()
+        .find(|case| case.file_name == "active-tool-batch.json")
+        .expect("the tool batch case exists");
+    let stored = fs::read_to_string(fixture_path(case.file_name)).unwrap();
+    let mut saved: Value = serde_json::from_str(&stored).unwrap();
+    crate::core::testing::add_a_newer_field_to_every_object(&mut saved["turn"]["phase"]["batch"]);
+
+    let restored = Checkpoint::load(&saved.to_string())
+        .and_then(|checkpoint| checkpoint.restore(case.state.config().clone()))
+        .expect("the batch restores");
+
+    assert_eq!(
+        serde_json::to_value(Checkpoint::capture(&restored).unwrap()).unwrap(),
+        saved
+    );
 }
 
 fn fixture_path(file_name: &str) -> PathBuf {
@@ -381,4 +415,192 @@ fn assert_external_call_has_no_derived_identity(value: &Value) {
 
 fn assert_field_absent(object: &serde_json::Map<String, Value>, field: &str, label: &str) {
     assert!(!object.contains_key(field), "{label} contains {field:?}");
+}
+
+#[test]
+fn save_writes_the_latest_version_that_load_reads_back_unchanged() {
+    let case = fixture_cases()
+        .into_iter()
+        .find(|case| case.file_name == "idle-history-notifications.json")
+        .expect("the idle history case exists");
+    let checkpoint = Checkpoint::capture(&case.state).unwrap();
+
+    let saved = checkpoint.save().unwrap();
+    let value: Value = serde_json::from_str(&saved).unwrap();
+
+    assert_eq!(value["checkpoint_version"], 1);
+    assert_eq!(Checkpoint::load(&saved).unwrap(), checkpoint);
+}
+
+const FUTURE_UNKNOWN_KEY: &str = "_future_unknown";
+
+#[test]
+fn checkpoint_v1_fixtures_preserve_injected_unknown_fields_without_leaking() {
+    use crate::core::conversation::{
+        AllTurns, ForkedContext, ForkedMode, ForkedTurns, SpawnContext,
+    };
+    use crate::core::session::HarnessSession;
+    use crate::core::step_protocol::Action;
+
+    let cases = fixture_cases();
+    assert_fixture_inventory(&cases);
+
+    let mut exported_messages = 0usize;
+    let mut checked_completion_actions = 0usize;
+    let mut checked_hook_actions = 0usize;
+
+    for case in &cases {
+        let expected = fs::read_to_string(fixture_path(case.file_name)).unwrap();
+        let mut mutated: Value = serde_json::from_str(&expected).unwrap();
+        let injected = inject_unknown_fields(&mut mutated, None);
+        assert!(
+            injected > 0,
+            "fixture {} had no checkpoint-owned objects to mutate",
+            case.file_name
+        );
+
+        let decoded =
+            Checkpoint::load(&serde_json::to_string(&mutated).unwrap()).unwrap_or_else(|error| {
+                panic!("mutated fixture {} did not load: {error}", case.file_name)
+            });
+        let session = HarnessSession::restore(case.state.config().clone(), decoded.clone(), 0)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "mutated fixture {} did not restore session: {error}",
+                    case.file_name
+                )
+            });
+        let restored = decoded
+            .restore(case.state.config().clone())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "mutated fixture {} did not restore: {error}",
+                    case.file_name
+                )
+            });
+        let recaptured = serde_json::to_value(Checkpoint::capture(&restored).unwrap()).unwrap();
+        assert_eq!(
+            recaptured, mutated,
+            "fixture {} dropped or altered injected unknown fields",
+            case.file_name
+        );
+        let seed = session
+            .export_conversation(SpawnContext::Forked(ForkedContext {
+                mode: ForkedMode::Forked,
+                turns: ForkedTurns::All(AllTurns::All),
+            }))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "mutated fixture {} export_conversation failed: {error}",
+                    case.file_name
+                )
+            });
+        exported_messages += seed.messages.len();
+        let seed_json = serde_json::to_value(&seed).unwrap();
+        assert_json_has_no_key(
+            case.file_name,
+            "ConversationSeed",
+            &seed_json,
+            FUTURE_UNKNOWN_KEY,
+        );
+
+        for action in restored.pending_actions() {
+            match &action {
+                Action::Completion { .. } => checked_completion_actions += 1,
+                Action::Hook { .. } => checked_hook_actions += 1,
+                _ => {}
+            }
+            let action_json = serde_json::to_value(&action).unwrap();
+            assert_json_has_no_key(
+                case.file_name,
+                "pending Action",
+                &action_json,
+                FUTURE_UNKNOWN_KEY,
+            );
+        }
+    }
+
+    assert!(
+        exported_messages > 0,
+        "expected non-empty ConversationSeed exports"
+    );
+    assert!(
+        checked_completion_actions > 0,
+        "expected at least one outgoing Action::Completion across fixtures"
+    );
+    assert!(
+        checked_hook_actions > 0,
+        "expected at least one outgoing Action::Hook across fixtures"
+    );
+}
+
+fn is_open_json_field(
+    parent_key: Option<&str>,
+    parent: &serde_json::Map<String, Value>,
+    key: &str,
+) -> bool {
+    match key {
+        "_meta" | "details" | "schema" | "structured_content" | "value" => true,
+        // On a model `tool_call` part, `arguments` is the checkpoint-owned tagged enum
+        // `CheckpointToolArguments` (whose inner `value` is open JSON). Elsewhere it is open JSON.
+        "arguments" => parent.get("type").and_then(Value::as_str) != Some("tool_call"),
+        // On `AgentResultTermination`, `output` is open JSON; on `TurnOutcome::Completed` it is
+        // an array of MCP content blocks.
+        "output" => parent.contains_key("outcome"),
+        // On program rejections and `ProgramFailure`, `error` is open JSON; on protocol and agent
+        // result failures it is a checkpoint-owned error struct (whose inner `details` is open).
+        "error" => {
+            parent.get("type").and_then(Value::as_str) == Some("rejected")
+                || parent_key == Some("failure")
+        }
+        _ => false,
+    }
+}
+
+fn inject_unknown_fields(value: &mut Value, parent_key: Option<&str>) -> usize {
+    match value {
+        Value::Object(map) => {
+            let mut count = 0;
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                if is_open_json_field(parent_key, map, &key) {
+                    continue;
+                }
+                if let Some(child) = map.get_mut(&key) {
+                    count += inject_unknown_fields(child, Some(&key));
+                }
+            }
+            assert!(
+                map.insert(FUTURE_UNKNOWN_KEY.to_string(), serde_json::json!(1))
+                    .is_none(),
+                "fixture unexpectedly contained {FUTURE_UNKNOWN_KEY}"
+            );
+            count + 1
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| inject_unknown_fields(item, parent_key))
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn assert_json_has_no_key(file_name: &str, label: &str, value: &Value, forbidden: &str) {
+    match value {
+        Value::Object(map) => {
+            assert!(
+                !map.contains_key(forbidden),
+                "fixture {file_name} leaked {forbidden:?} into {label}"
+            );
+            for child in map.values() {
+                assert_json_has_no_key(file_name, label, child, forbidden);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                assert_json_has_no_key(file_name, label, item, forbidden);
+            }
+        }
+        _ => {}
+    }
 }

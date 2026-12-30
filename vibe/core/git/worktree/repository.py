@@ -2286,21 +2286,23 @@ def _read_git_metadata(path: Path) -> bytes | None:
     return None if len(raw_bytes) > _MAX_GIT_METADATA_BYTES else raw_bytes
 
 
+def read_git_path(path: Path, *, gitfile: bool) -> Path | None:
+    """Read a worktree pointer without collapsing symlinks or parent components."""
+    if (raw_bytes := _read_git_metadata(path)) is None:
+        return None
+    raw = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+    if gitfile:
+        if not raw.startswith("gitdir: "):
+            return None
+        raw = raw.removeprefix("gitdir: ")
+    return Path(raw) if raw and "\x00" not in raw else None
+
+
 def parse_gitdir_pointer(dot_git: Path) -> Path | None:
     try:
-        if (raw_bytes := _read_git_metadata(dot_git)) is None:
-            return None
-        first_line = raw_bytes.decode("utf-8", errors="replace").splitlines()[0]
-        raw = (
-            first_line.removeprefix("gitdir:").strip()
-            if first_line.startswith("gitdir:")
-            else ""
-        )
-        if not raw or "\x00" in raw:
-            return None
-        target = Path(raw)
-        return (target if target.is_absolute() else dot_git.parent / target).resolve()
-    except (OSError, RuntimeError, ValueError, IndexError):
+        target = read_git_path(dot_git, gitfile=True)
+        return (dot_git.parent / target).resolve() if target is not None else None
+    except (OSError, RuntimeError, ValueError):
         return None
 
 
@@ -2435,15 +2437,9 @@ def _is_empty_or_git_file_only(root: Path) -> bool:
 
 def _resolve_commondir(git_dir: Path) -> Path:
     try:
-        if (raw_bytes := _read_git_metadata(git_dir / "commondir")) is None:
-            return git_dir
-        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-        rel = lines[0].strip() if lines else ""
-        if rel and "\x00" not in rel:
-            rel_path = Path(rel)
-            return (
-                rel_path if rel_path.is_absolute() else git_dir / rel_path
-            ).resolve()
+        target = read_git_path(git_dir / "commondir", gitfile=False)
+        if target is not None:
+            return (git_dir / target).resolve()
     except (OSError, RuntimeError, ValueError):
         pass
     return git_dir

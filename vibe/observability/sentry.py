@@ -29,6 +29,15 @@ _ACP_SENTRY_DSN = None
 CLI_CRASH_REPORT_DSN_ENV = "VIBE_CRASH_REPORT_DSN"
 _cli_dsn: str | None = None
 
+# The terminal UI tells a private app server why it is private (`ServerMode` in
+# `cli-rust/src/shared_server/mode.rs`): a mode and a reason code, never free text.
+APP_SERVER_MODE_ENV = "VIBE_APP_SERVER_MODE"
+APP_SERVER_MODE_REASON_ENV = "VIBE_APP_SERVER_MODE_REASON"
+_PRIVATE_MODES = frozenset({"private", "private_fallback"})
+_MODE_REASON = re.compile(r"[a-z_]{1,40}")
+# `app_server_mode` (and `app_server_reason`) of this process, on every report.
+_app_server_tags: dict[str, str] = {}
+
 # Random per process and never persisted: alerts count affected launches, not events.
 _LAUNCH_ID = str(uuid.uuid4())
 
@@ -208,6 +217,14 @@ def _is_invalid_acp_notification(message: str, exc: BaseException) -> bool:
     )
 
 
+def _is_lost_connection(logger: str, exc: BaseException) -> bool:
+    """asyncio's Windows proactor loop logging the pipe the editor closed, not a crash.
+
+    It raises aborted reads (WinError 64, 995) as ConnectionResetError too.
+    """
+    return logger == "asyncio" and isinstance(exc, ConnectionError)
+
+
 def _is_interrupted_shutdown(exc: BaseException) -> bool:
     """A close cut short by a signal: its steps were interrupted or cancelled."""
     from asyncio import CancelledError
@@ -283,11 +300,15 @@ def _before_send(event: Event, hint: Hint) -> Event | None:
         message = log_record.getMessage()
         if message.startswith(_FILTERED_LOG_PREFIXES):
             return None
+        # The user's OpenTelemetry collector rejecting an export (e.g. 401); the local log keeps it.
+        if log_record.name.startswith("opentelemetry.exporter."):
+            return None
         if exc_info is not None and (
             _is_acp_request_error(exc_info[1])
             or _is_invalid_acp_notification(message, exc_info[1])
             # A remote config fetch (e.g. GrowthBook) failed; the cache keeps its last value.
             or type(exc_info[1]).__name__ == "RemoteFetchFailedError"
+            or _is_lost_connection(log_record.name, exc_info[1])
         ):
             return None
 
@@ -311,6 +332,25 @@ def claim_cli_crash_report_dsn() -> None:
     """Takes the terminal UI's DSN out of the environment, so tools never inherit it."""
     global _cli_dsn
     _cli_dsn = os.environ.pop(CLI_CRASH_REPORT_DSN_ENV, None) or None
+
+
+def claim_app_server_mode(*, shared: bool) -> None:
+    """Takes the mode the terminal UI handed out of the environment, so tools
+    never inherit it, and keeps it for the reports' tags. A value outside the
+    closed set is dropped.
+    """
+    global _app_server_tags
+    mode = os.environ.pop(APP_SERVER_MODE_ENV, None)
+    reason = os.environ.pop(APP_SERVER_MODE_REASON_ENV, None)
+    if shared:
+        _app_server_tags = {"app_server_mode": "shared"}
+        return
+    if mode not in _PRIVATE_MODES:
+        _app_server_tags = {"app_server_mode": "private"}
+        return
+    _app_server_tags = {"app_server_mode": mode}
+    if reason is not None and _MODE_REASON.fullmatch(reason):
+        _app_server_tags["app_server_reason"] = reason
 
 
 def cli_crash_reporting_available() -> bool:
@@ -416,11 +456,19 @@ def _init(
     if not sentry_sdk.is_initialized():
         return False
 
-    global_tags = {
-        "headless": "true" if headless else "false",
-        "os": platform.system().lower(),
-        "arch": platform.machine().lower(),
-    } | dict(tags)
+    # The first init's tags stay: on the shared app server, the first client's.
+    # Every client it accepts runs this build's `vibe-rs` in a terminal, so
+    # `entrypoint`, `client_name`, `client_version` and `headless` are the same
+    # for all of them; `app_server_mode` tells its reports apart.
+    global_tags = (
+        {
+            "headless": "true" if headless else "false",
+            "os": platform.system().lower(),
+            "arch": platform.machine().lower(),
+        }
+        | (_app_server_tags if cli else {})
+        | dict(tags)
+    )
     # The global scope, not the context-local one: init may run in a worker thread.
     scope = sentry_sdk.get_global_scope()
     for key, value in global_tags.items():

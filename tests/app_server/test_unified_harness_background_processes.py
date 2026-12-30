@@ -13,6 +13,7 @@ from typing import Any, Literal, cast
 
 import pytest
 
+from tests.app_server._context_builder_stub import as_runtime_context_builder
 from vibe.app_server._listed_rows import ListedRows
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
@@ -570,7 +571,7 @@ async def _process_host(
 
     return adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        build_context,
+        as_runtime_context_builder(build_context),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),

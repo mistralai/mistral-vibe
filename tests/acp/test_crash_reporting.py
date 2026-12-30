@@ -316,6 +316,16 @@ async def test_an_unusable_compaction_summary_is_answered_but_not_reported(
             "Model stream from basalt (nano) ended with the error finish reason.",
             "IncompleteProviderStream",
         ),
+        (
+            "The model stopped producing output for 300 seconds"
+            " and the call was stopped",
+            "StreamStalledError",
+        ),
+        ("The model produced no output within 720 seconds", "StreamStalledError"),
+        (
+            "The model provider sent no data for 300 seconds and the call was stopped",
+            "StreamStalledError",
+        ),
     ],
 )
 async def test_a_turn_cut_off_from_the_model_api_is_answered_but_not_reported(
@@ -489,6 +499,7 @@ async def _prompt_refused_with(error: ProtocolError, stage: str) -> Exception:
         "Too many image attachments (got 9, max 8).",
         "Failed to attach file @notes.md: [Errno 13] Permission denied",
         "Failed to attach image @shot.png: cannot identify image file",
+        "animated GIFs are not supported by the model; use one frame as a PNG or JPEG",
     ],
 )
 async def test_a_prompt_refused_for_its_user_input_is_answered_as_invalid_params(
@@ -564,12 +575,14 @@ async def test_opening_a_session_without_its_id_is_answered_as_invalid_params(
 
 
 def _log_exception(
-    error: Exception, message: str = "Failed to sync registry skills"
+    error: Exception,
+    message: str = "Failed to sync registry skills",
+    logger: str = "vibe",
 ) -> None:
     try:
         raise error
     except Exception:
-        logging.getLogger("vibe").exception(message)
+        logging.getLogger(logger).exception(message)
 
 
 @pytest.mark.parametrize(
@@ -640,6 +653,27 @@ def test_an_mcp_stream_torn_down_mid_sse_message_is_not_reported(
     _log_exception(BrokenResourceError(), "Error parsing SSE message")
 
     assert sentry_events == []
+
+
+@pytest.mark.parametrize(
+    ("error", "logger", "reported"),
+    [
+        (ConnectionResetError(errno.ECONNRESET, "Connection reset"), "asyncio", 0),
+        (ConnectionAbortedError(errno.ECONNABORTED, "Aborted"), "asyncio", 0),
+        (OSError(errno.EINVAL, "Invalid argument"), "asyncio", 1),
+        (ConnectionResetError(errno.ECONNRESET, "Connection reset"), "vibe", 1),
+    ],
+)
+def test_a_windows_connection_reset_logged_by_asyncio_is_not_reported(
+    sentry_events: list[dict[str, Any]], error: OSError, logger: str, reported: int
+) -> None:
+    _log_exception(
+        error,
+        "Exception in callback _ProactorBasePipeTransport._call_connection_lost()",
+        logger,
+    )
+
+    assert len(sentry_events) == reported
 
 
 class _McpNotification(BaseModel):
@@ -717,6 +751,20 @@ def test_an_unreachable_remote_config_is_not_reported(
     )
 
     assert sentry_events == []
+
+
+@pytest.mark.parametrize(
+    ("logger", "reported"),
+    [("opentelemetry.exporter.otlp.proto.http.trace_exporter", 0), ("vibe", 1)],
+)
+def test_an_otel_collector_rejecting_an_export_is_not_reported(
+    sentry_events: list[dict[str, Any]], logger: str, reported: int
+) -> None:
+    logging.getLogger(logger).error(
+        "Failed to export spans batch code: %s, reason: %s", 401, "Unauthorized"
+    )
+
+    assert len(sentry_events) == reported
 
 
 def _loop_stopped_by_an_interrupt() -> RuntimeError:

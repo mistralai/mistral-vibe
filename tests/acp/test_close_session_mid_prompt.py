@@ -168,12 +168,12 @@ async def test_a_prompt_racing_the_close_answers_session_not_found_without_repor
     close = await peer.request("session/close", {"sessionId": session_id})
     await asyncio.wait_for(gate.closing.wait(), timeout=10)
 
-    prompt = await peer.prompt(session_id)
+    response = await asyncio.wait_for(await peer.prompt(session_id), timeout=10)
     gate.release.set()
-    response = await asyncio.wait_for(prompt, timeout=10)
 
     assert "error" not in await asyncio.wait_for(close, timeout=10)
-    assert response["error"]["code"] == -32602
+    assert response["error"]["code"] == -32002
+    assert response["error"]["data"] == {"sessionId": session_id}
     assert sentry_events == []
 
 

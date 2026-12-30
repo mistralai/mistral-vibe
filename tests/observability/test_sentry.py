@@ -25,12 +25,15 @@ from sentry_sdk.types import Event, Hint
 
 from vibe.app_server._background_worker import BackgroundWorkerOutdatedError
 from vibe.observability.sentry import (
+    APP_SERVER_MODE_ENV,
+    APP_SERVER_MODE_REASON_ENV,
     CLI_CRASH_REPORT_DSN_ENV,
     _before_send,
     _before_send_cli,
     _close_sentry,
     capture_cli_exception,
     capture_sentry_exception,
+    claim_app_server_mode,
     claim_cli_crash_report_dsn,
     cli_crash_reporting_available,
     hold_crash_reports,
@@ -410,6 +413,105 @@ def test_the_app_server_stays_off_when_no_terminal_ui_handed_a_dsn(
     assert not cli_crash_reporting_available()
     assert not _init(enabled=True)
     init_mock.assert_not_called()
+
+
+@pytest.fixture
+def app_server_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr("vibe.observability.sentry._app_server_tags", {})
+    for name in (APP_SERVER_MODE_ENV, APP_SERVER_MODE_REASON_ENV):
+        monkeypatch.delenv(name, raising=False)
+    # The global scope outlives each test: no test sees another's mode.
+    scope = sentry_sdk.get_global_scope()
+    for tag in ("app_server_mode", "app_server_reason"):
+        scope.remove_tag(tag)
+    yield
+    for tag in ("app_server_mode", "app_server_reason"):
+        scope.remove_tag(tag)
+
+
+def _mode_tags(event: Event) -> dict[str, str]:
+    tags = cast(dict[str, Any], event)["tags"]
+    return {
+        key: tags[key]
+        for key in ("app_server_mode", "app_server_reason")
+        if key in tags
+    }
+
+
+def test_a_fallback_private_server_tags_its_reports_with_the_reason_it_was_handed(
+    sentry_events, app_server_mode, monkeypatch
+):
+    monkeypatch.setenv(APP_SERVER_MODE_ENV, "private_fallback")
+    monkeypatch.setenv(APP_SERVER_MODE_REASON_ENV, "not_responding")
+
+    claim_app_server_mode(shared=False)
+    assert _init(enabled=True)
+    capture_sentry_exception(RuntimeError("boom"), fatal=False)
+
+    assert APP_SERVER_MODE_ENV not in os.environ
+    assert APP_SERVER_MODE_REASON_ENV not in os.environ
+    assert _mode_tags(sentry_events[0]) == {
+        "app_server_mode": "private_fallback",
+        "app_server_reason": "not_responding",
+    }
+
+
+def test_the_shared_server_is_tagged_shared_whatever_its_environment_says(
+    sentry_events, app_server_mode, monkeypatch
+):
+    monkeypatch.setenv(APP_SERVER_MODE_ENV, "private_fallback")
+    monkeypatch.setenv(APP_SERVER_MODE_REASON_ENV, "not_responding")
+
+    claim_app_server_mode(shared=True)
+    assert _init(enabled=True)
+    capture_sentry_exception(RuntimeError("boom"), fatal=False)
+
+    assert APP_SERVER_MODE_ENV not in os.environ
+    assert _mode_tags(sentry_events[0]) == {"app_server_mode": "shared"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason", "expected"),
+    [
+        (None, None, {"app_server_mode": "private"}),
+        ("shared", "flag_off", {"app_server_mode": "private"}),
+        ("private", "/Users/someone/x", {"app_server_mode": "private"}),
+        (
+            "private",
+            "flag_off",
+            {"app_server_mode": "private", "app_server_reason": "flag_off"},
+        ),
+        (
+            "private",
+            "onboarding",
+            {"app_server_mode": "private", "app_server_reason": "onboarding"},
+        ),
+    ],
+)
+def test_a_private_server_keeps_a_known_mode_and_a_code_shaped_reason(
+    sentry_events, app_server_mode, monkeypatch, mode, reason, expected
+):
+    if mode is not None:
+        monkeypatch.setenv(APP_SERVER_MODE_ENV, mode)
+    if reason is not None:
+        monkeypatch.setenv(APP_SERVER_MODE_REASON_ENV, reason)
+
+    claim_app_server_mode(shared=False)
+    assert _init(enabled=True)
+    capture_sentry_exception(RuntimeError("boom"), fatal=False)
+
+    assert _mode_tags(sentry_events[0]) == expected
+
+
+def test_vibe_acp_reports_carry_no_app_server_mode(
+    sentry_events, app_server_mode, monkeypatch
+):
+    claim_app_server_mode(shared=True)
+
+    assert init_sentry(enabled=True, headless=True, tags={})
+    capture_sentry_exception(RuntimeError("boom"), fatal=False)
+
+    assert _mode_tags(sentry_events[0]) == {}
 
 
 @patch("sentry_sdk.init")

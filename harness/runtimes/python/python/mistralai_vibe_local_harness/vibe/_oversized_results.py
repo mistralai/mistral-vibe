@@ -18,7 +18,7 @@ import re
 import secrets
 from urllib.parse import quote
 
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel
 from pydantic_core import to_json
 
 from mistralai_vibe_local_harness.protocol import (
@@ -33,11 +33,6 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSuccessResult,
 )
 from mistralai_vibe_local_harness.vibe._paths import PRIVATE_DIRECTORY_MODE
-from mistralai_vibe_local_harness.vibe._projection import (
-    APPROVAL_META_KEY,
-    APPROVAL_NOTE_META_KEY,
-    SMART_APPROVE_META_KEY,
-)
 from mistralai_vibe_local_harness.vibe._runtime_config import OversizedResultPolicy
 
 logger = logging.getLogger(__name__)
@@ -56,8 +51,6 @@ _BYTES_PER_VALUE = 128
 _DECODE_SLICE = 1024 * 1024
 _NULL_STRUCTURED_CONTENT = b',"structured_content":null'
 _NULL_DETAILS = b',"details":null'
-_META_KEPT_BYTES = 2 * 1024
-_RUNTIME_META_KEYS = (APPROVAL_NOTE_META_KEY, APPROVAL_META_KEY, SMART_APPROVE_META_KEY)
 _ERROR_MESSAGE_KEPT = 500
 _NAME_SEGMENT_CHARACTERS = 64
 _NAME_SEGMENT_BYTES = 96
@@ -259,7 +252,6 @@ def _receipt(
         "`head -c`, `tail -c` or `grep -o`.</system>",
     ))
     content: list[RustContentBlock] = [RustTextContentBlock(text=text)]
-    meta = _small_meta(event)
     if isinstance(event, RustToolFailedEvent):
         error = event.result.error
         return RustToolFailedEvent(
@@ -268,7 +260,6 @@ def _receipt(
             duration_ms=event.duration_ms,
             result=RustToolFailureResult(
                 content=content,
-                _meta=meta,
                 error=RustProtocolError(
                     code=error.code,
                     message=f"{error.message[:_ERROR_MESSAGE_KEPT]}\n{notice}",
@@ -281,20 +272,8 @@ def _receipt(
         action_id=event.action_id,
         call_id=event.call_id,
         duration_ms=event.duration_ms,
-        result=RustToolSuccessResult(content=content, _meta=meta),
+        result=RustToolSuccessResult(content=content),
     )
-
-
-def _small_meta(event: SavedEvent) -> dict[str, JsonValue] | None:
-    """The Runtime's own ``_meta`` keys (the approval note and decision), which ride to the user.
-
-    The tool's ``_meta`` stays in the file: it can be of any size.
-    """
-    meta = event.result.meta or {}
-    kept = {key: meta[key] for key in _RUNTIME_META_KEYS if key in meta}
-    if not kept or len(to_json(kept)) > _META_KEPT_BYTES:
-        return None
-    return kept
 
 
 def _too_large_in_program(
@@ -323,7 +302,6 @@ def _too_large_in_program(
         duration_ms=event.duration_ms,
         result=RustToolFailureResult(
             content=[RustTextContentBlock(text=message)],
-            _meta=_small_meta(event),
             error=RustProtocolError(
                 code=TOO_LARGE_CODE,
                 message=message,

@@ -299,7 +299,8 @@ _WORKING_DIRECTORY_COMMANDS = {
     "sl",
 }
 _WORKING_DIRECTORY_POP_COMMANDS = {"popd", "pop-location", "popl"}
-_WORKING_DIRECTORY_TOKEN_COUNT = 2
+_CD_HOME_COMMANDS = {"cd", "chdir"}
+_CD_ALLOWED_SHORT_FLAGS = frozenset("LPe@")
 _SHELL_GLOB_CHARACTERS = frozenset("*?[")
 
 
@@ -307,6 +308,36 @@ def _is_working_directory_command(command: str) -> bool:
     return command.casefold() in (
         _WORKING_DIRECTORY_COMMANDS | _WORKING_DIRECTORY_POP_COMMANDS
     )
+
+
+def _working_directory_target(command: str, args: list[str]) -> tuple[str | None, bool]:
+    """Return ``(target, is_unknown)`` for a working-directory command."""
+    operands: list[str] = []
+    options_ended = False
+    for token in args:
+        if not options_ended and token == "--":
+            options_ended = True
+            continue
+        if not options_ended and token.startswith("-"):
+            if (
+                token != "-"
+                and command in _CD_HOME_COMMANDS
+                and set(token[1:]) <= _CD_ALLOWED_SHORT_FLAGS
+            ):
+                continue
+            return None, True
+        operands.append(token)
+
+    if not operands:
+        if command in _CD_HOME_COMMANDS:
+            return "~", False
+        # Swapping an existing directory stack cannot introduce a new path.
+        return None, command not in {"pushd", "push-location"}
+    if len(operands) != 1 or any(
+        character in operands[0] for character in _SHELL_GLOB_CHARACTERS
+    ):
+        return None, True
+    return operands[0], False
 
 
 def _update_guardrail_cwds(tokens: list[str], possible_cwds: set[Path]) -> bool:
@@ -321,18 +352,13 @@ def _update_guardrail_cwds(tokens: list[str], possible_cwds: set[Path]) -> bool:
         return len(tokens) != 1
     if command not in _WORKING_DIRECTORY_COMMANDS:
         return False
-    if command in {"pushd", "push-location"} and len(tokens) == 1:
-        # Swapping an existing directory stack cannot introduce a new path.
-        return False
-    if (
-        len(tokens) != _WORKING_DIRECTORY_TOKEN_COUNT
-        or tokens[1].startswith("-")
-        or any(character in tokens[1] for character in _SHELL_GLOB_CHARACTERS)
-    ):
+    target, is_unknown = _working_directory_target(command, tokens[1:])
+    if is_unknown:
         return True
-    possible_cwds.update(
-        resolve_tool_path(tokens[1], cwd) for cwd in tuple(possible_cwds)
-    )
+    if target is not None:
+        possible_cwds.update(
+            resolve_tool_path(target, cwd) for cwd in tuple(possible_cwds)
+        )
     return False
 
 
@@ -2047,9 +2073,8 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
                     reason=f"Command denied: '{part}' is not allowed as a standalone command. Do not attempt to run this command.",
                 )
             tokens = _split_command_tokens(part)
-            cwd_is_unknown = (
-                _update_guardrail_cwds(tokens, possible_cwds) or cwd_is_unknown
-            )
+            cwd_became_unknown = _update_guardrail_cwds(tokens, possible_cwds)
+            cwd_is_unknown = cwd_became_unknown or cwd_is_unknown
             policy = analyze_shell_command_policy(tokens)
             repository_requires_approval = policy.inspect_git_repository and (
                 cwd_is_unknown
@@ -2059,7 +2084,8 @@ class Bash(BaseTool[BashArgs, CapturedShellResult, BashToolConfig, BaseToolState
                 )
             )
             if not (
-                policy.requires_approval
+                cwd_became_unknown
+                or policy.requires_approval
                 or repository_requires_approval
                 or _unreadable_wrapper_needs_approval(
                     part, self.config.sensitive_file_patterns

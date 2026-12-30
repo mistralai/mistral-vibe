@@ -967,6 +967,7 @@ def processes_from_public(state: PublicSessionState) -> list[BackgroundProcess]:
         BackgroundProcess(
             process_id=process.process_id,
             command=process.command,
+            description=process.description,
             status=process.status,
             exit_code=process.exit_code,
             started_at=round(

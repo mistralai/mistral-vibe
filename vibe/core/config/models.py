@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
@@ -29,11 +30,11 @@ from vibe.config_values import (
 from vibe.core.config._defaults import (
     DEFAULT_MISTRAL_BROWSER_AUTH_API_BASE_URL,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
+    DEFAULT_MISTRAL_SERVER_URL,
 )
 from vibe.core.paths import SESSION_LOG_DIR
 from vibe.core.types import Backend
 from vibe.utils.platform import is_windows
-from vibe.utils.session_environment import session_getenv
 
 logger = logging.getLogger(__name__)
 
@@ -132,11 +133,22 @@ class MissingAPIKeyError(RuntimeError):
 _GROUP_CONFIG = ConfigDict(extra="ignore", validate_default=True)
 
 
+MAX_TIMEOUT_SECONDS = 1_000_000_000
+
+
+def refuse_bool_seconds(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("must be a number of seconds, not a boolean")
+    return value
+
+
 class ProjectContextConfig(BaseModel):
     model_config = _GROUP_CONFIG
 
     default_commit_count: int = 5
-    timeout_seconds: float = 2.0
+    timeout_seconds: Annotated[float, BeforeValidator(refuse_bool_seconds)] = Field(
+        default=2.0, gt=0, le=MAX_TIMEOUT_SECONDS, allow_inf_nan=False
+    )
 
 
 class ExperimentsConfig(BaseModel):
@@ -473,13 +485,19 @@ class _MCPBase(BaseModel):
         description="Optional description of what the server is for. Tool search "
         "matches it and shows it once one of the server's tools is found.",
     )
-    startup_timeout_sec: float = Field(
+    startup_timeout_sec: Annotated[float, BeforeValidator(refuse_bool_seconds)] = Field(
         default=10.0,
         gt=0,
+        le=MAX_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
         description="Timeout in seconds for the server to start and initialize.",
     )
-    tool_timeout_sec: float = Field(
-        default=60.0, gt=0, description="Timeout in seconds for tool execution."
+    tool_timeout_sec: Annotated[float, BeforeValidator(refuse_bool_seconds)] = Field(
+        default=60.0,
+        gt=0,
+        le=MAX_TIMEOUT_SECONDS,
+        allow_inf_nan=False,
+        description="Timeout in seconds for tool execution.",
     )
     sampling_enabled: bool = Field(
         default=False,
@@ -610,19 +628,37 @@ class MCPStaticAuth(BaseModel):
             )
         return self
 
-    def http_headers(self) -> dict[str, str]:
+    def http_headers(self, *, url: str | None = None) -> dict[str, str]:
+        from vibe.utils.api_keys import mcp_api_key
+
         hdrs = dict(self.headers)
         has_explicit_api_key_header = any(
             name.lower() == self.api_key_header.lower() for name in hdrs
         )
-        if (
-            not has_explicit_api_key_header
-            and self.api_key_env
-            # The session's environment, else the process's: never a stored
-            # provider key (keyring, ``.env``), which this variable may name.
-            and (token := session_getenv(self.api_key_env))
-        ):
-            hdrs[self.api_key_header] = self.api_key_format.format(token=token)
+        if has_explicit_api_key_header or not self.api_key_env:
+            return hdrs
+        token = mcp_api_key(
+            self.api_key_env,
+            mistral_endpoint=(url or "").removesuffix("/")
+            == f"{DEFAULT_MISTRAL_SERVER_URL}/mcp",
+        )
+        if not token:
+            return hdrs
+        try:
+            value = self.api_key_format.format(token=token).strip(" \t")
+        except (ValueError, LookupError, AttributeError, TypeError, OverflowError):
+            logger.warning(
+                "Ignored api_key_env %r: invalid api_key_format", self.api_key_env
+            )
+            return hdrs
+        if not _HEADER_VALUE_PATTERN.fullmatch(value):
+            logger.warning(
+                "Ignored api_key_env %r: api_key_format with its value is "
+                "not a valid HTTP header value (printable ASCII on one line)",
+                self.api_key_env,
+            )
+            return hdrs
+        hdrs[self.api_key_header] = value
         return hdrs
 
 
@@ -682,7 +718,7 @@ class _MCPHttpFields(BaseModel):
 
     def http_headers(self) -> dict[str, str]:
         if isinstance(self.auth, MCPStaticAuth):
-            return self.auth.http_headers()
+            return self.auth.http_headers(url=self.url)
         return {}
 
 

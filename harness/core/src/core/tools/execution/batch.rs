@@ -103,7 +103,13 @@ pub(crate) fn start_tool_batch(
         observations.extend(call_observations);
     }
     Ok(ToolBatchTransition {
-        resolution: resolve_tool_batch(ToolBatch { executions }, effects),
+        resolution: resolve_tool_batch(
+            ToolBatch {
+                unknown: Default::default(),
+                executions,
+            },
+            effects,
+        ),
         observations,
         program_calls,
         connector_guidance_printed,
@@ -170,7 +176,7 @@ fn start_tool_execution(
             ProgramOutcome::Pending(execution) => Ok((
                 ToolExecution {
                     call,
-                    state: ToolExecutionState::ProgramPending { execution },
+                    state: ToolExecutionState::program_pending(*execution),
                 },
                 effects,
                 observations,
@@ -185,7 +191,7 @@ fn start_tool_execution(
                 let finalized = finalize_top_level_result(
                     tools,
                     &call,
-                    LargeOutputSource::RunTypescript,
+                    LargeOutputSource::run_typescript(),
                     *completed,
                 )?;
                 observations.extend(finalized.observations);
@@ -218,10 +224,7 @@ fn start_tool_execution(
                 let completed = completed_top_level_result(
                     tools,
                     &call,
-                    LargeOutputSource::Direct {
-                        call: pending.call,
-                        duration_ms: None,
-                    },
+                    pending.large_output_source(None),
                     result,
                 );
                 return Ok((
@@ -269,10 +272,11 @@ fn earlier_siblings(
                 return None;
             }
             match &execution.state {
-                ToolExecutionState::ProgramPending { execution: program } => tools
-                    .with_program_context(|context| {
-                        running_program_calls(context, &execution.call.id, program)
-                    }),
+                ToolExecutionState::ProgramPending {
+                    execution: program, ..
+                } => tools.with_program_context(|context| {
+                    running_program_calls(context, &execution.call.id, program)
+                }),
                 _ => finished_now
                     .iter()
                     .rev()
@@ -299,7 +303,10 @@ fn advance_program(
         accepted_results,
         warning,
     } = {
-        let ToolExecutionState::ProgramPending { execution: program } = &mut execution.state else {
+        let ToolExecutionState::ProgramPending {
+            execution: program, ..
+        } = &mut execution.state
+        else {
             return Err(CoreError::invariant(
                 "program advance requires a pending program execution",
             ));
@@ -322,7 +329,7 @@ fn advance_program(
             let finalized = finalize_top_level_result(
                 tools,
                 &parent_call,
-                LargeOutputSource::RunTypescript,
+                LargeOutputSource::run_typescript(),
                 *completed,
             )?;
             execution.state = finalized.state;
@@ -405,7 +412,7 @@ fn finalize_tool_result(
         ResultDisposition::Write(pending) => {
             let origin = match source {
                 LargeOutputSource::Direct { .. } => "direct",
-                LargeOutputSource::RunTypescript => "run_typescript",
+                LargeOutputSource::RunTypescript { .. } => "run_typescript",
             };
             let action_id = action_id::filesystem("write", origin, &model_call.id);
             let action = Action::filesystem_write(
@@ -415,11 +422,7 @@ fn finalize_tool_result(
                 pending.serialized().to_string(),
             );
             Ok(FinalizedTopLevelResult {
-                state: ToolExecutionState::AwaitingLargeOutputWrite {
-                    action_id,
-                    source,
-                    pending,
-                },
+                state: ToolExecutionState::awaiting_large_output_write(action_id, source, pending),
                 actions: vec![action],
                 observations: vec![observation],
             })
@@ -434,14 +437,16 @@ fn completed_top_level_result(
     result: ToolResult,
 ) -> FinalizedTopLevelResult {
     let mut observations = match source {
-        LargeOutputSource::Direct { call, duration_ms } => vec![accepted_direct_result(
+        LargeOutputSource::Direct {
+            call, duration_ms, ..
+        } => vec![accepted_direct_result(
             tools.turn_id,
             &model_call.id,
             &call,
             result.clone(),
             duration_ms,
         )],
-        LargeOutputSource::RunTypescript => Vec::new(),
+        LargeOutputSource::RunTypescript { .. } => Vec::new(),
     };
     observations.push(tool_execution_finished(
         tools.turn_id,
@@ -570,7 +575,7 @@ fn resolve_tool_batch(batch: ToolBatch, actions: Vec<Action>) -> ToolBatchResolu
             .executions
             .into_iter()
             .map(|execution| {
-                let ToolExecutionState::Completed { message } = execution.state else {
+                let ToolExecutionState::Completed { message, .. } = execution.state else {
                     unreachable!();
                 };
                 message
@@ -598,7 +603,7 @@ pub(crate) fn finish_tool_batch_action(
         .iter()
         .position(|execution| match &execution.state {
             ToolExecutionState::Direct(pending) => pending.awaits_tool(action_id),
-            ToolExecutionState::ProgramPending { execution } => {
+            ToolExecutionState::ProgramPending { execution, .. } => {
                 execution.handles_tool_action(action_id)
             }
             ToolExecutionState::AwaitingLargeOutputWrite { .. } => false,
@@ -639,10 +644,7 @@ pub(crate) fn finish_tool_batch_action(
                 let finalized = finalize_tool_result(
                     tools,
                     &execution.call,
-                    LargeOutputSource::Direct {
-                        call: pending.call.clone(),
-                        duration_ms,
-                    },
+                    pending.large_output_source(duration_ms),
                     result,
                     false,
                 )?;
@@ -732,8 +734,9 @@ pub(crate) fn finish_tool_batch_approval(
     determinism: DeterminismContext,
 ) -> Result<ToolBatchTransition, CoreError> {
     for execution_index in 0..batch.executions.len() {
-        let ToolExecutionState::ProgramPending { execution: program } =
-            &mut batch.executions[execution_index].state
+        let ToolExecutionState::ProgramPending {
+            execution: program, ..
+        } = &mut batch.executions[execution_index].state
         else {
             continue;
         };
@@ -833,14 +836,10 @@ pub(crate) fn finish_tool_batch_approval(
         Ok(ApprovalOutcome::Reject) => approval_rejected_result(reason.clone()),
         Err(failure_reason) => approval_failed_result(failure_reason),
     };
-    let call = pending.call.clone();
     let completed = completed_top_level_result(
         tools,
         &execution.call,
-        LargeOutputSource::Direct {
-            call,
-            duration_ms: None,
-        },
+        pending.large_output_source(None),
         result,
     );
     execution.state = completed.state;
@@ -877,6 +876,7 @@ fn put_error_in_front(state: &mut ToolExecutionState, error: Option<Vec<ContentB
         Some(error),
         ToolExecutionState::Completed {
             message: Message::Tool { content, .. },
+            ..
         },
     ) = (error, state)
     {
@@ -885,9 +885,11 @@ fn put_error_in_front(state: &mut ToolExecutionState, error: Option<Vec<ContentB
 }
 
 fn completed_external_tool_state(call: &ToolCall, result: &ToolResult) -> ToolExecutionState {
-    ToolExecutionState::Completed {
-        message: model_tool_result_message(call.id.clone(), call.name.clone(), result),
-    }
+    ToolExecutionState::completed(model_tool_result_message(
+        call.id.clone(),
+        call.name.clone(),
+        result,
+    ))
 }
 
 #[derive(Clone)]
@@ -913,9 +915,9 @@ fn locate_tool_hook(batch: &ToolBatch, action_id: &str) -> Option<ToolHookLocati
                     });
                 }
             }
-            ToolExecutionState::ProgramPending { execution: program }
-                if program.handles_hook_action(action_id) =>
-            {
+            ToolExecutionState::ProgramPending {
+                execution: program, ..
+            } if program.handles_hook_action(action_id) => {
                 return Some(ToolHookLocation::Program {
                     execution_index,
                     hook_action_id: action_id.to_string(),
@@ -964,7 +966,7 @@ pub(crate) fn finish_tool_batch_hook(
                         let (result, warning) =
                             pending.invalid_pre_hook_arguments(&detail, tools.turn_id)?;
                         observations.push(warning);
-                        Some((result, pending.call.clone()))
+                        Some((result, pending.large_output_source(duration_ms)))
                     }
                     EffectiveCall::Valid(effective_call) => {
                         match tools.admit(&effective_call) {
@@ -979,10 +981,7 @@ pub(crate) fn finish_tool_batch_hook(
                                 let completed = completed_top_level_result(
                                     tools,
                                     &execution.call,
-                                    LargeOutputSource::Direct {
-                                        call: effective_call,
-                                        duration_ms: None,
-                                    },
+                                    pending.large_output_source_for(effective_call, None),
                                     result,
                                 );
                                 execution.state = completed.state;
@@ -1001,12 +1000,15 @@ pub(crate) fn finish_tool_batch_hook(
                     }
                 },
                 (HookSide::Pre, HookResult::PreToolCall(PreToolCallOutput::Skip { reason })) => {
-                    Some((skipped_tool_result(reason)?, pending.call.clone()))
+                    Some((
+                        skipped_tool_result(reason)?,
+                        pending.large_output_source(duration_ms),
+                    ))
                 }
                 (HookSide::Post, HookResult::PostToolCall { tool_result }) => {
                     observations.extend(pending.post_hook_warning(&tool_result, tools.turn_id));
                     error_in_front = pending.post_hook_keeps_error_in_front(&tool_result);
-                    Some((tool_result, pending.call.clone()))
+                    Some((tool_result, pending.large_output_source(duration_ms)))
                 }
                 (HookSide::Pre, _) => {
                     return Err(CoreError::invalid_command(
@@ -1019,14 +1021,9 @@ pub(crate) fn finish_tool_batch_hook(
                     ));
                 }
             };
-            if let Some((result, call)) = finished {
-                let finalized = finalize_tool_result(
-                    tools,
-                    &execution.call,
-                    LargeOutputSource::Direct { call, duration_ms },
-                    result,
-                    error_in_front,
-                )?;
+            if let Some((result, source)) = finished {
+                let finalized =
+                    finalize_tool_result(tools, &execution.call, source, result, error_in_front)?;
                 execution.state = finalized.state;
                 effects.extend(finalized.actions);
                 observations.extend(finalized.observations);
@@ -1037,7 +1034,9 @@ pub(crate) fn finish_tool_batch_hook(
             hook_action_id,
         } => {
             if let (
-                ToolExecutionState::ProgramPending { execution: program },
+                ToolExecutionState::ProgramPending {
+                    execution: program, ..
+                },
                 HookResult::PostToolCall { tool_result },
             ) = (&batch.executions[execution_index].state, &result)
             {
@@ -1097,10 +1096,7 @@ pub(crate) fn fail_tool_batch_hook(
             let finalized = finalize_tool_result(
                 tools,
                 &execution.call,
-                LargeOutputSource::Direct {
-                    call: pending.call.clone(),
-                    duration_ms: pending.run_duration_ms(determinism.time_unix_ms),
-                },
+                pending.large_output_source(pending.run_duration_ms(determinism.time_unix_ms)),
                 result,
                 false,
             )?;
@@ -1257,7 +1253,7 @@ mod tests {
     #[test]
     fn malformed_control_tool_arguments_preserve_the_provider_error() {
         let mut message = assistant_tool("run_typescript", json!({}));
-        let Message::Assistant { content } = &mut message else {
+        let Message::Assistant { content, .. } = &mut message else {
             unreachable!()
         };
         let AssistantPart::Semantic(AssistantSemanticPart::ToolCall { arguments, .. }) =
@@ -1266,6 +1262,7 @@ mod tests {
             unreachable!()
         };
         *arguments = ToolArguments::InvalidJson {
+            unknown: Default::default(),
             raw: "{".to_string(),
             error: "tool arguments were not valid JSON at line 1 column 2".to_string(),
         };

@@ -213,10 +213,9 @@ def shadowing_layer(
         return None
     if is_key_dropped_in_layer(name, target):
         return origin
-    if (
-        name == TELEMETRY_KEY
-        and target in OFF_ONLY_LAYERS
-        and not config.enable_telemetry
+    if target in OFF_ONLY_LAYERS and (
+        (name == TELEMETRY_KEY and not config.enable_telemetry)
+        or (name == "enable_auto_approve" and not config.enable_auto_approve)
     ):
         return origin
     rank = names.index(origin) if origin in names else -1

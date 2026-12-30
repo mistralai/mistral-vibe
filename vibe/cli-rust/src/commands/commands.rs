@@ -8,6 +8,7 @@ use crate::skill::Skill;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     PrMonitoring,
+    Sandbox,
     StorageUsage,
 }
 
@@ -15,6 +16,7 @@ impl Feature {
     pub fn is_on(self, app: &App) -> bool {
         match self {
             Self::PrMonitoring => app.artifacts_modal.enabled,
+            Self::Sandbox => app.config_screen.sandbox_available,
             Self::StorageUsage => app.storage.enabled,
         }
     }
@@ -94,11 +96,13 @@ impl Command {
 const COMMANDS: &[Command] = &[
     cmd(&["/help"], "Show help message", true),
     cmd(&["/config"], "Edit config settings", false),
+    cmd(&["/sandbox"], "Open sandbox settings in Permissions", false).requires(Feature::Sandbox),
     cmd(&["/model"], "Select active model", true).after_jobs(),
     cmd(&["/thinking", "/effort"], "Select thinking level", true).args("[level]").after_jobs(),
     cmd(&["/reload"], "Reload configuration, agent instructions, and skills from disk", false),
     cmd(&["/clear", "/new"], "Start a new conversation. Optionally pass a prompt to seed it.", false).args("[prompt]").drops_queue(),
     cmd(&["/copy"], "Copy the last agent message to the clipboard", true),
+    cmd(&["/export"], "Save the conversation as a Markdown file", true).args("[path]"),
     cmd(&["/find"], "Search messages and tool output in the conversation", true).args("[query]"),
     cmd(&["/raw"], "Show agent messages as raw Markdown for easier copying", true).args("[on|off]"),
     cmd(&["/log"], "Show path to current interaction log file", true),

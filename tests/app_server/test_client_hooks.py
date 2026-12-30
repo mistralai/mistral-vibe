@@ -4253,7 +4253,9 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
         cast(Any, relocated_incoming), cast(Any, previous)
     )
     assert relocated_ctx.hooks is not None
-    relocated_handler = relocated_ctx.hooks.handlers.pre_llm_call[
+    # The context types hooks as the any-runtime CompiledHooks protocol; this
+    # section rebuilds a local context, whose compiled hooks carry handlers.
+    relocated_handler = cast(Any, relocated_ctx.hooks).handlers.pre_llm_call[
         main_hooks.specs[0].binding_id
     ]
     relocated_result = await relocated_handler(
@@ -4294,13 +4296,20 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
         _record_client_hook_outcome=lambda *args: failed_outcomes.append(args),
     )
     old_sink.bind(failed_adapter._record_client_hook_outcome)
+
+    async def _noop_close_session(_session: Any) -> None:
+        return None
+
     host_stub = object.__new__(UnifiedHarnessBackendHostAdapter)
     host_stub._adapters = cast(Any, {"root-1": failed_adapter})
     await host_stub._rollback_failed_open(
         cast(
             Any,
             SimpleNamespace(
-                session=replacement_session, host=SimpleNamespace(runtime_type="local")
+                session=replacement_session,
+                host=SimpleNamespace(
+                    runtime_type="local", close_session=_noop_close_session
+                ),
             ),
         ),
         cast(Any, prev_adapter),
@@ -4324,7 +4333,10 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
         cast(
             Any,
             SimpleNamespace(
-                session=replacement_session, host=SimpleNamespace(runtime_type="local")
+                session=replacement_session,
+                host=SimpleNamespace(
+                    runtime_type="local", close_session=_noop_close_session
+                ),
             ),
         ),
         cast(Any, prev_adapter),
@@ -4332,6 +4344,133 @@ async def test_target_idle_child_rebind_root_reload_main_match_and_no_noop_clien
     old_sink.record("pre_llm", "allow", "block")
     assert winner_outcomes == [("pre_llm", "allow", "block")]
     assert len(restored_outcomes) == 1
+
+
+@pytest.mark.asyncio
+async def test_target_relocation_preserves_client_hooks_into_context_hooks(
+    tmp_path: Path,
+) -> None:
+    """A target relocation that preserves client hooks merges their bindings
+    target-shaped into context.hooks, so the hook sync and the first turn's
+    start write the client definitions to the target Core.
+    """
+    from dataclasses import dataclass
+
+    from vibe.app_server._client_hooks import (
+        ClientHookOutcomeSink,
+        with_outcome_recorder,
+    )
+    from vibe.app_server._hook_compile import (
+        CompiledTargetHooks,
+        ForeignHookDefinition,
+        TargetHookBinding,
+        compile_target_hooks,
+    )
+    from vibe.app_server._target_hooks import target_hook_definitions
+    from vibe.app_server._unified_harness_backend_adapter import (
+        _preserve_open_session_client_hooks,
+    )
+
+    @dataclass(frozen=True)
+    class _CtxStub:
+        hooks: Any
+        client_hooks: Any
+        client_hook_outcomes: ClientHookOutcomeSink
+        hook_type_counts: Any = None
+        post_agent_scoped_hooks_count: int = 0
+        post_agent_main_hooks_count: int = 0
+        client_hook_type_counts: Any = None
+        client_hook_strict_count: int = 0
+        client_hook_fail_open_count: int = 0
+
+    main_hooks = compile_client_hooks(
+        [
+            ClientHookDefinitionParams(
+                id="relocated-gate", type="pre_tool", on_error="block"
+            )
+        ],
+        _FakeHookRunner(lambda _: ClientHookInvokeResponse()),
+    )
+    old_sink = ClientHookOutcomeSink()
+    new_sink = ClientHookOutcomeSink()
+    bound_main_hooks = with_outcome_recorder(main_hooks, old_sink.record)
+    command_hooks = compile_target_hooks([
+        ForeignHookDefinition(
+            name="cmd-hook", point="pre_tool", command="echo hi", order=0
+        )
+    ])
+    rebuilt = _CtxStub(
+        hooks=command_hooks,
+        client_hooks=None,
+        client_hook_outcomes=new_sink,
+        hook_type_counts={},
+        client_hook_type_counts={},
+    )
+    previous = _CtxStub(
+        hooks=command_hooks,
+        client_hooks=bound_main_hooks,
+        client_hook_outcomes=old_sink,
+        hook_type_counts={},
+        client_hook_type_counts={},
+    )
+
+    preserved_ctx = _preserve_open_session_client_hooks(
+        cast(Any, rebuilt), cast(Any, previous), on_target=True
+    )
+
+    # The preserved client hooks share the previous session's outcome sink,
+    # which the new adapter rebinds to its own recorder.
+    assert preserved_ctx.client_hooks is not None
+    preserved_client_hooks = preserved_ctx.client_hooks
+    assert preserved_client_hooks.specs == main_hooks.specs
+    assert preserved_client_hooks.runner is main_hooks.runner
+    assert preserved_client_hooks.on_outcome is not None
+    assert preserved_ctx.client_hook_outcomes is old_sink
+    outcomes: list[tuple[Any, ...]] = []
+    old_sink.bind(lambda *args: outcomes.append(args))
+    preserved_client_hooks.on_outcome("pre_tool", "allow", "allow")
+    assert outcomes == [("pre_tool", "allow", "allow")]
+
+    # The client bindings are merged target-shaped into context.hooks, after
+    # the command hooks' bindings, with no local-runtime handlers.
+    assert preserved_ctx.hooks is not None
+    assert isinstance(preserved_ctx.hooks, CompiledTargetHooks)
+    bindings = preserved_ctx.hooks.bindings
+    assert [b.id for b in bindings] == ["user:cmd-hook", main_hooks.specs[0].binding_id]
+    assert all(isinstance(b, TargetHookBinding) for b in bindings)
+    assert bindings[1].point == "pre_tool_call"
+    assert bindings[1].order > bindings[0].order
+    # The command specs are untouched; client specs resolve from client_hooks.
+    assert [s.id for s in preserved_ctx.hooks.specs] == ["user:cmd-hook"]
+
+    # End to end: what the target Core is told (the hook sync's write and the
+    # first turn's start both read this) now includes the client definition.
+    defs = target_hook_definitions(
+        preserved_ctx.hooks, client_hooks=preserved_ctx.client_hooks
+    )
+    assert [(d.type, d.name) for d in defs] == [
+        ("pre_tool_call", "user:cmd-hook"),
+        ("pre_tool_call", main_hooks.specs[0].binding_id),
+    ]
+
+    # Local behavior unchanged: the local branch still merges with the local
+    # merge_client_hooks and keeps its handlers.
+    from mistralai_vibe_local_harness.vibe._hook_config import (
+        CompiledHooks as LocalCompiledHooks,
+    )
+
+    local_rebuilt = _CtxStub(
+        hooks=LocalCompiledHooks(),
+        client_hooks=None,
+        client_hook_outcomes=new_sink,
+        hook_type_counts={},
+        client_hook_type_counts={},
+    )
+    local_preserved = _preserve_open_session_client_hooks(
+        cast(Any, local_rebuilt), cast(Any, previous)
+    )
+    assert local_preserved.client_hooks is not None
+    assert any(b.id.startswith("client:") for b in local_preserved.hooks.bindings)
 
 
 @pytest.mark.asyncio

@@ -85,7 +85,7 @@ UNLISTED_SUBAGENT_REASON = (
 )
 
 TARGET_PERMISSION_POLICY: Mapping[str, JsonValue] = {"default": "ask", "rules": []}
-"""The ``AgentConfig.permission_policy`` every target Session starts with."""
+"""The ``AgentHarnessState.permission_policy`` every target Session starts with."""
 
 
 class AnswerRejectedError(Exception):
@@ -590,28 +590,22 @@ class ApprovalGate:
                 _deny(rules.reason or "Tool execution denied by approval policy"),
                 line.make("skip", "never", "never", reason="policy_deny"),
             )
-        allow_once = (
-            _ALLOW_ONCE_OUTSIDE_DEFAULT_SCOPE
-            if approval.outside_default_scope
-            else _ALLOW_ONCE
-        )
+        allow_once = _allow_once_for(approval)
         if self.mode.bypass():
             return _Decided(allow_once, line.make("execute", "always", "bypass"))
-        if approval.outside_default_scope:
-            if _allowlisted_unguarded(tool, approval, rules):
-                return _Decided(allow_once, line.allowed(rules))
-            return await self._ask_user(approval, tool, rules, None)
-        if not self._uses_policy_for(tool):
+        if not self._uses_policy_for(tool, approval, rules):
             held = _held(tool, approval, rules)
             if held is not None:
                 return await self._ask_user(approval, tool, held, None)
-            if rules.decision == "allow":
+            if rules.decision == "allow" and (
+                not approval.outside_default_scope or rules.secret_dump is None
+            ):
                 # The local runtime asks its rules only in the ``ask`` mode:
                 # an ``allow`` mode's call reports no reason there.
                 return _Decided(
-                    _ALLOW_ONCE,
+                    allow_once,
                     line.make("execute", "always", "config")
-                    if mode == "allow"
+                    if mode == "allow" and not approval.outside_default_scope
                     else line.allowed(rules),
                 )
             return await self._ask_user(
@@ -666,7 +660,7 @@ class ApprovalGate:
         match answer.decision:
             case Allow(note=note):
                 return _Decided(
-                    _ALLOW_ONCE,
+                    _allow_once_for(approval),
                     line.make("execute", "always", "smart", note=note),
                     Settlement("allowed", "policy", None),
                 )
@@ -694,7 +688,7 @@ class ApprovalGate:
     ) -> _Decided | None:
         # A tool call policy's prompt has reasons of its own (a classifier's,
         # a guard's), which the gate does not report yet.
-        policy_asks = not approval.outside_default_scope and self._uses_policy_for(tool)
+        policy_asks = self._uses_policy_for(tool, approval, rules)
         line = _LineFor(approval, None if policy_asks else _asked_reason(rules))
         if not self.mode.can_ask_user():
             # Nobody can answer a headless prompt; deny as the headless CLI does.
@@ -728,7 +722,7 @@ class ApprovalGate:
                 if self.timeouts is not None and wait_started_ms is not None
                 else 0
             )
-            uses_policy = self._uses_policy_for(tool)
+            uses_policy = self._uses_policy_for(tool, approval, rules)
             early, allowed, rules = await self._recheck_rules(
                 approval, tool, rules, line, uses_policy=uses_policy
             )
@@ -851,8 +845,6 @@ class ApprovalGate:
         *,
         uses_policy: bool,
     ) -> tuple[_Decided | None, tuple[RuleAnswer, str | None] | None, RuleAnswer]:
-        if approval.outside_default_scope:
-            return None, None, rules
         recheck_memorable_allow = (
             uses_policy
             and rules.decision == "allow"
@@ -879,11 +871,13 @@ class ApprovalGate:
             held = _held(tool, approval, again)
             early = (
                 _Decided(
-                    _ALLOW_ONCE,
+                    _allow_once_for(approval),
                     line.allowed(again),
                     Settlement("allowed", "user", None),
                 )
-                if again.decision == "allow" and held is None
+                if again.decision == "allow"
+                and held is None
+                and (not approval.outside_default_scope or again.secret_dump is None)
                 else None
             )
             return early, None, again if held is None else held
@@ -1048,12 +1042,13 @@ class ApprovalGate:
         self, tool: GatedTool, approval: OpenApproval, profile: str | None
     ) -> RuleAnswer:
         try:
-            return await self.rules.decide(
+            answer = await self.rules.decide(
                 tool.route, approval.arguments, profile=profile
             )
         except Exception:
             logger.warning("Permission rules failed; asking the user", exc_info=True)
             return RuleAnswer("ask", grantable=False)
+        return _normalize_outside_rules(approval, answer)
 
     def _mode_of(self, tool: GatedTool) -> ToolMode:
         if tool.gate in {ToolGate.BUILTIN, ToolGate.NEVER}:
@@ -1090,8 +1085,12 @@ class ApprovalGate:
     def _uses_policy(self) -> bool:
         return self.policy is not None and self.mode.smart_approve()
 
-    def _uses_policy_for(self, tool: GatedTool) -> bool:
-        if not self._uses_policy():
+    def _uses_policy_for(
+        self, tool: GatedTool, approval: OpenApproval, rules: RuleAnswer
+    ) -> bool:
+        if not self._uses_policy() or (
+            approval.outside_default_scope and rules.authorized_path is None
+        ):
             return False
         # Provided tools explicitly pinned to "ask" route through Vibe's
         # permission resolver and prompt the user directly, never Smart Approve.
@@ -1104,7 +1103,6 @@ class ApprovalGate:
         return guard_of(
             self._gated_call(approval),
             self._rule_outcome(rules, "rules" if rules.decision == "allow" else None),
-            resolved_path=approval.resolved_path,
         )
 
     def _rule_outcome(
@@ -1133,6 +1131,7 @@ class ApprovalGate:
             tool_id=gated_tool(approval.tool_id, builtin=approval.builtin).route,
             arguments=approval.arguments,
             can_ask_user=self.mode.can_ask_user(),
+            resolved_path=approval.resolved_path,
         )
 
     async def _write(self, line: ApprovalLine) -> None:
@@ -1174,19 +1173,48 @@ def scoped_permissions(
     ]
 
 
-def _allowlisted_unguarded(
-    tool: GatedTool, approval: OpenApproval, rules: RuleAnswer
-) -> bool:
+_PATH_GRANT_KINDS = frozenset({"path", "paths_under", "reads_under"})
+
+
+def _allow_once_for(approval: OpenApproval) -> Mapping[str, JsonValue]:
     return (
-        rules.decision == "allow"
-        and rules.allow_source == "rule"
-        and rules.secret_dump is None
-        and rules.authorized_path is not None
-        and approval.resolved_path is not None
-        and os.path.normcase(rules.authorized_path)
-        == os.path.normcase(approval.resolved_path)
-        and _protected_write(tool, approval) is None
+        _ALLOW_ONCE_OUTSIDE_DEFAULT_SCOPE
+        if approval.outside_default_scope
+        else _ALLOW_ONCE
     )
+
+
+def _normalize_outside_rules(approval: OpenApproval, rules: RuleAnswer) -> RuleAnswer:
+    if not approval.outside_default_scope or rules.decision == "deny":
+        return rules
+    resolved_path = approval.resolved_path
+    if (
+        not resolved_path
+        or not resolved_path.strip()
+        or rules.authorized_path is None
+        or os.path.normcase(rules.authorized_path) != os.path.normcase(resolved_path)
+    ):
+        return replace(
+            rules,
+            decision="ask",
+            grantable=False,
+            authorized_path=None,
+            remembered_by=frozenset(),
+        )
+    normalized = replace(rules, remembered_by=frozenset())
+    if normalized.decision == "allow" and not (
+        normalized.allow_source == "rule"
+        or (
+            normalized.allow_source == "session_grant"
+            and _PATH_GRANT_KINDS.intersection(
+                (normalized.grant_scope_kind or "").split(",")
+            )
+        )
+    ):
+        return replace(
+            normalized, decision="ask", allow_source=None, grant_scope_kind=None
+        )
+    return normalized
 
 
 def _remembers(approval: OpenApproval, rules: RuleAnswer, guard: Guard | None) -> bool:

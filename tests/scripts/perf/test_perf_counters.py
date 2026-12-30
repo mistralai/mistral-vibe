@@ -216,6 +216,50 @@ def test_one_launch_through_posix_spawn_counts_one_spawn(tmp_path: Path) -> None
     assert spawns == {"spawn:true": 1, "spawn:false": 1}
 
 
+_OPENER = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {perf!r})
+import counters
+home = Path({home!r})
+probe = counters.Counters({{"home": home}}, source_roots=(Path({source!r}),))
+probe.install()
+with open(home / "private.json", "xb", opener=lambda p, f: os.open(p, f, 0o600)):
+    pass
+with open(home / "plain.json", "wb"):
+    pass
+os.close(os.open(home / "raw.lock", os.O_WRONLY | os.O_CREAT))
+os.close(os.open(home / "raw.lock", os.O_WRONLY | os.O_CREAT))
+print(json.dumps(probe.snapshot()["counts"]))
+"""
+
+
+@pytest.mark.timeout(60)
+def test_an_open_through_an_opener_counts_one_opening(tmp_path: Path) -> None:
+    # The opener's os.open raises its own "open" event for the same path.
+    script = tmp_path / "opener.py"
+    script.write_text(
+        textwrap.dedent(_OPENER).format(
+            perf=str(Path(counters.__file__).parent),
+            home=str(tmp_path),
+            source=str(tmp_path),
+        )
+    )
+
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    counts = json.loads(result.stdout)
+    assert counts["open_write:home:private.json"] == 1
+    assert counts["open_write:home:plain.json"] == 1
+    assert counts["open_write:home:raw.lock"] == 2
+
+
 def test_a_symlinked_root_matches_paths_through_the_link_and_the_target(
     tmp_path: Path,
 ) -> None:

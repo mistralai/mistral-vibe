@@ -1171,6 +1171,12 @@ def test_a_new_run_resumes_the_session_over_a_new_connection(
     # Prepare
     sandbox_dir = (tmp_path / "sandbox").resolve()
     sandbox_dir.mkdir()
+    skill_dir = Path(os.environ["VIBE_HOME"]) / "skills" / "lookup"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: lookup\ndescription: Look up a record.\n---\nUse kb.lookup.\n",
+        encoding="utf-8",
+    )
     first_out, second_out = tmp_path / "first", tmp_path / "second"
     session_id, first = _first_run(e2e_workdir, socket_path, sandbox_dir, first_out)
     nudge = tmp_path / "nudge.md"

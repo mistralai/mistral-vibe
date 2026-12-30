@@ -17,9 +17,9 @@ def parses(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     calls: list[Path] = []
     parse = dotenv_file._parse
 
-    def counted(path: Path):
+    def counted(path: Path, *, interpolate: bool):
         calls.append(path)
-        return parse(path)
+        return parse(path, interpolate=interpolate)
 
     monkeypatch.setattr(dotenv_file, "_parse", counted)
     return calls
@@ -86,11 +86,11 @@ def test_a_read_that_never_returns_holds_up_no_other_caller(
     release = threading.Event()
     parse = dotenv_file._parse
 
-    def maybe_wedged(path: Path):
+    def maybe_wedged(path: Path, *, interpolate: bool):
         if path == wedged_path:
             entered.set()
             release.wait()
-        return parse(path)
+        return parse(path, interpolate=interpolate)
 
     monkeypatch.setattr(dotenv_file, "_parse", maybe_wedged)
     file = DotenvFile()
@@ -125,9 +125,9 @@ def test_a_slow_parse_of_an_older_version_never_replaces_a_newer_read(
     slow_once = [True]
     parses: list[Path] = []
 
-    def slow_first(read_path: Path):
+    def slow_first(read_path: Path, *, interpolate: bool):
         parses.append(read_path)
-        result = parse(read_path)
+        result = parse(read_path, interpolate=interpolate)
         if slow_once[0]:
             slow_once[0] = False
             entered.set()

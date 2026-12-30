@@ -157,6 +157,7 @@ class ConfigView(ProtocolModel):
     crash_reports_enabled: bool = False
     experimental_enable_registry_skills: bool = False
     enable_pr_monitoring: bool = True
+    experimental_enable_sandbox: bool = False
     # Hides or shows the storage UI only: storage/usage/* answer either way.
     experimental_enable_storage_usage: bool = False
     # The organization's or the user's choice, else the GrowthBook rollout's,

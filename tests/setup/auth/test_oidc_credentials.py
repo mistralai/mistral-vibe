@@ -15,6 +15,7 @@ import threading
 from threading import Event, get_ident
 import time
 import traceback
+from typing import Literal
 
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 import httpx2
@@ -3218,7 +3219,7 @@ async def test_macos_store_routes_through_security_cli_without_unrestricted_acl(
             )
         raise AssertionError(f"Unexpected security command: {args}")
 
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _run)
     clear_oidc_token_cache()
 
     store = OidcCredentialStore()
@@ -3261,7 +3262,7 @@ async def test_macos_store_wraps_security_timeout_without_leaking_secrets(
             raise subprocess.CalledProcessError(44, args, stderr="not found")
         raise subprocess.TimeoutExpired(args, timeout=60)
 
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _timeout)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _timeout)
     clear_oidc_token_cache()
 
     store = OidcCredentialStore()
@@ -3289,7 +3290,7 @@ async def test_macos_store_wraps_security_timeout_without_leaking_secrets(
             raise subprocess.CalledProcessError(44, args, stderr="not found")
         raise subprocess.CalledProcessError(1, args, stderr="keychain locked")
 
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _failed_add)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _failed_add)
     with pytest.raises(KeyringError) as add_exc:
         write_keyring_secret(_SERVICE, _ENTRY, "super-secret-value")
     assert add_exc.value.__cause__ is None
@@ -3356,7 +3357,7 @@ def test_keyring_secret_helpers_honor_disable_env_and_macos_exit_44(
             44, args, stderr="L'élément spécifié est introuvable dans le trousseau."
         )
 
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _not_found_localized)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _not_found_localized)
     assert read_keyring_secret(_SERVICE, _ENTRY) is None
     with pytest.raises(PasswordDeleteError):
         delete_keyring_secret(_SERVICE, _ENTRY)
@@ -3408,7 +3409,7 @@ async def test_macos_conditional_save_restores_previous_tokens_if_add_fails(
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
         raise AssertionError(f"Unexpected security command: {args}")
 
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _run)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _run)
     clear_oidc_token_cache()
 
     store = OidcCredentialStore()
@@ -4315,6 +4316,7 @@ async def test_linux_fallback_sign_out_succeeds_when_default_collection_missing(
     monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
     monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
     monkeypatch.setattr(keyring_utils.sys, "platform", "linux")
+    _clear_linux_display_and_ssh_env(monkeypatch)
 
     class _FakeSecretStorageError(Exception):
         pass
@@ -4350,7 +4352,7 @@ async def test_linux_fallback_sign_out_succeeds_when_default_collection_missing(
             raise AssertionError("should short-circuit on missing collection")
 
         def set_password(self, service: str, username: str, password: str) -> None:
-            raise _FakeItemNotFoundError("Item does not exist!")
+            raise AssertionError("should short-circuit on missing collection")
 
         def delete_password(self, service: str, username: str) -> None:
             raise AssertionError("should short-circuit on missing collection")
@@ -7944,3 +7946,189 @@ async def test_linux_headless_locked_clear_if_current_clears_only_matching_sessi
     assert oidc_session_generation() > before_locked_gen
     assert not OIDC_TOKENS_FILE.path.exists()
     assert (_SERVICE, _ENTRY) in fake_keyring.values
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_state", ["missing", "locked"])
+@pytest.mark.parametrize(
+    "env_vars",
+    [{}, {"SSH_CONNECTION": "10.0.0.1 54321 10.0.0.2 22"}],
+    ids=["headless", "ssh"],
+)
+async def test_linux_secret_service_write_precheck_falls_back_in_headless_and_ssh_sessions(
+    tokens: OidcTokens,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    collection_state: Literal["missing", "locked"],
+    env_vars: dict[str, str],
+) -> None:
+    """VIBE-7885: on headless/SSH Linux with a missing or locked Secret Service
+    default collection, ``OidcCredentialStore.save()`` must fail fast in the
+    write pre-check and fall back to ``linux_file_fallback`` (0600 + notice)
+    without ever calling ``keyring.set_password()``.
+    """
+    import types
+
+    from keyring.backends.SecretService import Keyring as SecretServiceKeyring
+
+    from vibe.utils import keyring as keyring_utils
+
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr(keyring_utils.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    for key, value in env_vars.items():
+        monkeypatch.setenv(key, value)
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeItemNotFoundError(_FakeSecretStorageError):
+        pass
+
+    class _FakeDBusError(Exception):
+        pass
+
+    closed_connections: list[bool] = []
+
+    class _FakeConn:
+        def close(self) -> None:
+            closed_connections.append(True)
+
+    class _FakeCollection:
+        def is_locked(self) -> bool:
+            return collection_state == "locked"
+
+    fake_ss = types.ModuleType("secretstorage")
+    fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+    fake_ss.ItemNotFoundException = _FakeItemNotFoundError  # type: ignore[attr-defined]
+    fake_ss.dbus_init = lambda: _FakeConn()  # type: ignore[attr-defined]
+
+    def _open_collection(*_args: object) -> _FakeCollection:
+        if collection_state == "missing":
+            raise _FakeItemNotFoundError("no default collection")
+        return _FakeCollection()
+
+    fake_ss.Collection = _open_collection  # type: ignore[attr-defined]
+    fake_ss.search_items = lambda *_args: iter(())  # type: ignore[attr-defined]
+    fake_jeepney = types.ModuleType("jeepney")
+    fake_jeepney_wrappers = types.ModuleType("jeepney.wrappers")
+    fake_jeepney_wrappers.DBusErrorResponse = _FakeDBusError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage", fake_ss)
+    monkeypatch.setitem(sys.modules, "jeepney", fake_jeepney)
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", fake_jeepney_wrappers)
+
+    class _HangingPromptSecretService(SecretServiceKeyring):
+        def get_password(self, service: str, username: str) -> str | None:
+            raise AssertionError("read pre-check must prevent prompting")
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            raise AssertionError("write pre-check must prevent gcr-prompter hang")
+
+        def delete_password(self, service: str, username: str) -> None:
+            raise AssertionError("delete pre-check must prevent prompting")
+
+    keyring.set_keyring(_HangingPromptSecretService())
+
+    store = OidcCredentialStore()
+    outcome = await store.save(tokens)
+
+    assert outcome is not None
+    assert outcome.token_store == "linux_file_fallback"
+    assert outcome.fallback_reason == "secret_service"
+    assert outcome.storage_notice is not None
+    assert "Linux keyring is locked in this headless/SSH session" in (
+        outcome.storage_notice
+    )
+    assert OIDC_TOKENS_FILE.path.is_file()
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(OIDC_TOKENS_FILE.path).st_mode) == 0o600
+    assert closed_connections == [True]
+
+    clear_oidc_token_cache()
+    assert await store.load() == tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection_state", ["missing", "locked"])
+async def test_linux_desktop_gui_secret_service_write_precheck_fails_closed_without_hanging(
+    tokens: OidcTokens,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    collection_state: Literal["missing", "locked"],
+) -> None:
+    """On local GUI desktop Linux with a missing or locked Secret Service
+    default collection, the write pre-check fails closed with an actionable
+    locked-keyring error without calling ``keyring.set_password()`` or silently
+    writing plaintext fallback tokens.
+    """
+    import types
+
+    from keyring.backends.SecretService import Keyring as SecretServiceKeyring
+
+    from vibe.utils import keyring as keyring_utils
+
+    monkeypatch.setattr(_oidc_credentials.sys, "platform", "linux")
+    monkeypatch.setattr(keyring_utils.sys, "platform", "linux")
+    monkeypatch.setattr("vibe.utils.platform.sys.platform", "linux")
+    monkeypatch.setenv("VIBE_HOME", str(tmp_path))
+    monkeypatch.delenv(TOKEN_STORE_ENV_VAR, raising=False)
+    _clear_linux_display_and_ssh_env(monkeypatch)
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    class _FakeSecretStorageError(Exception):
+        pass
+
+    class _FakeItemNotFoundError(_FakeSecretStorageError):
+        pass
+
+    class _FakeDBusError(Exception):
+        pass
+
+    class _FakeConn:
+        def close(self) -> None:
+            pass
+
+    class _FakeCollection:
+        def is_locked(self) -> bool:
+            return collection_state == "locked"
+
+    fake_ss = types.ModuleType("secretstorage")
+    fake_ss.SecretStorageException = _FakeSecretStorageError  # type: ignore[attr-defined]
+    fake_ss.ItemNotFoundException = _FakeItemNotFoundError  # type: ignore[attr-defined]
+    fake_ss.dbus_init = lambda: _FakeConn()  # type: ignore[attr-defined]
+
+    def _open_collection(*_args: object) -> _FakeCollection:
+        if collection_state == "missing":
+            raise _FakeItemNotFoundError("no default collection")
+        return _FakeCollection()
+
+    fake_ss.Collection = _open_collection  # type: ignore[attr-defined]
+    fake_jeepney = types.ModuleType("jeepney")
+    fake_jeepney_wrappers = types.ModuleType("jeepney.wrappers")
+    fake_jeepney_wrappers.DBusErrorResponse = _FakeDBusError  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage", fake_ss)
+    monkeypatch.setitem(sys.modules, "jeepney", fake_jeepney)
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", fake_jeepney_wrappers)
+
+    class _HangingPromptSecretService(SecretServiceKeyring):
+        def set_password(self, service: str, username: str, password: str) -> None:
+            raise AssertionError("write pre-check must prevent gcr-prompter hang")
+
+    keyring.set_keyring(_HangingPromptSecretService())
+
+    store = OidcCredentialStore()
+    with pytest.raises(OidcStorageError) as save_exc:
+        await store.save(tokens)
+    message = str(save_exc.value)
+    if collection_state == "missing":
+        assert "no default collection" in message.lower()
+        assert "seahorse" in message.lower()
+        assert "unlock" not in message.lower()
+    else:
+        assert "locked" in message.lower()
+        assert "unlock" in message.lower()
+    assert f"{TOKEN_STORE_ENV_VAR}=file" in message
+    assert not OIDC_TOKENS_FILE.path.exists()

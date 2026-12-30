@@ -241,14 +241,15 @@ def session_git_executable(*, cwd: Path | None = None) -> str | None:
     Found on that session's ``PATH``: its client's, on a shared server, and
     never the server process's, which is another terminal's; the process's
     without a session environment. A process-level ``GIT_PYTHON_GIT_EXECUTABLE``
-    still wins for every session: the server's trust decision, not a client's.
+    still wins for every session: the server's trust decision. Without one, the
+    client's own value wins for its sessions: no more than its ``PATH`` decides.
     A git inside ``cwd`` or the client's folder is never chosen.
 
     A found git is kept until its file is gone: package managers such as
     Homebrew and Nix delete the versioned directory it points into on upgrade.
     """
     # Read once: the override never changes between this read and its use.
-    configured = _configured_git()
+    configured = _configured_git() or _client_configured_git()
     if configured:
         return _resolve_configured_git(configured)
     search_path = session_search_path()
@@ -323,6 +324,15 @@ def _configured_git() -> str | None:
     if configured is not None and configured in _import_writes:
         return _import_writes[configured]
     return configured
+
+
+def _client_configured_git() -> str | None:
+    """The ``GIT_PYTHON_GIT_EXECUTABLE`` the client of the session running here
+    exported, if any. A shared server never has the process-level one: its
+    launch drops it, so one terminal's git never wins for another's sessions.
+    """
+    environment = current_session_environment()
+    return None if environment is None else environment.get(_GIT_EXECUTABLE_ENV)
 
 
 def get_platform_id() -> str:

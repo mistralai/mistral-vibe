@@ -10,7 +10,7 @@ mod strings;
 
 pub(crate) use agent_message::{
     AgentMessageContext, AgentMessageSettings, AgentResultError, AgentResultTermination,
-    render_agent_message,
+    AgentStopReason, render_agent_message,
 };
 pub(crate) use escape_xml::escape_xml;
 pub(crate) use json_len::json_len;

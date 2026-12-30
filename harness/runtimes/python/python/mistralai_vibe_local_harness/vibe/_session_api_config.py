@@ -1,18 +1,18 @@
 # ruff: noqa: I002 -- new modules here do without postponed annotations.
-"""Session API configuration (``AgentConfig``) over the Runtime's own settings.
+"""Session API configuration (``AgentHarnessState``) over the Runtime's own settings.
 
 The Runtime runs a Session from two resolved settings objects: the Core
 configuration and the local adapter configuration (model route, provider,
 tool approval modes, workspace). The Session API describes the same Session
-with one ``AgentConfig``. This module converts between them.
+with one ``AgentHarnessState``. This module converts between them.
 
 Only the model route converts both ways: the model, its sampling settings, its
 limits (context window, output cap, image input) and the compaction threshold.
-The declared tools (``AgentConfig.tools``) are not Runtime settings: the Session
+The declared tools (``AgentHarnessState.tools``) are not Runtime settings: the Session
 API transport offers them itself and answers their calls through callbacks.
 A caller states the limits it knows, as an Agents SDK caller does on its
 completion config, and the Runtime's profile compiler fills in the rest. Every
-other ``AgentConfig`` field is reported back as written and refused on write
+other ``AgentHarnessState`` field is reported back as written and refused on write
 when it differs, because the Runtime has no way to apply it to a running Session.
 """
 
@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from mistralai_vibe_local_harness.protocol import RustHarnessConfig, RustModelFacts
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
 )
 from mistralai_vibe_local_harness.session_protocol import JsonObject
 from mistralai_vibe_local_harness.vibe._route_profile import (
@@ -50,7 +50,7 @@ from mistralai_vibe_local_harness.vibe.completion_profile import (
 
 
 class AppliedCompletion(BaseModel):
-    """The ``AgentConfig.completion`` fields the Runtime applies to a running Session.
+    """The ``AgentHarnessState.completion`` fields the Runtime applies to a running Session.
 
     Both sides of ``config/write`` build or read ``completion`` through this
     model, so a renamed field is renamed for both. Other ``completion`` keys
@@ -117,7 +117,7 @@ class AppliedCompletion(BaseModel):
 
 
 COMPLETION_FIELDS_APPLIED = frozenset(AppliedCompletion.model_fields)
-"""``AgentConfig.completion`` keys the Runtime applies to a running Session."""
+"""``AgentHarnessState.completion`` keys the Runtime applies to a running Session."""
 
 _THINKING_LEVELS = frozenset({"off", "low", "medium", "high", "max"})
 
@@ -128,7 +128,7 @@ logger = logging.getLogger(__name__)
 
 
 class SessionConfigRejectedError(ValueError):
-    """A written ``AgentConfig`` changes settings the Runtime cannot apply.
+    """A written ``AgentHarnessState`` changes settings the Runtime cannot apply.
 
     ``fields`` names each refused field, for example ``completion.base_url`` or
     ``tools``, so the caller can see what to change.
@@ -137,7 +137,8 @@ class SessionConfigRejectedError(ValueError):
     def __init__(self, fields: list[str]) -> None:
         self.fields = fields
         super().__init__(
-            "This Runtime cannot apply these AgentConfig changes: " + ", ".join(fields)
+            "This Runtime cannot apply these AgentHarnessState changes: "
+            + ", ".join(fields)
         )
 
 
@@ -146,14 +147,18 @@ def agent_config_from_runtime(
     local: LocalRuntimeAdapterConfig,
     *,
     saved: JsonObject | None = None,
-) -> AgentConfig:
-    """The ``AgentConfig`` describing the Session's current settings.
+) -> AgentHarnessState:
+    """The ``AgentHarnessState`` describing the Session's current settings.
 
     A configuration written through the Session API is the starting point, so
     fields this Runtime does not use read back as they were written. The model
     route always reflects what the Session runs now.
     """
-    base = AgentConfig.model_validate(saved) if saved is not None else AgentConfig()
+    base = (
+        AgentHarnessState.model_validate(saved)
+        if saved is not None
+        else AgentHarnessState()
+    )
     # The Runtime owns the fields it applies: one the route leaves unset, such
     # as ``top_p``, must not read back from an earlier write.
     completion: dict[str, JsonValue] = {
@@ -202,8 +207,8 @@ def _compile_written_route_profile(
 def session_config_from_agent_config(
     current_core: RustHarnessConfig,
     current_local: LocalRuntimeAdapterConfig,
-    current: AgentConfig,
-    written: AgentConfig,
+    current: AgentHarnessState,
+    written: AgentHarnessState,
 ) -> SessionConfig:
     """The Runtime settings for ``written``, starting from the current ones.
 
@@ -255,6 +260,7 @@ def session_config_from_agent_config(
         if same_model
         else compiled.profile.instruction_bundle,
         picks_own_sampling=card.picks_own_sampling,
+        signed_thinking_blocks=card.signed_thinking_blocks,
         output_room=room,
     )
     # Compaction follows the model unless the Session set its own.
@@ -300,7 +306,7 @@ def _route_from_completion(
 ) -> LocalModelRoute:
     """The route ``completion`` describes, on top of the Session's current one.
 
-    ``config/write`` carries a whole ``AgentConfig``, so a sampling setting or
+    ``config/write`` carries a whole ``AgentHarnessState``, so a sampling setting or
     output cap absent from ``completion`` returns to the route's default, not
     left as it was. The model is kept: a write names the model it runs.
 
@@ -344,8 +350,10 @@ the Session API transport offers through ``client_tool`` callbacks."""
 
 
 # TODO(ADR 0042): read `subagent_policy.experimental_idle_starts` into `LocalRuntimeAdapterConfig.idle_starts`, and
-# `builtins.wake_idle_on_commands` into `LocalRuntimeAdapterConfig.wake_idle_on_commands`, once a Session is created from an `AgentConfig`; today the CLI's own config creates it and `config/write` refuses `subagent_policy` here.
-def _refused_fields(current: AgentConfig, written: AgentConfig) -> list[str]:
+# `builtins.wake_idle_on_commands` into `LocalRuntimeAdapterConfig.wake_idle_on_commands`, once a Session is created from an `AgentHarnessState`; today the CLI's own config creates it and `config/write` refuses `subagent_policy` here.
+def _refused_fields(
+    current: AgentHarnessState, written: AgentHarnessState
+) -> list[str]:
     refused: list[str] = []
     for key in sorted(set(current.completion) | set(written.completion)):
         if key in COMPLETION_FIELDS_APPLIED and key != "type":

@@ -23,6 +23,7 @@ from vibe.core.git.worktree.repository import (
     access_roots_at,
     own_worktrees_root,
     parse_gitdir_pointer,
+    read_git_path,
 )
 
 __all__ = [
@@ -46,4 +47,5 @@ __all__ = [
     "access_roots_at",
     "own_worktrees_root",
     "parse_gitdir_pointer",
+    "read_git_path",
 ]

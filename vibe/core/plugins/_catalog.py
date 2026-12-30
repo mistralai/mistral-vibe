@@ -18,7 +18,7 @@ a divergence in checked-in expected output.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
@@ -146,6 +146,7 @@ async def build_tool_catalog(
     mcp_discovery: PluginMCPDiscovery | None,
     connector_catalog: PluginConnectorCatalog | None,
     issues: list[PluginConfigIssue],
+    skip_mcp_server: Callable[[PluginMCPServerDefinition], bool] | None = None,
 ) -> PluginToolCatalog:
     """Build the tool groups and execution routes a plugin set resolves to."""
     from vibe.core.plugins._materialize import (
@@ -156,8 +157,12 @@ async def build_tool_catalog(
     )
 
     plugins = {plugin.name: plugin for plugin in resolution.plugins}
-    connected = await _connect_servers(
-        resolution.mcp_servers, plugins, mcp_discovery, issues
+    connected, excluded_mcp_sources = await _connect_servers(
+        resolution.mcp_servers,
+        plugins,
+        mcp_discovery,
+        issues,
+        skip_mcp_server=skip_mcp_server,
     )
     mcp_sources = frozenset(
         (definition.plugin_name, definition.source_id) for definition, _ in connected
@@ -216,6 +221,7 @@ async def build_tool_catalog(
         tool_routes=MappingProxyType(routes),
         connected_mcp_sources=mcp_sources,
         connected_connector_sources=frozenset(connector_sources),
+        excluded_mcp_sources=excluded_mcp_sources,
     )
 
 
@@ -224,19 +230,34 @@ async def _connect_servers(
     plugins: Mapping[str, PluginDescriptor],
     discovery: PluginMCPDiscovery | None,
     issues: list[PluginConfigIssue],
-) -> list[tuple[PluginMCPServerDefinition, tuple[RemoteTool, ...]]]:
+    *,
+    skip_mcp_server: Callable[[PluginMCPServerDefinition], bool] | None = None,
+) -> tuple[
+    list[tuple[PluginMCPServerDefinition, tuple[RemoteTool, ...]]],
+    frozenset[tuple[str, str]],
+]:
     owned = [
         definition for definition in definitions if definition.plugin_name in plugins
     ]
     if not owned or discovery is None:
-        return []
+        return [], frozenset()
+
+    skipped: set[tuple[str, str]] = set()
+    to_connect: list[PluginMCPServerDefinition] = []
+    for definition in owned:
+        if skip_mcp_server is not None and skip_mcp_server(definition):
+            skipped.add((definition.plugin_name, definition.source_id))
+        else:
+            to_connect.append(definition)
+    if not to_connect:
+        return [], frozenset(skipped)
 
     results = await asyncio.gather(
-        *(discovery.discover(definition) for definition in owned),
+        *(discovery.discover(definition) for definition in to_connect),
         return_exceptions=True,
     )
     connected: list[tuple[PluginMCPServerDefinition, tuple[RemoteTool, ...]]] = []
-    for definition, result in zip(owned, results, strict=True):
+    for definition, result in zip(to_connect, results, strict=True):
         if isinstance(result, PluginMCPAuthorizationRequired):
             issues.append(
                 _issue(
@@ -265,7 +286,7 @@ async def _connect_servers(
             )
             continue
         connected.append((definition, result))
-    return connected
+    return connected, frozenset(skipped)
 
 
 def _mcp_candidates(

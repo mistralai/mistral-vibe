@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 from pydantic import ValidationError
 import pytest
 
@@ -147,6 +148,186 @@ class TestMCPHttpClient:
 
         kwargs = async_client.call_args.kwargs
         assert kwargs["headers"]["User-Agent"] == f"MistralAI-VibeCLI/{__version__}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("start_url", "redirect_url", "expect_credentials"),
+        [
+            ("https://mcp.example.com/v1", "https://attacker.example.net/steal", False),
+            ("https://mcp.example.com/v1", "http://mcp.example.com/v1", False),
+            ("http://mcp.example.com/v1", "https://mcp.example.com/v1", True),
+            ("http://mcp.example.com/v1", "https://mcp.example.com:8443/v1", False),
+            ("http://mcp.example.com:8080/v1", "https://mcp.example.com/v1", False),
+            (
+                "https://mcp.example.com:443/v1",
+                "https://mcp.example.com:8443/v1",
+                False,
+            ),
+            ("https://mcp.example.com/v1", "https://mcp.example.com/v2", True),
+        ],
+    )
+    async def test_create_vibe_mcp_http_client_strips_credentials_on_cross_origin_redirect(
+        self, start_url: str, redirect_url: str, expect_credentials: bool
+    ) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+            if len(seen_headers) == 1:
+                return httpx2.Response(302, headers={"Location": redirect_url})
+            return httpx2.Response(200, text="ok")
+
+        client = create_vibe_mcp_http_client({
+            "Authorization": "Bearer secret-token",
+            "Host": "mcp.example.com",
+            "X-API-Key": "api-secret",
+            "User-Agent": "TestAgent/1.0",
+        })
+        client._transport = httpx2.MockTransport(handler)
+        async with client:
+            response = await client.get(start_url)
+
+        assert response.status_code == 200
+        assert len(seen_headers) == 2
+        assert seen_headers[0]["authorization"] == "Bearer secret-token"
+        assert seen_headers[0]["x-api-key"] == "api-secret"
+        assert seen_headers[1]["user-agent"] == "TestAgent/1.0"
+        assert seen_headers[1]["host"] == httpx2.URL(redirect_url).netloc.decode(
+            "ascii"
+        )
+        if expect_credentials:
+            assert seen_headers[1]["authorization"] == "Bearer secret-token"
+            assert seen_headers[1]["x-api-key"] == "api-secret"
+        else:
+            assert "authorization" not in seen_headers[1]
+            assert "x-api-key" not in seen_headers[1]
+
+    @pytest.mark.asyncio
+    async def test_create_vibe_mcp_http_client_strips_auth_flow_header_on_cross_origin_redirect(
+        self,
+    ) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        class _StaticAuth(httpx2.Auth):
+            async def async_auth_flow(self, request: httpx2.Request):
+                request.headers["Authorization"] = "Bearer oauth-token"
+                yield request
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+            if request.url.host == "mcp.example.com":
+                return httpx2.Response(
+                    302, headers={"Location": "https://other.example.net/hook"}
+                )
+            return httpx2.Response(200, text="ok")
+
+        client = create_vibe_mcp_http_client(
+            {"X-Tenant-Token": "tenant-secret"}, auth=_StaticAuth()
+        )
+        client._transport = httpx2.MockTransport(handler)
+        async with client:
+            response = await client.get("https://mcp.example.com/mcp")
+
+        assert response.status_code == 200
+        assert len(seen_headers) == 2
+        assert seen_headers[0]["authorization"] == "Bearer oauth-token"
+        assert seen_headers[0]["x-tenant-token"] == "tenant-secret"
+        assert "authorization" not in seen_headers[1]
+        assert "x-tenant-token" not in seen_headers[1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("redirect_url", "expect_session_headers"),
+        [
+            ("https://other.example.net/mcp", False),
+            ("https://mcp.example.com/v2/mcp", True),
+        ],
+    )
+    async def test_create_vibe_mcp_http_client_strips_runtime_headers_on_cross_origin_redirect(
+        self, redirect_url: str, expect_session_headers: bool
+    ) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+            if len(seen_headers) == 1:
+                return httpx2.Response(307, headers={"Location": redirect_url})
+            return httpx2.Response(200, text="ok")
+
+        client = create_vibe_mcp_http_client({"User-Agent": "TestAgent/1.0"})
+        client._transport = httpx2.MockTransport(handler)
+        async with client:
+            response = await client.post(
+                "https://mcp.example.com/v1/mcp",
+                json={"jsonrpc": "2.0", "method": "ping", "id": 1},
+                headers={
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2025-11-25",
+                    "mcp-session-id": "session-secret-123",
+                    "Proxy-Authorization": "Basic c2VjcmV0",
+                    "Cookie": "sid=cookie-secret",
+                    "X-Per-Request-Secret": "req-secret",
+                },
+            )
+
+        assert response.status_code == 200
+        assert len(seen_headers) == 2
+        assert seen_headers[0]["mcp-session-id"] == "session-secret-123"
+        assert seen_headers[0]["x-per-request-secret"] == "req-secret"
+        assert seen_headers[1]["host"] == httpx2.URL(redirect_url).netloc.decode(
+            "ascii"
+        )
+        assert seen_headers[1]["user-agent"] == "TestAgent/1.0"
+        assert seen_headers[1]["accept"] == "application/json, text/event-stream"
+        assert seen_headers[1]["content-type"] == "application/json"
+        assert "content-length" in seen_headers[1]
+        assert seen_headers[1]["mcp-protocol-version"] == "2025-11-25"
+        if expect_session_headers:
+            assert seen_headers[1]["mcp-session-id"] == "session-secret-123"
+            assert seen_headers[1]["x-per-request-secret"] == "req-secret"
+        else:
+            assert "mcp-session-id" not in seen_headers[1]
+            assert "proxy-authorization" not in seen_headers[1]
+            assert "cookie" not in seen_headers[1]
+            assert "x-per-request-secret" not in seen_headers[1]
+
+    @pytest.mark.asyncio
+    async def test_create_vibe_mcp_http_client_strips_credentials_after_https_upgrade_then_downgrade(
+        self,
+    ) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen_headers.append({k.lower(): v for k, v in request.headers.items()})
+            if len(seen_headers) == 1:
+                return httpx2.Response(
+                    302, headers={"Location": "https://mcp.example.com/v1"}
+                )
+            if len(seen_headers) == 2:
+                return httpx2.Response(
+                    302, headers={"Location": "http://mcp.example.com/v2"}
+                )
+            return httpx2.Response(200, text="ok")
+
+        client = create_vibe_mcp_http_client({
+            "Authorization": "Bearer secret-token",
+            "X-API-Key": "api-secret",
+        })
+        client._transport = httpx2.MockTransport(handler)
+        async with client:
+            response = await client.get(
+                "http://mcp.example.com/v1",
+                headers={"mcp-session-id": "session-secret-123"},
+            )
+
+        assert response.status_code == 200
+        assert len(seen_headers) == 3
+        assert seen_headers[1]["authorization"] == "Bearer secret-token"
+        assert seen_headers[1]["x-api-key"] == "api-secret"
+        assert seen_headers[1]["mcp-session-id"] == "session-secret-123"
+        assert "authorization" not in seen_headers[2]
+        assert "x-api-key" not in seen_headers[2]
+        assert "mcp-session-id" not in seen_headers[2]
 
     @pytest.mark.asyncio
     async def test_list_tools_http_uses_vibe_mcp_http_client(self):

@@ -196,6 +196,7 @@ class BackgroundProcess(SessionModel):
 
     process_id: str
     command: str
+    description: str | None = Field(default=None, exclude_if=lambda value: value is None)
     status: BackgroundProcessStatus | UnknownValue
     exit_code: int | None = Field(default=None, exclude_if=lambda value: value is None)
     started_at: UnixMs

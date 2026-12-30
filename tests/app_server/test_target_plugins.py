@@ -18,6 +18,7 @@ from mistralai_vibe_local_harness.session_protocol import PluginInfo
 from mistralai_vibe_local_harness.vibe import HarnessTurnConflictError
 from mistralai_vibe_local_harness.vibe._storage import PluginLockV1
 from mistralai_vibe_local_harness.vibe.plugins import SessionPluginBinder
+from tests.app_server._context_builder_stub import as_runtime_context_builder
 from tests.stubs import fake_mcp_stdio_server
 from vibe.app_server._plugin_mention import (
     PLUGIN_HINT_META_KEY,
@@ -537,28 +538,30 @@ async def test_session_api_commands_write_plugins_coerces_target_models() -> Non
     )
 
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-        AgentConfig as LocalAgentConfig,
-        BuiltinsConfig as LocalBuiltinsConfig,
+        AgentHarnessState as LocalAgentHarnessState,
+        BuiltinsHarnessState as LocalBuiltinsHarnessState,
         MaterializedSkillDefinition as LocalSkill,
-        SubagentConfig as LocalSubagentConfig,
+        SubagentHarnessState as LocalSubagentHarnessState,
     )
     from vibe.app_server._session_api_commands import SessionApiCommands
 
     skill = TargetSkill(name="qa:deploy", description="Deploy", path="/tmp/qa/SKILL.md")
     subagent = TargetSubagentConfig(description="QA", instructions="Be concise.")
     fp = calculate_skill_catalog_fingerprint([skill])
-    base = LocalAgentConfig(
+    base = LocalAgentHarnessState(
         completion={"model": "mistral-large-latest"},
         instructions="test",
         workdir="/tmp",
-        builtins=LocalBuiltinsConfig(skills=False),
+        builtins=LocalBuiltinsHarnessState(skills=False),
     )
-    updated: list[LocalAgentConfig] = []
+    updated: list[LocalAgentHarnessState] = []
 
     class _FakeWriter:
         async def update(self, fn: Any, **_kw: Any) -> None:
             updated.append(
-                LocalAgentConfig.model_validate(fn(base).model_dump(mode="python"))
+                LocalAgentHarnessState.model_validate(
+                    fn(base).model_dump(mode="python")
+                )
             )
 
     @asynccontextmanager
@@ -574,7 +577,7 @@ async def test_session_api_commands_write_plugins_coerces_target_models() -> Non
     assert len(updated) == 1 and updated[0].skill_catalog_fingerprint == fp
     assert updated[0].builtins.skills is True
     assert isinstance(updated[0].skills[0], LocalSkill)
-    assert isinstance(updated[0].subagents["qa:r"], LocalSubagentConfig)
+    assert isinstance(updated[0].subagents["qa:r"], LocalSubagentHarnessState)
 
     await commands.write_plugins(lambda _cur: ([], None, {}))
     assert updated[-1].skills == []
@@ -827,7 +830,7 @@ def _target_context_builder(
         )
         return replace(ctx, storage_root=str(storage), **overrides)
 
-    return _build
+    return as_runtime_context_builder(_build)
 
 
 async def _target_open_request(

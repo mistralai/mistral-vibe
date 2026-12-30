@@ -147,7 +147,9 @@ def test_with_the_switch_on_a_session_answer_settles_as_the_session_grant() -> N
     assert [event["approval_grant"] for event in telemetry.events] == [
         "approve_for_session"
     ]
-    assert state._classifications["a0"]["approval_grant"] == "approve_for_session"
+    record = state.take_approval_record("a0")
+    assert record is not None and record.classification is not None
+    assert record.classification["approval_grant"] == "approve_for_session"
 
 
 def test_with_the_switch_on_a_rules_ask_git_hold_escalates_instead_of_denying() -> None:

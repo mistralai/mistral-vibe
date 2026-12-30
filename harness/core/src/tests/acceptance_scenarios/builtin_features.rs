@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::InputModality;
 
-const READ_FILE_TEXT_DESCRIPTION: &str = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
+const READ_FILE_TEXT_DESCRIPTION: &str = "Read a text file with optional zero-based line `offset` and line `limit`. If `was_truncated` is true, continue at `next_offset` if numeric, stop if null, or use `offset + lines_read` if the field is absent. Advancing skips the rest of a cut line. Past EOF, expect empty text or an error. Some runtimes reject directories; others list up to 500 entries per call, marking subdirectories with `/`.";
 
 /// *Prepare*: The default test configuration omits every built-in feature switch.
 /// *Do*: Serialize it and open a Session.

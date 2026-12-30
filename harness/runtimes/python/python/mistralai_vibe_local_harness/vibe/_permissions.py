@@ -21,7 +21,10 @@ from pathlib import Path
 from typing import Literal
 
 from mistralai_vibe_local_harness.session_protocol import JsonObject
-from mistralai_vibe_local_harness.vibe._tool_policy import call_key
+from mistralai_vibe_local_harness.vibe._tool_policy import (
+    call_key,
+    without_display_only_arguments,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,14 +123,10 @@ class PermissionOutcome:
 
 def exact_call_key(tool_name: str, arguments: JsonObject) -> tuple[str, str]:
     """One exact call as the runtime checks it: the published tool name and a
-    hash of its arguments, without a bash ``description``, which the model
-    writes for the user.
+    hash of its arguments, without the display-only ones, such as a bash or
+    ``process.start`` ``description``, which the model writes for the user.
     """
-    if tool_name == "file_system.bash" and "description" in arguments:
-        arguments = {
-            key: value for key, value in arguments.items() if key != "description"
-        }
-    return call_key(tool_name, arguments)
+    return call_key(tool_name, without_display_only_arguments(tool_name, arguments))
 
 
 ALWAYS_ASK = PermissionOutcome(decision="ask")

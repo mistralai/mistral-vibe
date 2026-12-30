@@ -366,7 +366,8 @@ async def attach_parked(
     if isinstance(parked._loop_handoff, LoopHandoffProbe):
         await parked._loop_handoff.stop()
     try:
-        await holder._session_backend_host.shutdown()
+        if (host := holder._runtime.session_backend_host_if_ready()) is not None:
+            await host.shutdown()
     except Exception:
         logger.warning("Could not shut down an unused session host", exc_info=True)
     return response

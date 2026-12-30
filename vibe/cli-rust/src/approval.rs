@@ -5,6 +5,7 @@ mod options;
 mod preview;
 mod request;
 mod resolved;
+mod shell;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,8 +20,9 @@ use crate::app::App;
 use crate::server::{ApprovalCallback, ApprovalDecisionType, Client};
 
 pub use input::{handle_key, handle_mouse, key_action, wheel, KeyAction};
-pub use options::{options, ApprovalOption};
+pub use options::{active_options, options, ApprovalOption};
 pub use resolved::{dismiss_sessions, on_history_entry_updated, reconcile_snapshot};
+pub use shell::ShellPermissions;
 
 const DEFAULT_TYPING_DEBOUNCE_MS: u64 = 1000;
 const TYPING_DEBOUNCE_ENV_VAR: &str = "VIBE_TYPING_GRACE_PERIOD_MS";
@@ -51,13 +53,15 @@ pub struct State {
     pub active: Option<ApprovalCallback>,
     pub list: crate::option_list::OptionList<crate::option_list::SingleAction>,
     pub mount_time: Option<UiInstant>,
+    pub shell: ShellPermissions,
+    pub detail_expanded: bool,
     pub detail_scroll: usize,
     pub detail_rows: usize,
     pub detail_viewport: usize,
     pub detail_callback_id: Option<String>,
     pub detail_width: u16,
     pub detail_preview: Option<crate::server::FileEditEffectOutput>,
-    pub outside_scope_notice_visible: Option<bool>,
+    pub review_visible: Option<bool>,
     responding: bool,
     recent_approvals: VecDeque<(String, String)>,
     expired_notified_ids: VecDeque<String>,
@@ -165,14 +169,18 @@ impl State {
         Some(callback)
     }
 
-    pub fn is_outside_scope_notice_visible(&self) -> bool {
-        self.outside_scope_notice_visible == Some(true)
+    pub(super) fn can_approve(&self, detail: &crate::server::ApprovalDetail) -> bool {
+        if detail.is_outside_default_scope() {
+            return self.review_visible == Some(true) && detail.resolved_path().is_some();
+        }
+        detail.effect.kind != "shell" || self.review_visible == Some(true)
     }
 
     /// Close the open approval without remembering it closed, so a redelivery opens it again.
     pub(super) fn drop_active(&mut self) -> Option<ApprovalCallback> {
         let callback = self.active.take()?;
         self.open = false;
+        self.shell = ShellPermissions::default();
         self.mount_time = None;
         self.detail_scroll = 0;
         self.detail_rows = 0;
@@ -180,7 +188,7 @@ impl State {
         self.detail_callback_id = None;
         self.detail_width = 0;
         self.detail_preview = None;
-        self.outside_scope_notice_visible = None;
+        self.review_visible = None;
         self.responding = false;
         Some(callback)
     }
@@ -192,23 +200,6 @@ fn typing_debounce() -> Duration {
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_TYPING_DEBOUNCE_MS);
     Duration::from_millis(ms)
-}
-
-pub fn active_options(app: &App) -> Vec<ApprovalOption> {
-    app.approval
-        .active
-        .as_ref()
-        .map(|callback| {
-            let mut opts = options(&callback.detail);
-            if callback.detail.is_outside_default_scope()
-                && (!app.approval.is_outside_scope_notice_visible()
-                    || callback.detail.resolved_path().is_none())
-            {
-                opts.retain(|option| option.decision != ApprovalDecisionType::Approve);
-            }
-            opts
-        })
-        .unwrap_or_default()
 }
 
 pub fn typing_pause_deadline(app: &App) -> Option<UiInstant> {
@@ -259,6 +250,7 @@ pub fn show_pending(app: &mut App) {
     };
     app.rail.above_answer = false;
     app.approval.open = true;
+    app.approval.shell = ShellPermissions::new(&callback.detail);
     app.approval.active = Some(callback);
     crate::terminal_notifier::action_required(app);
     app.approval.list = Default::default();
@@ -266,7 +258,7 @@ pub fn show_pending(app: &mut App) {
     app.approval.detail_scroll = 0;
     app.approval.detail_callback_id = None;
     app.approval.detail_preview = None;
-    app.approval.outside_scope_notice_visible = None;
+    app.approval.review_visible = None;
     preview::load(app);
 }
 
@@ -303,11 +295,7 @@ fn respond(app: &mut App, client: &Arc<Client>, decision: ApprovalDecisionType) 
     let Some(callback) = app.approval.active.as_ref() else {
         return;
     };
-    if callback.detail.is_outside_default_scope()
-        && decision == ApprovalDecisionType::Approve
-        && (!app.approval.is_outside_scope_notice_visible()
-            || callback.detail.resolved_path().is_none())
-    {
+    if decision != ApprovalDecisionType::Deny && !app.approval.can_approve(&callback.detail) {
         return;
     }
     app.approval.responding = request::send(app, client, callback, decision);

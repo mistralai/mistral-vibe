@@ -90,7 +90,6 @@ pub mod action {
     pub const ENABLE: &str = "enable";
     pub const SHOW_TOOLS: &str = "show tools";
     pub const SCROLL_PREVIEW: &str = "scroll preview";
-    pub const SCROLL_DETAILS: &str = "scroll details";
     pub const CONNECT: &str = "connect";
     pub const WHY_BLOCKED: &str = "why blocked";
     pub const PREVIEW: &str = "preview";
@@ -117,6 +116,8 @@ pub mod action {
     pub const STOP: &str = "stop";
     pub const STOP_ALL: &str = "stop all";
     pub const EXPAND: &str = "expand";
+    pub const SHOW_PATHS: &str = "show paths";
+    pub const HIDE_PATHS: &str = "hide paths";
     pub const NEXT_PREVIOUS: &str = "next/previous";
     pub const KEEP: &str = "keep";
     pub const COLLAPSE: &str = "collapse";

@@ -74,12 +74,14 @@ fn push_goal(
     let mut push =
         |text: &str, style| chars.extend(text.chars().map(|c| (c, reverse(style), None)));
     for (index, part) in parts.iter().enumerate() {
-        let style = if Some(part.as_str()) == objective {
-            theme::muted_style()
+        // The objective keeps its line breaks, as in the `/goal` panel.
+        let (style, part) = if Some(part.as_str()) == objective {
+            let text = crate::utils::text::multi_line(part).replace('\t', " ");
+            (theme::muted_style(), text.trim().to_owned())
         } else {
-            theme::dim(theme::foreground())
+            let text = crate::utils::text::single_line(part);
+            (theme::dim(theme::foreground()), text)
         };
-        let part = crate::utils::text::single_line(part);
         if index == 0 {
             push(&part, theme::text(color));
             continue;

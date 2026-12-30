@@ -654,3 +654,240 @@ fn a_compaction_in_the_turn_prints_connector_guidance_again() {
         .only_action();
     runtime.finish_turn_with_text(turn_id, &fourth_agent, "issues found");
 }
+
+fn context_input_command(turn_id: &str, text: &str) -> Value {
+    json!({
+        "type": "context_input",
+        "turn_id": turn_id,
+        "mode": "queue",
+        "content": [{"type": "text", "text": text}],
+    })
+}
+
+fn context_turn_started(turn_id: &str, text: &str) -> Value {
+    json!({
+        "type": "turn_started",
+        "turn_id": turn_id,
+        "content": [{"type": "text", "text": text}],
+        "input_kind": "context",
+    })
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold and no assistant
+/// reply in history (either a first turn over imported user history or after a prior
+/// compaction that left no reply yet).
+/// *Do*: Queue a short context input that triggers preflight compaction, then answer the
+/// standalone summary request.
+/// *Assert*: Because there is no reply, the unanswered context input is kept verbatim after
+/// the compaction summary with `context: true` instead of being dropped.
+#[test]
+fn zero_reply_context_input_is_kept_verbatim_after_compaction() {
+    // Case 1: first turn with large imported user history and no assistant reply.
+    {
+        let turn_id = "turn-ctx-zero-reply-first";
+        let mut runtime = SynchronousRuntime::new_with_history(
+            automatic_compaction_config_with_threshold(20_000),
+            vec![Message::user_text(large_text("prior user history"))],
+        );
+        let compaction = runtime
+            .apply(
+                context_input_command(turn_id, "CI failed on main"),
+                running(turn_id)
+                    .dispatch(standalone_compaction_call("automatic", 0, 1))
+                    .observe(context_turn_started(turn_id, "CI failed on main")),
+            )
+            .only_action();
+        let resumed = runtime
+            .apply(
+                summary_completion(&compaction, "prior summary"),
+                running(turn_id)
+                    .dispatch(llm_call(0))
+                    .observe(context_compacted(turn_id, &compaction, "prior summary")),
+            )
+            .only_action();
+
+        let messages = action_messages(&resumed);
+        let last = messages.last().expect("rebuilt history has messages");
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["context"], json!(true));
+        assert_eq!(message_text(last), Some("CI failed on main"));
+        runtime.finish_turn_with_text(turn_id, &resumed, "investigating");
+    }
+
+    // Case 2: after a prior manual compaction with no assistant reply yet, waiting context pushes
+    // over threshold and a context input starts the next turn.
+    {
+        let turn_id = "turn-ctx-zero-reply-after-prior-compaction";
+        let mut runtime = SynchronousRuntime::new_with_history(
+            automatic_compaction_config_with_threshold(20_000),
+            vec![Message::user_text("earlier request")],
+        );
+        let manual = runtime
+            .apply(
+                compact(""),
+                compacting("manual").dispatch(standalone_compaction_call("manual", 0, 1)),
+            )
+            .only_action();
+        runtime.apply(
+            summary_completion(&manual, "manual summary"),
+            idle().observe(manual_compaction_completed(&manual, "manual summary")),
+        );
+        runtime.apply(
+            json!({
+                "type": "context_message",
+                "content": [{"type": "text", "text": "waiting context ".repeat(6_000)}],
+            }),
+            idle(),
+        );
+        let compaction = runtime
+            .apply(
+                context_input_command(turn_id, "Deploy finished with warning"),
+                running(turn_id)
+                    .dispatch(standalone_compaction_call("automatic", 0, 1))
+                    .observe(context_turn_started(
+                        turn_id,
+                        "Deploy finished with warning",
+                    )),
+            )
+            .only_action();
+        let resumed = runtime
+            .apply(
+                summary_completion(&compaction, "second summary"),
+                running(turn_id)
+                    .dispatch(llm_call(0))
+                    .observe(context_compacted(turn_id, &compaction, "second summary")),
+            )
+            .only_action();
+
+        let messages = action_messages(&resumed);
+        let last = messages.last().expect("rebuilt history has messages");
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["context"], json!(true));
+        assert_eq!(message_text(last), Some("Deploy finished with warning"));
+        runtime.finish_turn_with_text(turn_id, &resumed, "checked");
+    }
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold on a fresh
+/// session with no assistant replies.
+/// *Do*: Queue an oversized context input that exceeds the threshold, then answer the
+/// standalone summary request.
+/// *Assert*: The standalone transcript labels it `ContextMessage`, and the rebuilt history
+/// keeps it as the last message cut in place to 95% of remaining room with `context: true`,
+/// keeping its start, end, and truncation marker.
+#[test]
+fn zero_reply_oversized_context_input_is_cut_in_place() {
+    let turn_id = "turn-ctx-zero-reply-oversized";
+    let mut runtime = SynchronousRuntime::new(automatic_compaction_config_with_threshold(20_000));
+    let payload = format!(
+        "CI failure report\n{}\nend of report",
+        "0123456789abcdef".repeat(6_000)
+    );
+    let compaction = runtime
+        .apply(
+            context_input_command(turn_id, &payload),
+            running(turn_id)
+                .dispatch(standalone_compaction_call("automatic", 0, 1))
+                .observe(context_turn_started(turn_id, &payload)),
+        )
+        .only_action();
+
+    let transcript = action_messages(&compaction)
+        .last()
+        .and_then(message_text)
+        .expect("standalone request has transcript");
+    assert!(
+        transcript.contains("ContextMessage: CI failure report"),
+        "standalone transcript should label context input as ContextMessage:\n{transcript}"
+    );
+
+    let resumed = runtime
+        .apply(
+            summary_completion(&compaction, "ci summary"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(turn_id, &compaction, "ci summary"))
+                .observe(inputs_reduced_with_cuts(turn_id, 1, None, 1)),
+        )
+        .only_action();
+
+    let messages = action_messages(&resumed);
+    let last = messages.last().expect("rebuilt history has messages");
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["context"], json!(true));
+    let cut = message_text(last).expect("last message has text");
+    assert!(cut.starts_with("CI failure report\n0123456789abcdef"));
+    assert!(cut.ends_with("0123456789abcdef\nend of report"));
+    assert!(cut.contains(TRUNCATION_MARKER_END));
+    assert!(
+        cut.len() > payload.len() / 2,
+        "cut keeps most of the room: {} of {} bytes",
+        cut.len(),
+        payload.len()
+    );
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold after an earlier
+/// exchange, and a large sidecar context message waits before the next turn.
+/// *Do*: Queue an oversized context input, then answer the summary request.
+/// *Assert*: The sidecar context message goes into the reduced view first (labelled
+/// `ContextMessage`), and the unanswered context input stays as the last message cut in
+/// place with `context: true`.
+#[test]
+fn after_reply_oversized_context_input_is_cut_in_place_after_sidecar_context_enters_view() {
+    let turn_id = "turn-ctx-after-reply-oversized";
+    let mut runtime = SynchronousRuntime::new_with_history(
+        automatic_compaction_config_with_threshold(20_000),
+        vec![
+            Message::user_text("earlier request"),
+            assistant_text("earlier answer"),
+        ],
+    );
+    runtime.apply(
+        json!({
+            "type": "context_message",
+            "content": [{"type": "text", "text": format!("sidecar context {}", "k".repeat(16_000))}],
+        }),
+        idle(),
+    );
+    let payload = format!(
+        "Alert start\n{}\nAlert end",
+        "0123456789abcdef".repeat(6_000)
+    );
+    let compaction = runtime
+        .apply(
+            context_input_command(turn_id, &payload),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 0, 1))
+                .observe(context_turn_started(turn_id, &payload)),
+        )
+        .only_action();
+
+    let resumed = runtime
+        .apply(
+            summary_completion(&compaction, "summary"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(turn_id, &compaction, "summary"))
+                .observe(inputs_reduced_with_cuts(turn_id, 3, Some("clipped"), 1)),
+        )
+        .only_action();
+
+    let messages = action_messages(&resumed);
+    let view = messages
+        .iter()
+        .filter_map(message_text)
+        .find(|text| text.starts_with(REDUCED_VIEW_HEADER))
+        .expect("rebuilt history has reduced view");
+    assert!(
+        view.contains("ContextMessage: sidecar context "),
+        "sidecar context message should be labelled ContextMessage in reduced view:\n{view}"
+    );
+    let last = messages.last().expect("rebuilt history has messages");
+    assert_eq!(last["role"], "user");
+    assert_eq!(last["context"], json!(true));
+    let cut = message_text(last).expect("last message has text");
+    assert!(cut.starts_with("Alert start\n0123456789abcdef"));
+    assert!(cut.ends_with("0123456789abcdef\nAlert end"));
+    assert!(cut.contains(TRUNCATION_MARKER_END));
+}

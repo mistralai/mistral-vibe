@@ -37,7 +37,7 @@ pub fn intercept(app: &mut App, client: &Arc<Client>, event: &Notification) -> b
                 Gate::Idle | Gate::Deferred | Gate::Caught { .. } => return false,
             };
             if held.events.len() < MAX_HELD && held.bytes + size <= MAX_HELD_BYTES {
-                held.events.push(event.clone());
+                held.events.push((event.clone(), true));
                 held.bytes += size;
                 return true;
             }
@@ -115,7 +115,10 @@ pub(super) fn take_held(app: &mut App) -> Held {
 }
 
 /// The lossy answer set aside for `session_id`, if any.
-pub(super) fn take_set_aside(app: &mut App, session_id: &str) -> Option<Box<PublicSessionState>> {
+pub(super) fn take_set_aside(
+    app: &mut App,
+    session_id: &str,
+) -> Option<(u64, Box<PublicSessionState>)> {
     match &mut app.session.resync {
         Gate::Reading {
             session_id: reading,
@@ -143,10 +146,16 @@ pub(super) fn json_len(params: &serde_json::Value) -> usize {
     count.0
 }
 
-/// Apply events kept aside, through the gate as it stands now.
+/// Apply events kept aside, through the gate as it stands now: one never received as it is
+/// received now.
 pub(super) fn replay(app: &mut App, client: &Arc<Client>, held: Held) {
-    for event in held.events {
-        if !crate::event_handler::apply_notification(app, client, &event) {
+    for (event, received) in held.events {
+        let applied = if received {
+            crate::event_handler::apply_held_notification(app, client, &event)
+        } else {
+            crate::event_handler::apply_notification(app, client, &event)
+        };
+        if !applied {
             tracing::debug!(
                 method = event.method,
                 "held session event deferred after resync"

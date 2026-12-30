@@ -847,6 +847,17 @@ async def test_a_cached_system_prompt_variant_is_not_applied_when_experiments_ar
 
 
 @pytest.mark.parametrize("enabled", [True, False])
+def test_config_view_projects_sandbox_flag_before_opt_in(enabled: bool) -> None:
+    config = project_config_view(
+        build_test_vibe_config(experimental_enable_sandbox=enabled)
+    )
+
+    payload = config.model_dump(mode="json", by_alias=True)
+    assert payload.pop("experimentalEnableSandbox") is enabled
+    assert type(config).model_validate(payload).experimental_enable_sandbox is False
+
+
+@pytest.mark.parametrize("enabled", [True, False])
 def test_config_view_projects_experimental_enable_storage_usage(enabled: bool) -> None:
     config = project_config_view(
         build_test_vibe_config(experimental_enable_storage_usage=enabled)

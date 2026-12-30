@@ -71,24 +71,24 @@ pub(crate) fn assert_edit(text: &str, cursor: usize, keys: &str, want: (&str, us
 #[test]
 fn word_motions_follow_vim_word_classes() {
     let text = "hello big.world";
-    assert_eq!(next_word_start(text, 0), 6);
-    assert_eq!(next_word_start(text, 6), 9);
-    assert_eq!(next_word_start(text, 10), text.len());
-    assert_eq!(prev_word_start(text, 8), 6);
-    assert_eq!(prev_word_start(text, 6), 0);
-    assert_eq!(word_end(text, 0), 4);
-    assert_eq!(word_end(text, 4), 8);
-    assert_eq!(word_end(text, text.len()), text.len());
+    assert_eq!(next_word_start(text, 0, false), 6);
+    assert_eq!(next_word_start(text, 6, false), 9);
+    assert_eq!(next_word_start(text, 10, false), text.len());
+    assert_eq!(prev_word_start(text, 8, false), 6);
+    assert_eq!(prev_word_start(text, 6, false), 0);
+    assert_eq!(word_end(text, 0, false), 4);
+    assert_eq!(word_end(text, 4, false), 8);
+    assert_eq!(word_end(text, text.len(), false), text.len());
 }
 
 #[test]
 fn word_motions_stop_on_empty_lines_and_keep_combining_marks() {
-    assert_eq!(next_word_start("a\n\nb", 0), 2);
-    assert_eq!(next_word_start("a\n\n\nb", 2), 3);
-    assert_eq!(prev_word_start("a\n\nb", 3), 2);
-    assert_eq!(word_end("a\n\nbc", 0), 4);
+    assert_eq!(next_word_start("a\n\nb", 0, false), 2);
+    assert_eq!(next_word_start("a\n\n\nb", 2, false), 3);
+    assert_eq!(prev_word_start("a\n\nb", 3, false), 2);
+    assert_eq!(word_end("a\n\nbc", 0, false), 4);
     let cafe = "cafe\u{301} x";
-    assert_eq!(prev_word_start(cafe, cafe.len() - 1), 0);
+    assert_eq!(prev_word_start(cafe, cafe.len() - 1, false), 0);
     assert_eq!(run(cafe, 0, "dw").0, "x");
     assert_eq!(run("\u{301}ab cd", 0, "cw").0, " cd");
 }

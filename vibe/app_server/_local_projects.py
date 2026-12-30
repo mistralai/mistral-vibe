@@ -9,9 +9,9 @@ import os
 from pathlib import Path
 import tempfile
 import tomllib
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from uuid_utils import uuid7
 
 from vibe.app_server._time import now_ms
 from vibe.app_server.protocol import LocalProjectCloudState
@@ -448,8 +448,8 @@ def _report_failure(exc: Exception, message: str) -> None:
 
 def _new_entry(name: str, root_path: Path, now: int) -> dict[str, object]:
     return {
-        # A plain UUID: the code-server contract validates project ids as UUIDs.
-        "id": str(uuid4()),
+        # Lowercase RFC 9562 UUIDv7: time-ordered and matches the cloud project id shape.
+        "id": str(uuid7()),
         "name": name,
         "root_paths": [str(root_path)],
         "created_at": now,

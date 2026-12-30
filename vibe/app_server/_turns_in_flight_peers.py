@@ -24,6 +24,14 @@ A ``"held"`` request, ``{"token", "method": "held", "sessionId", "request",
 "params"}``, is answered by the channel of that process holding the session, as
 ``{"held", "result"?, "error"?}``.
 
+Only the user may read a token: the directory is owner-only on POSIX (mode
+0700, which each process checks once, before it registers or asks a peer, and
+asks none when it fails), and each registration is created readable by the
+user only (mode 0600 on POSIX, an owner-only DACL on Windows), never wider
+while it holds the token. The listener is a TCP port any local user may
+connect to, so the token is all that keeps other users out. On Windows the
+directory is not checked (:func:`prepare_registry_dir`).
+
 Any process of the user can read the token, so on the shared app server this
 route is a way around the access checks (ADR 0023): there, a process answers
 its peers' reads only (``refuse_writes``). A held request is left to
@@ -45,6 +53,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import sys
 from typing import IO, Any, Literal, Protocol
 import uuid
 
@@ -54,6 +63,7 @@ from pydantic.alias_generators import to_camel
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._left_turns import Owner
 from vibe.app_server._left_turns_claim import is_locked, take_lock
+from vibe.app_server._run_dir import RUN_DIR_MODE, RunDirRejected, check_private_dir
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._shared_parent_dir import ACTIVE_DIR, make_user_owned_dir
 from vibe.app_server.protocol import (
@@ -112,6 +122,8 @@ class AnswerHeld(Protocol):
 
 # Under the Vibe home.
 APP_SERVERS = ACTIVE_DIR / "app-servers"
+# Every process's token is in one: only the user may read it.
+REGISTRATION_MODE = 0o600
 # As documented for ``session/turnsInFlight/*``.
 READ_TIMEOUT_S = 3.0
 INTERRUPT_TIMEOUT_S = 8.0
@@ -121,6 +133,7 @@ _REQUEST_TIMEOUT_S = 5.0
 HELD_TIMEOUT_S = 150.0
 HELD_METHODS: frozenset[str] = frozenset({
     "session/read",
+    "session/history/list",
     "session/turn/enqueue",
     "session/archive",
     "session/rename",
@@ -287,6 +300,8 @@ class TurnsInFlightPeers:
         self._telling: set[asyncio.Task[object]] = set()
         self._shared: SharedRegistration | None = None
         self._refusing_writes = False
+        # Checked once, before the first peer is asked or this one registers.
+        self._registry: RegistryState = "unchecked"
 
     def register_as_shared(self, shared: SharedRegistration) -> None:
         """Register as a shared app server, with ``shared``. Call it before
@@ -321,16 +336,27 @@ class TurnsInFlightPeers:
         )
         port: int = self._server.sockets[0].getsockname()[1]
         initial_listening = self._listening
-        lock = await asyncio.to_thread(
-            _register,
-            self._directory,
-            self._id,
-            port,
-            self._token,
-            self._process_id,
-            listening=initial_listening,
-            shared=self._shared,
-        )
+        try:
+            lock = await asyncio.to_thread(
+                _register,
+                self._directory,
+                self._id,
+                port,
+                self._token,
+                self._process_id,
+                listening=initial_listening,
+                shared=self._shared,
+            )
+        except RunDirRejected:
+            # Whoever made the registry could read the token or put
+            # registrations there: no peer can reach this process, and it
+            # asks none.
+            self._registry = "refused"
+            server, self._server = self._server, None
+            if server is not None:
+                server.close()
+            raise
+        self._registry = "trusted"
         if self._server is None:
             await asyncio.to_thread(_unregister, self._directory, self._id, lock)
             return
@@ -418,7 +444,7 @@ class TurnsInFlightPeers:
         """
         if method not in HELD_METHODS:
             raise ValueError(f"Not a request about a held session: {method}")
-        peers = await asyncio.to_thread(_live_peers, self._directory, self._id)
+        peers = await asyncio.to_thread(self._peers)
         peer = next((p for p in peers if p.process_id == process_id), None)
         if peer is None:
             raise ProcessUnreachable(process_id)
@@ -471,9 +497,7 @@ class TurnsInFlightPeers:
         states_only: bool = False,
         settled_changed: bool = False,
     ) -> tuple[list[T], list[UnansweredProcess]]:
-        peers = await asyncio.to_thread(
-            _live_peers, self._directory, self._id, states_only=states_only
-        )
+        peers = await asyncio.to_thread(self._peers, states_only=states_only)
         if not peers:
             return [], []
         asked = await asyncio.gather(
@@ -499,6 +523,17 @@ class TurnsInFlightPeers:
             result for result in asked if isinstance(result, UnansweredProcess)
         ]
         return answers, unanswered
+
+    def _peers(self, *, states_only: bool = False) -> list[_Peer]:
+        """The live peers of the registry, once it passed its check; none
+        while it does not exist or after it failed it, so a registration
+        someone else put there is never asked.
+        """
+        if self._registry == "unchecked":
+            self._registry = check_registry(self._directory)
+        if self._registry != "trusted":
+            return []
+        return _live_peers(self._directory, self._id, states_only=states_only)
 
     async def _serve(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -671,6 +706,7 @@ def _register(
         make_user_owned_dir(directory.parent)
     except OSError as e:
         logger.warning("Could not make %s the user's: %s", directory.parent, e)
+    prepare_registry_dir(directory)
     # The lock comes first: a registration a peer can read is always held.
     lock = take_lock(directory / f"{name}.lock")
     if lock is None:
@@ -678,7 +714,7 @@ def _register(
     registration = _Registration.of(
         process_id=process_id, port=port, token=token, shared=shared
     )
-    atomic_write_bytes(
+    write_registration(
         directory / f"{name}.json",
         registration.model_dump_json(by_alias=True, exclude_none=True).encode(),
     )
@@ -687,11 +723,107 @@ def _register(
     return lock
 
 
+REGISTRY_FIX = "Remove it; Vibe makes a new one when it restarts"
+"""How a refused registry is fixed: the app server makes it again
+(``registry::REGISTRY_FIX`` in the Rust CLI says the same)."""
+
+
+def prepare_registry_dir(
+    directory: Path, *, euid: int | None = None, windows: bool = sys.platform == "win32"
+) -> None:
+    """Make ``directory`` owner-only on POSIX: created with mode 0700 when
+    missing; one of the user's ``euid`` (this process's by default) with
+    another mode, as a build before this one may have left it, is set to
+    0700. A symbolic link, a file, a directory of another user, or one others
+    may write in is refused with :class:`RunDirRejected`, whose message ends
+    with :data:`REGISTRY_FIX`: whoever made it, or wrote in it, could read
+    the tokens or put registrations there that send peers' requests to their
+    own port. ``vibe stop`` checks the same (``registry::check_registry_dir``)
+    before it signals a registered pid.
+
+    On Windows the directory is not checked: each registration gets an
+    owner-only DACL (:func:`write_registration`), which keeps the tokens
+    private, but in a Vibe home where other users may create files one could
+    still put a registration there that peers then ask. ``vibe stop --force``
+    skips a registration whose file another user owns, or without
+    ``startedAt``.
+    """
+    if windows:
+        return
+    try:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        os.mkdir(directory, RUN_DIR_MODE)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise RunDirRejected(f"{directory} cannot be created: {e.strerror or e}") from e
+    owner = os.geteuid() if euid is None else euid
+    try:
+        had = check_private_dir(directory, euid=owner, fix_mode=True)
+    except RunDirRejected as e:
+        raise RunDirRejected(f"{e}. {REGISTRY_FIX}") from e
+    if had is not None and had & 0o077:
+        logger.warning(
+            "Made the app-server registry %s owner-only: its mode was %o",
+            directory,
+            had,
+        )
+
+
+type RegistryState = Literal["unchecked", "trusted", "refused"]
+
+
+def check_registry(directory: Path) -> RegistryState:
+    """Whether this process may ask the peers ``directory`` lists:
+    ``unchecked`` while it does not exist (it lists none), ``refused`` when
+    it fails :func:`prepare_registry_dir`, which sets one of the user's to
+    mode 0700.
+    """
+    if not os.path.lexists(directory):
+        return "unchecked"
+    try:
+        prepare_registry_dir(directory)
+    except RunDirRejected as e:
+        logger.warning("Asks no other app-server process: %s", e)
+        return "refused"
+    return "trusted"
+
+
+type PrivateFileCreator = Callable[[Path], None]
+
+
+def _windows_create_private_file(path: Path) -> None:
+    from vibe.app_server._win_security import (
+        create_file,
+        current_user_sid,
+        owner_only_file_sddl,
+    )
+
+    create_file(os.fspath(path), owner_only_file_sddl(current_user_sid()))
+
+
+def write_registration(
+    path: Path,
+    data: bytes,
+    *,
+    windows: bool = sys.platform == "win32",
+    create_private: PrivateFileCreator = _windows_create_private_file,
+) -> None:
+    """Replace ``path`` with ``data`` whole, in a file only the user may read
+    from the moment it exists: mode 0600 on POSIX; on Windows, an empty file
+    ``create_private`` makes with an owner-only DACL, written once it has it.
+    A rename keeps that DACL: a protected one inherits nothing.
+    """
+    atomic_write_bytes(
+        path, data, mode=REGISTRATION_MODE, create=create_private if windows else None
+    )
+
+
 def _set_states_marker(directory: Path, name: str, listening: bool) -> None:
     marker = directory / f"{name}.states"
     if listening:
         with contextlib.suppress(OSError):
-            directory.mkdir(parents=True, exist_ok=True)
+            directory.mkdir(mode=RUN_DIR_MODE, parents=True, exist_ok=True)
             marker.write_bytes(b"")
     else:
         with contextlib.suppress(OSError):
@@ -744,13 +876,19 @@ __all__ = [
     "APP_SERVERS",
     "HELD_METHODS",
     "PEER_READS",
+    "REGISTRATION_MODE",
     "SHARED_ROLE",
     "AnswerHeld",
     "AnswerHere",
     "Method",
+    "PrivateFileCreator",
     "ProcessAnswerLost",
     "ProcessUnreachable",
+    "RegistryState",
     "SessionStatesChangeHeard",
     "SharedRegistration",
     "TurnsInFlightPeers",
+    "check_registry",
+    "prepare_registry_dir",
+    "write_registration",
 ]

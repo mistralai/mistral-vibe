@@ -1117,6 +1117,7 @@ def _harness_processes(processes: Sequence[BackgroundProcess]) -> list[JsonObjec
         {
             "processId": process.process_id,
             "command": process.command,
+            "description": process.description,
             "status": process.status,
             "exitCode": process.exit_code,
             "createdAt": _process_start(process.started_at),

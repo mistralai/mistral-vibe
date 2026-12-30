@@ -114,6 +114,7 @@ impl Client {
             server_pid: AtomicU32::new(0),
             cli_auth_mechanism: AtomicU8::new(0),
             shell_syntax: AtomicU8::new(0),
+            closing: Default::default(),
         }
     }
 }

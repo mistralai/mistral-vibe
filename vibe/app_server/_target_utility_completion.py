@@ -9,12 +9,21 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from mistralai.vibe.harness.app_server.session import (
-    AgentConfig,
-    BuiltinsConfig,
-    SessionClient,
-    SessionStartParams,
-)
+from mistralai.vibe.harness.app_server.session import SessionClient, SessionStartParams
+
+if TYPE_CHECKING:
+    from mistralai.vibe.harness.app_server.session import AgentConfig, BuiltinsConfig
+else:
+    try:
+        from mistralai.vibe.harness.app_server.session import (
+            AgentHarnessState as AgentConfig,
+            BuiltinsHarnessState as BuiltinsConfig,
+        )
+    except ImportError:  # mistralai-vibe-harness < 0.2.0
+        from mistralai.vibe.harness.app_server.session import (
+            AgentConfig,
+            BuiltinsConfig,
+        )
 from mistralai.vibe.harness.app_server.session.local import LocalSessionTransport
 from mistralai.vibe.harness.app_server.session.local_manager import (
     LocalSessionBinding,

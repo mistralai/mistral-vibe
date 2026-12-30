@@ -73,6 +73,20 @@ impl Fixture {
     }
 }
 
+const SUN_PATH_MAX: usize = 104;
+
+#[test]
+fn the_fixture_socket_path_fits_the_macos_sun_path_limit() {
+    let fixture = Fixture::new();
+    let socket = fixture.rendezvous.socket();
+    assert!(
+        socket.as_os_str().len() < SUN_PATH_MAX,
+        "{} is {} bytes",
+        socket.display(),
+        socket.as_os_str().len()
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_is_started_once_the_deadline_has_passed() {
     let fixture = Fixture::new();
@@ -243,6 +257,28 @@ async fn a_check_that_failed_is_not_retried() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_check_that_timed_out_is_not_retried() {
+    // The server already took its whole hello timeout: asking again costs as much once more.
+    let fixture = Fixture::new();
+    let listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
+    let election = fixture.election_until(crate::clock::real_now() + Duration::from_secs(10));
+    const TIMED_OUT: &str = r#"{"vibeHello":1,"ok":false,"error":"check_timed_out"}"#;
+    let (heard, found) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            answer_hellos(&listener, &[TIMED_OUT]),
+            find_or_start(&election)
+        )
+    })
+    .await
+    .expect("refused at once");
+    assert_eq!(heard, 1);
+    assert_eq!(
+        found.err(),
+        Some(FallbackReason::HelloRefused("check_timed_out".into()))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn an_overloaded_server_is_not_asked_again_past_the_deadline() {
     let fixture = Fixture::new();
     let listener = UnixListener::bind(fixture.rendezvous.socket()).unwrap();
@@ -352,3 +388,5 @@ fn a_server_restarted_under_the_source_or_installed_launchers_is_ours_and_no_dee
     assert!(!descends_from(45, 40, LAUNCHER_DEPTH, in_source));
     assert!(!descends_from(44, 50, LAUNCHER_DEPTH, in_source));
 }
+
+mod stuck;

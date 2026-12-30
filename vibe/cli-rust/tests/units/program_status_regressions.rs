@@ -2,11 +2,21 @@
 
 use serde_json::json;
 use vibe_rs::app::{App, Status};
+use vibe_rs::commands::shell::ShellOperation;
 use vibe_rs::program_status::{self, encode_report, BlockedKind, ProgramState};
 use vibe_rs::server::notification;
 
 use crate::common::entries::effect;
 use crate::support::notify;
+
+fn running_shell<'a>(app: &'a mut App, id: &str) -> &'a mut ShellOperation {
+    app.session.shell_operations.push(ShellOperation::new(id));
+    app.session.shell_operations.last_mut().unwrap()
+}
+
+fn shell_running(app: &App, id: &str) -> bool {
+    app.session.shell_operations.iter().any(|op| op.id == id)
+}
 
 fn app() -> App {
     let mut app = App::default();
@@ -43,7 +53,7 @@ fn changing_session_resets_the_emitted_state_immediately() {
     ] {
         let mut app = app();
         if state == ProgramState::Working {
-            app.session.shell_operation_id = Some("shell".into());
+            running_shell(&mut app, "shell");
         } else {
             app.terminal_notifier.remember_completion(state);
         }
@@ -135,13 +145,12 @@ fn shell_completion_waits_for_its_final_effect_in_either_event_order() {
     ] {
         for rpc_first in [false, true] {
             let mut app = app();
-            app.session.shell_operation_id = Some("shell-1".into());
-            app.session.shell_started_at = Some(vibe_rs::clock::now());
+            running_shell(&mut app, "shell-1");
             app.view.command_loading = true;
             report(&mut app, ProgramState::Working, "");
             if rpc_first {
                 program_status::shell_completed(&mut app, "shell-1", false);
-                assert!(app.session.shell_rpc_completed);
+                assert!(app.session.shell_operations[0].rpc_completed);
             }
             notify(
                 &mut app,
@@ -149,7 +158,7 @@ fn shell_completion_waits_for_its_final_effect_in_either_event_order() {
                 effect("shell-1", "shell", "running").wrapped(),
             );
             assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
-            assert!(app.session.shell_operation_id.is_some() && app.view.command_loading);
+            assert!(shell_running(&app, "shell-1") && app.view.command_loading);
             notify(
                 &mut app,
                 notification::HISTORY_ENTRY_UPDATED,
@@ -170,8 +179,7 @@ fn shell_completion_waits_for_its_final_effect_in_either_event_order() {
                     ""
                 },
             );
-            assert!(app.session.shell_operation_id.is_none());
-            assert!(!app.session.shell_rpc_completed && !app.view.command_loading);
+            assert!(app.session.shell_operations.is_empty() && !app.view.command_loading);
             program_status::shell_completed(&mut app, "shell-1", false);
             assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
         }
@@ -180,18 +188,18 @@ fn shell_completion_waits_for_its_final_effect_in_either_event_order() {
 #[test]
 fn shell_rpc_failure_settles_without_history() {
     let mut app = app();
-    app.session.shell_operation_id = Some("shell-1".into());
+    running_shell(&mut app, "shell-1");
     program_status::shell_completed(&mut app, "unrelated", true);
     report(&mut app, ProgramState::Working, "");
     program_status::shell_completed_with_error(&mut app, "shell-1", Some("RPC failed\nDetails"));
     report(&mut app, ProgramState::Error, "RPC failed");
-    assert!(app.session.shell_operation_id.is_none());
+    assert!(!shell_running(&app, "shell-1"));
 }
 #[test]
 fn shell_rpc_failure_after_execution_reports_error() {
     // _unified_harness_backend_adapter.py::_dispatch_shell_command injects after effect completion.
     let mut app = app();
-    app.session.shell_operation_id = Some("shell-1".into());
+    running_shell(&mut app, "shell-1");
     app.view.command_loading = true;
     notify(
         &mut app,
@@ -201,24 +209,38 @@ fn shell_rpc_failure_after_execution_reports_error() {
     report(&mut app, ProgramState::Working, "");
     program_status::shell_completed(&mut app, "shell-1", true);
     report(&mut app, ProgramState::Error, "Shell command failed");
-    assert!(app.session.shell_operation_id.is_none() && !app.view.command_loading);
+    assert!(!shell_running(&app, "shell-1") && !app.view.command_loading);
+}
+#[test]
+fn a_shell_command_ending_after_another_failed_keeps_the_failure() {
+    let mut app = app();
+    running_shell(&mut app, "shell-1");
+    running_shell(&mut app, "shell-2");
+    report(&mut app, ProgramState::Working, "");
+    for id in ["shell-1", "shell-2"] {
+        notify(
+            &mut app,
+            notification::HISTORY_ENTRY_ADDED,
+            effect(id, "shell", "completed").wrapped(),
+        );
+    }
+    program_status::shell_completed(&mut app, "shell-1", true);
+    assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
+    program_status::shell_completed(&mut app, "shell-2", false);
+    report(&mut app, ProgramState::Error, "Shell command failed");
 }
 #[test]
 fn session_handoff_abandons_the_old_shell_and_ignores_its_late_reply() {
     for rpc_completed in [false, true] {
         let mut app = app();
-        app.session.shell_operation_id = Some("old-shell".into());
-        app.session.shell_started_at = Some(vibe_rs::clock::now());
-        app.session.shell_request_started = true;
-        app.session.shell_rpc_completed = rpc_completed;
-        app.session.shell_interrupt_requested = true;
+        let shell = running_shell(&mut app, "old-shell");
+        shell.request_started = true;
+        shell.rpc_completed = rpc_completed;
+        shell.interrupt_requested = true;
         app.view.command_loading = true;
         report(&mut app, ProgramState::Working, "");
         app.set_session_id("new-session".into());
-        assert!(app.session.shell_operation_id.is_none());
-        assert!(app.session.shell_started_at.is_none());
-        assert!(!app.session.shell_request_started && !app.session.shell_rpc_completed);
-        assert!(!app.session.shell_interrupt_requested && !app.view.command_loading);
+        assert!(app.session.shell_operations.is_empty() && !app.view.command_loading);
         report(&mut app, ProgramState::Idle, "");
         program_status::shell_completed(&mut app, "old-shell", false);
         assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
@@ -233,8 +255,7 @@ fn crash_error_survives_dialog_dismissal_and_pending_work() {
     for shell in [false, true] {
         let mut app = app();
         if shell {
-            app.session.shell_operation_id = Some("shell-1".into());
-            app.session.shell_rpc_completed = true;
+            running_shell(&mut app, "shell-1").rpc_completed = true;
             app.view.command_loading = true;
         }
         vibe_rs::message_queue::sync(
@@ -287,7 +308,7 @@ fn crash_error_survives_dialog_dismissal_and_pending_work() {
         );
         assert!(vibe_rs::terminal_notifier::take_program_report(&mut app).is_none());
         assert!(!app.terminal_notifier.take_bell());
-        assert!(app.session.shell_operation_id.is_none() && !app.session.shell_rpc_completed);
+        assert!(app.session.shell_operations.is_empty());
         assert!(!app.view.command_loading);
     }
 }

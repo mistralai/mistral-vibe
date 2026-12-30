@@ -20,6 +20,7 @@ mod refusal;
 mod rejected;
 mod requests;
 mod standalone;
+mod summary_envelope;
 mod support;
 mod turn_labels;
 mod usage;

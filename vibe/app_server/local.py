@@ -4,6 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING
 from weakref import WeakSet
 
+from vibe.app_server._execution import log_failure, run_to_the_end
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import (
     ClientDescriptor,
@@ -107,7 +108,10 @@ class LocalHarnessHost:
         try:
             return await host.open_session()
         except BaseException:
-            await host.close()
+            await run_to_the_end(
+                log_failure(host.close(), "close app-server host after open failed"),
+                reraise_cancelled=False,
+            )
             raise
 
     async def connect(self, options: LocalHarnessOptions) -> AppServerHost:
@@ -116,6 +120,7 @@ class LocalHarnessHost:
                 raise RuntimeError("The local app-server host is closed")
             process = self._process_for(options)
             self._services.otel.start_configure(user_config=options.user_config)
+            self._services.loop_health.start()
             client_transport, server_transport = memory_transport_pair()
             harness = await create_harness_server(
                 server_transport, transport_kind="in_process", process=process
@@ -124,9 +129,13 @@ class LocalHarnessHost:
         client = AppServerClient(client_transport, run_peer=harness.serve)
         resume_session_id: str | None = None
         continue_session = False
+        interrupt_left_turn = False
         match options.session:
-            case ResumeSessionIntent(session_id=session_id):
+            case ResumeSessionIntent(
+                session_id=session_id, interrupt_left_turn=interrupt_left
+            ):
                 resume_session_id = session_id
+                interrupt_left_turn = interrupt_left
             case ContinueSessionIntent():
                 continue_session = True
         session_options = options.session_options
@@ -143,8 +152,10 @@ class LocalHarnessHost:
             session_options=session_options,
             resume_session_id=resume_session_id,
             continue_session=continue_session,
+            interrupt_left_turn=interrupt_left_turn,
             client_tool_handler=options.client_tool_handler,
             client_factory=harness.connect_client,
+            close_server=harness.close,
         )
 
     async def close(self) -> None:

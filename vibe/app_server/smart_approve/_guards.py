@@ -17,10 +17,8 @@ class Guard:
     can_remember: bool = False
 
 
-def guard_of(
-    call: GatedCall, rules: RuleOutcome, *, resolved_path: str | None = None
-) -> Guard | None:
-    held = _held_change(call, rules, resolved_path)
+def guard_of(call: GatedCall, rules: RuleOutcome) -> Guard | None:
+    held = _held_change(call, rules)
     if rules.secret_dump is None:
         return held
     dump = secret_dump_reason(call.tool_id, rules.secret_dump)
@@ -43,10 +41,8 @@ def printable(value: object) -> str:
     )
 
 
-def _held_change(
-    call: GatedCall, rules: RuleOutcome, resolved_path: str | None
-) -> Guard | None:
-    protected = _protected(call, rules, resolved_path)
+def _held_change(call: GatedCall, rules: RuleOutcome) -> Guard | None:
+    protected = protected_target_of(call, rules)
     if protected is not None:
         return Guard(protected_write_reason(call.tool_id, printable(protected)))
     if rules.shell_write_paths:
@@ -65,9 +61,7 @@ def _held_change(
     return None
 
 
-def _protected(
-    call: GatedCall, rules: RuleOutcome, resolved_path: str | None
-) -> str | None:
+def protected_target_of(call: GatedCall, rules: RuleOutcome) -> str | None:
     if rules.allowed_by == "rules" and rules.powershell:
         return None
     named = protected_target(
@@ -75,11 +69,17 @@ def _protected(
         call.arguments,
         shell_read_allowlisted=rules.shell_read_allowlisted,
     )
-    if named is not None or resolved_path is None:
+    if named is not None or call.resolved_path is None:
         return named
     if call.tool_id not in _FILE_WRITE_TOOLS:
         return None
-    return protected_target(call.tool_id, {"path": resolved_path})
+    return protected_target(call.tool_id, {"path": call.resolved_path})
 
 
-__all__ = ["Guard", "guard_of", "printable", "secret_dump_reason"]
+__all__ = [
+    "Guard",
+    "guard_of",
+    "printable",
+    "protected_target_of",
+    "secret_dump_reason",
+]

@@ -66,6 +66,7 @@ pub fn runs_now(app: &App) -> bool {
         && !app.queue.paused
         && !goal_running(app)
         && !message_queue::mutation_in_flight(app)
+        && !super::gate::shell_in_flight(app)
         && app.queue.items.iter().all(|item| is_held(app, item))
 }
 
@@ -108,12 +109,12 @@ fn end_barrier(app: &mut App) {
     }
 }
 
-/// Whether the queued `/compact` can start: no turn runs or is about to start on either side, no prompt typed before it waits,
-/// and no interrupted turn it was kept through is still to end.
+/// Whether the queued `/compact` can start: no turn or `!` runs or is about to, no earlier prompt waits, no kept interrupt is pending.
 pub(super) fn can_start(app: &App) -> bool {
     matches!(app.session.status, Status::Ready)
         && app.operation.is_none()
         && app.session.active_turn_id.is_none()
+        && !super::gate::shell_in_flight(app)
         && !app.session.take_back_sent
         && !app.queue.paused
         && app.queue.cancelled.is_none()

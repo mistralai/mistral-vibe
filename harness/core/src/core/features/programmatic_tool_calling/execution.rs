@@ -1,5 +1,4 @@
 use std::ops::ControlFlow;
-use std::time::Instant;
 
 use crate::core::error::CoreError;
 use serde_json::Value;
@@ -11,13 +10,15 @@ use crate::core::features::programmatic_tool_calling::code_mode::{
 };
 use crate::core::features::programmatic_tool_calling::model::PartialEvaluation;
 use crate::core::features::programmatic_tool_calling::model::ToolKind;
-use crate::core::features::programmatic_tool_calling::model::{ToolFunction, ToolState};
+use crate::core::features::programmatic_tool_calling::model::{
+    ToolFunction, ToolState, ToolStateItem,
+};
 use crate::core::features::programmatic_tool_calling::round_deadline::{
     PROGRAM_ROUND_DEADLINE_EXCEEDED_CODE, PROGRAM_ROUND_NO_TIME_LEFT_CODE, RoundCut,
 };
 use crate::core::features::programmatic_tool_calling::state::{
     PendingProgramOperation, ProgramContinuation, ProgramExecution, UnfinishedOperation,
-    resolve_tool_state,
+    resolve_tool_state, settled_rejection,
 };
 use crate::core::features::programmatic_tool_calling::time_budget::{
     BUDGET_EXCEEDED, ProgramClock, budget_exceeded_error,
@@ -43,6 +44,7 @@ use crate::core::tools::resolved::EffectiveCall;
 use crate::core::tools::result::model_visible_content_block;
 use crate::core::wire::content::text_content;
 use crate::core::wire::content::{ContentBlock, is_source_image};
+use crate::core::wire::message::UnknownFields;
 use crate::core::wire::tool::{
     ProtocolError, StructuredContent, ToolCall, ToolResult, echoed_tool_name,
 };
@@ -180,52 +182,328 @@ fn drive_program_execution(
     determinism: DeterminismContext,
     accepted_results: &mut Vec<AcceptedProgramResult>,
 ) -> Result<(ProgramOutcome, Vec<Action>), CoreError> {
-    // One Step can settle many permission-denied replay rounds.
+    // One Step can settle many permission-denied rounds. Most of them go on
+    // in the running program (`RoundSettlement`); the others replay it.
     // Keep replay iterative so each round does not grow the call stack.
+    // Under a Host round limit they share one deadline, so they wait for an
+    // isolate once.
+    let mut evaluator = code_mode::Evaluator::new();
+    let mut settles_in_place = settles_rounds_in_place();
     loop {
-        match evaluate_program_round(context, call, continuation, determinism, accepted_results)? {
+        match evaluate_program_round(
+            &mut evaluator,
+            &mut settles_in_place,
+            context,
+            call,
+            continuation,
+            determinism,
+            accepted_results,
+        )? {
             ControlFlow::Break(outcome) => return Ok(outcome),
             ControlFlow::Continue(next) => continuation = next,
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether rounds Core settles itself go on in the running program.
+    /// Tests turn it off to compare with the program's replay.
+    static SETTLES_ROUNDS_IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn settles_rounds_in_place() -> bool {
+    SETTLES_ROUNDS_IN_PLACE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn settles_rounds_in_place() -> bool {
+    true
+}
+
+/// Makes this thread settle every round by replaying the program, until the
+/// returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn settle_rounds_by_replay() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SETTLES_ROUNDS_IN_PLACE.with(|enabled| enabled.set(self.0));
+        }
+    }
+    Restore(SETTLES_ROUNDS_IN_PLACE.with(|enabled| enabled.replace(false)))
+}
+
+/// One evaluation round of a program, with what Core decided when it
+/// started.
+#[derive(Clone, Debug)]
+struct Round {
+    /// The records the round replays.
+    partial_evaluation: PartialEvaluation,
+    round: u32,
+    clock: ProgramClock,
+    execution_id: String,
+    /// Set when the program used its time budget before this round: it
+    /// stops before its next tool call.
+    budget_error: Option<Value>,
+}
+
+impl Round {
+    fn start(
+        context: ProgramContext<'_>,
+        call: &ToolCall,
+        continuation: ProgramContinuation,
+        now_unix_ms: u64,
+    ) -> Self {
+        let ProgramContinuation {
+            partial_evaluation,
+            round,
+            mut clock,
+        } = continuation;
+        let budget_ms = context.settings().max_elapsed_ms;
+        clock.start_round(now_unix_ms);
+        let used_ms = clock.used_at(now_unix_ms);
+        Self {
+            partial_evaluation,
+            round,
+            clock,
+            execution_id: typescript_execution_id(context.message_count(), &call.id, round),
+            budget_error: (used_ms >= budget_ms).then(|| budget_exceeded_error(budget_ms, used_ms)),
+        }
+    }
+}
+
 fn evaluate_program_round(
+    evaluator: &mut code_mode::Evaluator,
+    settles_in_place: &mut bool,
     context: ProgramContext<'_>,
     call: &ToolCall,
     continuation: ProgramContinuation,
     determinism: DeterminismContext,
     accepted_results: &mut Vec<AcceptedProgramResult>,
 ) -> Result<ControlFlow<(ProgramOutcome, Vec<Action>), ProgramContinuation>, CoreError> {
-    let ProgramContinuation {
+    let round = Round::start(context, call, continuation, determinism.time_unix_ms);
+    let mut in_place = settles_in_place.then(|| InPlaceRounds {
+        context,
+        call,
+        now_unix_ms: determinism.time_unix_ms,
+        current: round.clone(),
+        undo: None,
+        accepted_results: Vec::new(),
+        settling: Vec::new(),
+        abandoned: false,
+    });
+    let outcome = evaluator
+        .evaluate(evaluation_request(
+            context,
+            &round.partial_evaluation,
+            &round.execution_id,
+            round.round,
+            determinism,
+            round.budget_error.clone(),
+            in_place
+                .as_mut()
+                .map(|in_place| in_place as &mut dyn code_mode::RoundSettlement),
+        ))
+        .map_err(CoreError::invariant)?;
+    let round = match in_place {
+        None => round,
+        Some(in_place) => {
+            *settles_in_place = !in_place.abandoned;
+            accepted_results.extend(in_place.accepted_results);
+            in_place.current
+        }
+    };
+    end_round(
+        context,
+        call,
+        &round,
+        outcome,
+        determinism.time_unix_ms,
+        accepted_results,
+    )
+}
+
+/// Rounds Core settles in the running program: the decisions the evaluator
+/// asks for, made by the same rules as a round that ends (`end_round`).
+struct InPlaceRounds<'c> {
+    context: ProgramContext<'c>,
+    call: &'c ToolCall,
+    now_unix_ms: u64,
+    /// The round the program runs.
+    current: Round,
+    /// The round before `current`, and how many of `accepted_results` came
+    /// before it ended, to take `current` back.
+    undo: Option<(Round, usize)>,
+    /// What the rounds settled in the program accepted, in order.
+    accepted_results: Vec<AcceptedProgramResult>,
+    /// The calls of the current round that `settle_call` settled, with their
+    /// rejections.
+    settling: Vec<(String, Value)>,
+    abandoned: bool,
+}
+
+impl code_mode::RoundSettlement for InPlaceRounds<'_> {
+    fn settle_call(&mut self, id: &str, function: &ToolFunction) -> Option<Value> {
+        if self.abandoned || self.current.budget_error.is_some() {
+            return None;
+        }
+        let admitted = admit_operation(
+            self.context,
+            self.current.clock,
+            self.context.settings().max_elapsed_ms,
+            self.now_unix_ms,
+            id,
+            function,
+        )
+        .ok()?;
+        let AdmittedOperation::Settled(settled) = admitted else {
+            return None;
+        };
+        let rejection = settled_rejection(settled.result)?;
+        self.settling.push((id.to_string(), rejection.clone()));
+        Some(rejection)
+    }
+
+    fn next_round(
+        &mut self,
+        from: usize,
+        operations: Vec<ToolState>,
+    ) -> Option<code_mode::NextRound> {
+        let settling = std::mem::take(&mut self.settling);
+        let start = &self.current.partial_evaluation;
+        if self.abandoned || from > start.tool_state.len() {
+            return None;
+        }
+        // The records before `from` keep the fields a newer build saved on
+        // them, as a replay keeps them; the round's new operations have none.
+        let mut tool_state = start.tool_state[..from].to_vec();
+        tool_state.extend(operations.into_iter().map(ToolStateItem::from));
+        let evaluated = PartialEvaluation {
+            code: start.code.clone(),
+            input: start.input.clone(),
+            tool_state,
+        };
+        let pending = pending_operation_ids(&evaluated);
+        let mut accepted_results = Vec::new();
+        let Ok(ControlFlow::Continue(next)) = end_round(
+            self.context,
+            self.call,
+            &self.current,
+            EvaluationOutcome::PartialEvaluation {
+                partial_evaluation: evaluated,
+                logs: ProgramLogs::default(),
+            },
+            self.now_unix_ms,
+            &mut accepted_results,
+        ) else {
+            return None;
+        };
+        let promised = settled_as_promised(&pending, &next.partial_evaluation, &settling);
+        debug_assert!(
+            promised,
+            "Core settled a round other than its calls were settled while the program ran"
+        );
+        if !promised {
+            return None;
+        }
+        let ended = std::mem::replace(
+            &mut self.current,
+            Round::start(self.context, self.call, next, self.now_unix_ms),
+        );
+        self.undo = Some((ended, self.accepted_results.len()));
+        self.accepted_results.extend(accepted_results);
+        Some(code_mode::NextRound {
+            from,
+            tool_state: self.current.partial_evaluation.tool_state[from..]
+                .iter()
+                .map(|item| item.state.clone())
+                .collect(),
+            execution_id: self.current.execution_id.clone(),
+            round: self.current.round,
+            budget_error: self.current.budget_error.clone(),
+        })
+    }
+
+    fn abandon(&mut self, undo_last_round: bool) {
+        self.settling.clear();
+        self.abandoned = true;
+        if undo_last_round && let Some((ended, accepted)) = self.undo.take() {
+            self.current = ended;
+            self.accepted_results.truncate(accepted);
+        }
+    }
+
+    fn current_round(&self) -> code_mode::RoundStart {
+        code_mode::RoundStart {
+            evaluation: self.current.partial_evaluation.clone(),
+            execution_id: self.current.execution_id.clone(),
+            round: self.current.round,
+            budget_error: self.current.budget_error.clone(),
+        }
+    }
+
+    fn replay_deadline(&self) -> RoundDeadline {
+        round_deadline(self.context)
+    }
+}
+
+fn pending_operation_ids(evaluation: &PartialEvaluation) -> Vec<String> {
+    evaluation
+        .tool_state
+        .iter()
+        .filter_map(|operation| match &operation.state {
+            ToolState::Pending { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the round whose pending calls were `pending` settled exactly the
+/// calls the program already saw rejected, with the same rejections.
+fn settled_as_promised(
+    pending: &[String],
+    next: &PartialEvaluation,
+    settling: &[(String, Value)],
+) -> bool {
+    pending.len() == settling.len()
+        && settling.iter().all(|(id, rejection)| {
+            pending.contains(id)
+                && next.tool_state.iter().any(|operation| {
+                    matches!(&operation.state, ToolState::Rejected { id: settled, error, .. } if settled == id && error == rejection)
+                })
+        })
+}
+
+/// What Core does with the outcome of one round: the program's result, the
+/// calls it sends the Host, or the next round when Core settled every call
+/// itself.
+fn end_round(
+    context: ProgramContext<'_>,
+    call: &ToolCall,
+    round: &Round,
+    outcome: EvaluationOutcome,
+    now_unix_ms: u64,
+    accepted_results: &mut Vec<AcceptedProgramResult>,
+) -> Result<ControlFlow<(ProgramOutcome, Vec<Action>), ProgramContinuation>, CoreError> {
+    let Round {
         partial_evaluation,
         round,
-        mut clock,
-    } = continuation;
-    let now_unix_ms = determinism.time_unix_ms;
+        clock,
+        execution_id: _,
+        budget_error,
+    } = round;
+    let (round, clock) = (*round, *clock);
     let budget_ms = context.settings().max_elapsed_ms;
-    clock.start_round(now_unix_ms);
-    let used_ms = clock.used_at(now_unix_ms);
-    let budget_used = used_ms >= budget_ms;
-    let execution_id = typescript_execution_id(context.message_count(), &call.id, round);
-    match code_mode::evaluate(evaluation_request(
-        context,
-        &partial_evaluation,
-        &execution_id,
-        round,
-        determinism,
-        budget_used.then(|| budget_exceeded_error(budget_ms, used_ms)),
-    ))
-    .map_err(CoreError::invariant)?
-    {
+    match outcome {
         EvaluationOutcome::PartialEvaluation {
             partial_evaluation: evaluated,
             logs,
         } => {
-            if budget_used {
+            if let Some(error) = budget_error.clone() {
                 // The program reached its next tool calls after the budget
                 // ran out: it stops before them, so steering gets in.
-                let error = budget_exceeded_error(budget_ms, used_ms);
                 accepted_results.extend(unstarted_program_results(
                     context,
                     &partial_evaluation.tool_state,
@@ -279,7 +557,7 @@ fn evaluate_program_round(
             let (pending_operations, unstarted) = admit_pending_operations(
                 context,
                 &partial_evaluation,
-                &mut clock,
+                clock,
                 budget_ms,
                 now_unix_ms,
             )?;
@@ -312,7 +590,7 @@ fn evaluate_program_round(
             );
             let pending_actions = execution.pending_actions(context.turn_id());
             Ok(ControlFlow::Break((
-                ProgramOutcome::Pending(execution),
+                ProgramOutcome::Pending(Box::new(execution)),
                 pending_actions,
             )))
         }
@@ -368,7 +646,7 @@ fn completed_program(
     context: ProgramContext<'_>,
     result: ToolResult,
     call_id: &str,
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
 ) -> ProgramOutcome {
     ProgramOutcome::Completed(Box::new(CompletedProgramResult {
         result,
@@ -387,38 +665,41 @@ pub(crate) fn running_program_calls(
 fn program_calls(
     context: ProgramContext<'_>,
     call_id: &str,
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
 ) -> Option<ProgramCalls> {
     if !context.counts_repeated_failures() {
         return None;
     }
     ProgramCalls::new(
         call_id,
-        tool_state.iter().filter_map(|operation| match operation {
-            // A retry loop's backoff neither counts nor ends the run of failures.
-            ToolState::Resolved { function, .. } | ToolState::Rejected { function, .. }
-                if is_sleep(context, function) =>
-            {
-                None
-            }
-            ToolState::Resolved {
-                kind: ToolKind::External,
-                ..
-            } => Some(ProgramCall::Succeeded),
-            ToolState::Rejected {
-                kind: ToolKind::External,
-                function,
-                error,
-                content,
-                ..
-            } => Some(ProgramCall::Failed(ProgramFailure {
-                tool: function.name.clone(),
-                arguments: function.arguments.clone(),
-                error: error.clone(),
-                content: content.clone(),
-            })),
-            _ => None,
-        }),
+        tool_state
+            .iter()
+            .filter_map(|operation| match &operation.state {
+                // A retry loop's backoff neither counts nor ends the run of failures.
+                ToolState::Resolved { function, .. } | ToolState::Rejected { function, .. }
+                    if is_sleep(context, function) =>
+                {
+                    None
+                }
+                ToolState::Resolved {
+                    kind: ToolKind::External,
+                    ..
+                } => Some(ProgramCall::Succeeded),
+                ToolState::Rejected {
+                    kind: ToolKind::External,
+                    function,
+                    error,
+                    content,
+                    ..
+                } => Some(ProgramCall::Failed(Box::new(ProgramFailure {
+                    tool: function.name.clone(),
+                    arguments: function.arguments.clone(),
+                    error: error.clone(),
+                    content: content.clone(),
+                    unknown: UnknownFields::new(),
+                }))),
+                _ => None,
+            }),
     )
 }
 
@@ -450,7 +731,7 @@ fn repeated_failure_error() -> Value {
 fn admit_pending_operations(
     context: ProgramContext<'_>,
     partial_evaluation: &PartialEvaluation,
-    clock: &mut ProgramClock,
+    clock: ProgramClock,
     budget_ms: u64,
     now_unix_ms: u64,
 ) -> Result<(Vec<PendingProgramOperation>, Vec<AcceptedProgramResult>), CoreError> {
@@ -459,56 +740,86 @@ fn admit_pending_operations(
     for (operation_id, function) in partial_evaluation
         .tool_state
         .iter()
-        .filter_map(|operation| match operation {
+        .filter_map(|operation| match &operation.state {
             ToolState::Pending { id, function, .. } => Some((id, function)),
             _ => None,
         })
     {
-        let resolved = context
-            .resolve_operation(&function.name, function.arguments.clone())
-            .ok_or_else(|| {
-                CoreError::invalid_command(format!(
-                    "unknown programmatic tool {:?}",
-                    echoed_tool_name(&function.name)
-                ))
-            })?;
-        let operation_call = ExternalToolCall {
-            action_id: effect_id_for_operation(ToolOrigin::Programmatic, operation_id),
-            call_id: operation_id.clone(),
-            origin: ToolOrigin::Programmatic,
-            call: resolved.tool,
-        };
-        let hook_binding_ids = resolved.pre_hook_binding_ids;
-        let operation = if !hook_binding_ids.is_empty() {
-            PendingProgramOperation::awaiting_pre_hook(operation_call, hook_binding_ids)
-        } else {
-            match context.admit(&operation_call) {
-                Admission::Run => match clock.fit(&operation_call, budget_ms, now_unix_ms) {
-                    Ok(call) => {
-                        PendingProgramOperation::pending(&operation_call, call, now_unix_ms)
-                    }
-                    Err(result) => {
-                        unstarted.push(accepted_program_result(operation_call, *result, None));
-                        continue;
-                    }
-                },
-                Admission::Deny(result) => {
-                    unstarted.push(accepted_program_result(operation_call, result, None));
-                    continue;
-                }
-                Admission::Ask(grant_key) => {
-                    let programmatic_name = context.resolve_programmatic_name(&operation_call)?;
-                    PendingProgramOperation::awaiting_approval(
-                        operation_call,
-                        grant_key,
-                        programmatic_name,
-                    )
-                }
-            }
-        };
-        pending_operations.push(operation);
+        match admit_operation(
+            context,
+            clock,
+            budget_ms,
+            now_unix_ms,
+            operation_id,
+            function,
+        )? {
+            AdmittedOperation::Pending(operation) => pending_operations.push(operation),
+            AdmittedOperation::Settled(result) => unstarted.push(result),
+        }
     }
     Ok((pending_operations, unstarted))
+}
+
+enum AdmittedOperation {
+    /// The operation waits for the Host: a pre-tool hook, an approval, or
+    /// the tool itself.
+    Pending(PendingProgramOperation),
+    /// Core settled the operation without starting it: denied, or not fit
+    /// for the time budget.
+    Settled(AcceptedProgramResult),
+}
+
+fn admit_operation(
+    context: ProgramContext<'_>,
+    clock: ProgramClock,
+    budget_ms: u64,
+    now_unix_ms: u64,
+    operation_id: &str,
+    function: &ToolFunction,
+) -> Result<AdmittedOperation, CoreError> {
+    let resolved = context
+        .resolve_operation(&function.name, function.arguments.clone())
+        .ok_or_else(|| {
+            CoreError::invalid_command(format!(
+                "unknown programmatic tool {:?}",
+                echoed_tool_name(&function.name)
+            ))
+        })?;
+    let operation_call = ExternalToolCall {
+        action_id: effect_id_for_operation(ToolOrigin::Programmatic, operation_id),
+        call_id: operation_id.to_string(),
+        origin: ToolOrigin::Programmatic,
+        call: resolved.tool,
+    };
+    let hook_binding_ids = resolved.pre_hook_binding_ids;
+    if !hook_binding_ids.is_empty() {
+        return Ok(AdmittedOperation::Pending(
+            PendingProgramOperation::awaiting_pre_hook(operation_call, hook_binding_ids),
+        ));
+    }
+    Ok(match context.admit(&operation_call) {
+        Admission::Run => match clock.fit(&operation_call, budget_ms, now_unix_ms) {
+            Ok(call) => AdmittedOperation::Pending(PendingProgramOperation::pending(
+                &operation_call,
+                call,
+                now_unix_ms,
+            )),
+            Err(result) => {
+                AdmittedOperation::Settled(accepted_program_result(operation_call, *result, None))
+            }
+        },
+        Admission::Deny(result) => {
+            AdmittedOperation::Settled(accepted_program_result(operation_call, result, None))
+        }
+        Admission::Ask(grant_key) => {
+            let programmatic_name = context.resolve_programmatic_name(&operation_call)?;
+            AdmittedOperation::Pending(PendingProgramOperation::awaiting_approval(
+                operation_call,
+                grant_key,
+                programmatic_name,
+            ))
+        }
+    })
 }
 
 /// Committed results for the calls of one round that never started, so that
@@ -517,19 +828,19 @@ fn admit_pending_operations(
 /// still pending.
 fn unstarted_program_results(
     context: ProgramContext<'_>,
-    before: &[ToolState],
-    after: &[ToolState],
+    before: &[ToolStateItem],
+    after: &[ToolStateItem],
     stop_error: Option<&Value>,
 ) -> Vec<AcceptedProgramResult> {
     let settled_before = |operation_id: &str| {
-        before.iter().any(|operation| match operation {
+        before.iter().any(|operation| match &operation.state {
             ToolState::Resolved { id, .. } | ToolState::Rejected { id, .. } => id == operation_id,
             ToolState::Pending { .. } => false,
         })
     };
     after
         .iter()
-        .filter_map(|operation| match operation {
+        .filter_map(|operation| match &operation.state {
             ToolState::Rejected {
                 kind: ToolKind::External,
                 id,
@@ -605,7 +916,7 @@ fn program_error_code(error: &Value) -> String {
 fn completed_program_tool_result(
     descriptors: &[TypeScriptTool],
     logs: &ProgramLogs,
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
     result: CodeResult,
 ) -> Result<ToolResult, CoreError> {
     match result {
@@ -645,7 +956,7 @@ fn completed_program_tool_result(
 fn failed_program_tool_result(
     descriptors: &[TypeScriptTool],
     logs: &ProgramLogs,
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
     error: Value,
     cut: Option<RoundCut>,
 ) -> Result<ToolResult, CoreError> {
@@ -708,7 +1019,7 @@ fn program_logs(logs: &ProgramLogs) -> Vec<ContentBlock> {
 
 fn retained_program_content(
     descriptors: &[TypeScriptTool],
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
 ) -> Vec<ContentBlock> {
     retained_program_content_with_name(tool_state, |runtime_name| {
         program_display_name(descriptors, runtime_name)
@@ -846,17 +1157,15 @@ fn printed_output(
         execution.round(),
         determinism,
         None,
+        None,
     )) {
         Ok(EvaluationOutcome::PartialEvaluation { logs, .. }) => logs,
         _ => ProgramLogs::default(),
     }
 }
 
-/// The evaluation of one program round under the session's settings. When
-/// the Host set `max_round_ms`, its thread has a deadline of its own, so the
-/// round's deadline is shared with every other evaluation of the current
-/// `apply`. Otherwise each round gets the default limit from when it starts,
-/// as before `max_round_ms` existed.
+/// The evaluation of one program round under the session's settings, by
+/// the round's deadline (`round_deadline`).
 fn evaluation_request<'a>(
     context: ProgramContext<'a>,
     partial_evaluation: &'a PartialEvaluation,
@@ -864,6 +1173,7 @@ fn evaluation_request<'a>(
     round: u32,
     determinism: DeterminismContext,
     budget_error: Option<Value>,
+    settlement: Option<&'a mut dyn code_mode::RoundSettlement>,
 ) -> EvaluationRequest<'a> {
     let settings = context.settings();
     EvaluationRequest {
@@ -876,11 +1186,22 @@ fn evaluation_request<'a>(
         max_program_effects: settings.max_effects,
         max_program_operations: settings.max_operations,
         budget_error,
-        deadline: if settings.max_round_ms.is_some() {
-            RoundDeadline::for_current_apply(settings.round_deadline())
-        } else {
-            RoundDeadline::new(Instant::now(), settings.round_deadline())
-        },
+        deadline: round_deadline(context),
+        settlement,
+    }
+}
+
+/// The deadline of a round Core starts now. When the Host set
+/// `max_round_ms`, its thread has a deadline of its own, so the round's
+/// deadline is shared with every other evaluation of the current `apply`.
+/// Otherwise the round gets the default limit from now, as before
+/// `max_round_ms` existed.
+fn round_deadline(context: ProgramContext<'_>) -> RoundDeadline {
+    let settings = context.settings();
+    if settings.max_round_ms.is_some() {
+        RoundDeadline::for_current_apply(settings.round_deadline())
+    } else {
+        RoundDeadline::from_now(settings.round_deadline())
     }
 }
 
@@ -892,7 +1213,7 @@ fn evaluation_request<'a>(
 /// `pending_status` places the operations that had not settled yet. `None`
 /// when the program made no tool calls.
 fn program_call_summary(
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
     log_positions: &[usize],
     display_name: impl Fn(&str) -> String,
     pending_status: impl Fn(&str) -> CallStatus,
@@ -916,7 +1237,8 @@ fn program_call_summary(
     let mut call_index = 0;
     let mut log_index = 0;
     let mut logs = log_positions.iter().peekable();
-    for (position, state) in tool_state.iter().enumerate() {
+    for (position, item) in tool_state.iter().enumerate() {
+        let state = &item.state;
         while logs.next_if(|logged_at| **logged_at <= position).is_some() {
             log_index += 1;
             push(CONSOLE_LOG.to_string(), None, log_index);
@@ -1048,13 +1370,13 @@ fn truncate_bytes(mut text: String, max_bytes: usize) -> String {
 }
 
 fn retained_program_content_with_name(
-    tool_state: &[ToolState],
+    tool_state: &[ToolStateItem],
     display_name: impl Fn(&str) -> String,
 ) -> Vec<ContentBlock> {
     let mut result = Vec::new();
     let mut call_ordinal = 0;
-    for state in tool_state {
-        let (kind, function, content) = match state {
+    for item in tool_state {
+        let (kind, function, content) = match &item.state {
             ToolState::Resolved {
                 kind,
                 function,
@@ -1075,7 +1397,7 @@ fn retained_program_content_with_name(
         call_ordinal += 1;
         let blocks = content
             .iter()
-            .filter(|block| !matches!(block, ContentBlock::Text(_)))
+            .filter(|block| !matches!(block.block(), rmcp::model::ContentBlock::Text(_)))
             .filter(|block| model_visible_content_block((*block).clone()).is_some())
             .cloned()
             .collect::<Vec<_>>();
@@ -1345,7 +1667,8 @@ impl ProgramExecution {
                         )?;
                         match outcome {
                             ProgramOutcome::Pending(execution) => {
-                                *self = execution;
+                                let unknown = std::mem::take(&mut self.unknown);
+                                *self = (*execution).with_unknown(unknown);
                                 Ok(ProgramAdvance::Pending { actions })
                             }
                             ProgramOutcome::Completed(completed) if actions.is_empty() => {
@@ -1493,6 +1816,7 @@ mod tests {
 
     use super::super::round_deadline::ApplyClock;
     use super::*;
+    use crate::core::features::programmatic_tool_calling::ManualClock;
     use crate::core::features::programmatic_tool_calling::model::ToolFunction;
     use crate::core::testing::*;
     use crate::core::wire::content::{
@@ -1500,19 +1824,21 @@ mod tests {
     };
 
     /// An external call `name` with call number `call`, in the given state.
-    fn summary_call(call: usize, name: &str, status: CallStatus) -> ToolState {
+    fn summary_call(call: usize, name: &str, status: CallStatus) -> ToolStateItem {
         let id = format!("operation-{call}");
         let function = ToolFunction {
+            unknown: Default::default(),
             name: name.to_string(),
             arguments: json!({}),
         };
-        match status {
+        ToolStateItem::from(match status {
             CallStatus::Done => ToolState::Resolved {
                 kind: ToolKind::External,
                 id,
                 function,
                 result: json!({}),
                 content: Vec::new(),
+                unknown: Default::default(),
             },
             CallStatus::Failed => ToolState::Rejected {
                 kind: ToolKind::External,
@@ -1520,16 +1846,17 @@ mod tests {
                 function,
                 error: json!({"name": "ToolError", "message": "exit code 1"}),
                 content: Vec::new(),
+                unknown: Default::default(),
             },
             CallStatus::Running | CallStatus::NotStarted => ToolState::Pending {
                 kind: ToolKind::External,
                 id,
                 function,
             },
-        }
+        })
     }
 
-    fn call_summary(tool_state: &[ToolState], log_positions: &[usize]) -> Option<String> {
+    fn call_summary(tool_state: &[ToolStateItem], log_positions: &[usize]) -> Option<String> {
         program_call_summary(
             tool_state,
             log_positions,
@@ -1590,11 +1917,13 @@ Do not repeat done calls; continue with the rest."
             kind: ToolKind::External,
             id: "operation-1".to_string(),
             function: ToolFunction {
+                unknown: Default::default(),
                 name: "self.sleep".to_string(),
                 arguments: json!({}),
             },
             error: json!({"name": name, "message": "rejected", "details": details}),
             content: Vec::new(),
+            unknown: Default::default(),
         };
         let invalid = rejected(
             "invalid_arguments",
@@ -1612,25 +1941,27 @@ Do not repeat done calls; continue with the rest."
             kind: ToolKind::External,
             id: "operation-1".to_string(),
             function: ToolFunction {
+                unknown: Default::default(),
                 name: "self.sleep".to_string(),
                 arguments: json!({}),
             },
             error: json!({"type": "jsonSchemaArgumentValidationError"}),
             content: Vec::new(),
+            unknown: Default::default(),
         };
 
         assert_eq!(
-            call_summary(&[invalid], &[]).unwrap(),
+            call_summary(&[invalid.into()], &[]).unwrap(),
             "Calls, in order:\ntools.self.sleep 1: never started"
         );
         for call in [invalid_builtin, invalid_in_runtime, older_report] {
             assert_eq!(
-                call_summary(&[call], &[]).unwrap(),
+                call_summary(&[call.into()], &[]).unwrap(),
                 "Calls, in order:\ntools.self.sleep 1: never started"
             );
         }
         assert!(
-            call_summary(&[failed], &[])
+            call_summary(&[failed.into()], &[])
                 .unwrap()
                 .ends_with("tools.self.sleep 1: failed, check effects")
         );
@@ -1769,7 +2100,8 @@ Do not repeat done calls; continue with the rest."
 
     ///
     /// *Prepare*: A program makes a tool call, then loops forever after the result arrives.
-    /// *Do*: Settle the tool call, so the program resumes and runs past the process deadline.
+    /// *Do*: Settle the tool call, so the program resumes, and once it runs, advance the clock
+    /// past its round deadline.
     /// *Assert*: The Turn goes on: the model gets a failed program result that lists the done
     /// call and says not to repeat it, and the Runtime records the settled call.
     ///
@@ -1785,14 +2117,22 @@ Do not repeat done calls; continue with the rest."
         );
         let action_id = awaiting_action_id(&first.state);
         let mut state = first.state;
-        // A short deadline, so the spinning program does not hold the
-        // process's isolate for 2 s while other tests wait for it.
         edit_config(&mut state, |config| {
             config.settings.tools.programmatic.max_round_ms = Some(300);
         });
+        let manual = ManualClock::new();
 
         // Do
-        let step = advance_tool(state, action_id.clone(), json!({"content": "hello"}), None);
+        let step = std::thread::scope(|scope| {
+            let apply = scope.spawn(|| {
+                // `HarnessSession::apply` starts this clock in production.
+                let _clock = ApplyClock::start_at(manual.now(), manual.clock());
+                advance_tool(state, action_id.clone(), json!({"content": "hello"}), None)
+            });
+            code_mode::wait_for_a_running_program(&manual);
+            manual.advance(Duration::from_millis(300));
+            apply.join().unwrap()
+        });
 
         // Assert
         assert!(matches!(step.effect, Some(Action::Completion { .. })));
@@ -1811,10 +2151,11 @@ Do not repeat done calls; continue with the rest."
         );
     }
 
-    /// *Prepare*: A session whose round deadline is 300 ms, and a completion
-    /// with two sibling `run_typescript` calls: the first spins forever, the
-    /// second reads a file.
-    /// *Do*: Apply the completion.
+    /// *Prepare*: A session whose round deadline is 300 ms on a manual clock,
+    /// and a completion with two sibling `run_typescript` calls: the first
+    /// spins forever, the second reads a file.
+    /// *Do*: Apply the completion, and once the first program runs, advance
+    /// the clock to the deadline.
     /// *Assert*: Both calls end with the 0.3 s execution-limit error and the
     /// second never runs: the spinning sibling used the deadline they share,
     /// so no file read starts. With a deadline for each call, the second would
@@ -1841,12 +2182,19 @@ Do not repeat done calls; continue with the rest."
             ),
         ]);
 
+        let manual = ManualClock::new();
+
         // Do
-        // `HarnessSession::apply` starts this clock in production.
-        let step = {
-            let _clock = ApplyClock::start();
-            advance_llm(state, message)
-        };
+        let step = std::thread::scope(|scope| {
+            let apply = scope.spawn(|| {
+                // `HarnessSession::apply` starts this clock in production.
+                let _clock = ApplyClock::start_at(manual.now(), manual.clock());
+                advance_llm(state, message)
+            });
+            code_mode::wait_for_a_running_program(&manual);
+            manual.advance(Duration::from_millis(300));
+            apply.join().unwrap()
+        });
 
         // Assert
         assert!(
@@ -1890,8 +2238,8 @@ Do not repeat done calls; continue with the rest."
 
     /// *Prepare*: A program waiting for a file read, which reads another file
     /// once it returns, in a session with `max_round_ms` unset or set to 1 s.
-    /// *Do*: Apply the read result in an `apply` whose clock started 3 s ago,
-    /// longer than either limit, as when earlier rounds of the same input
+    /// *Do*: Apply the read result in an `apply` whose clock started 3 s
+    /// earlier on a manual clock, longer than either limit, as when earlier rounds of the same input
     /// (sibling programs, replays after Core-settled calls) took that long.
     /// *Assert*: Unset, the round gets the full default limit from its own
     /// start and asks for the next read: rounds share a deadline only when
@@ -1916,15 +2264,21 @@ Do not repeat done calls; continue with the rest."
         edit_config(&mut state, |config| {
             config.settings.tools.programmatic.max_round_ms = max_round_ms;
         });
-        let first = advance_llm(state, message);
+        let manual = ManualClock::new();
+        let first = {
+            let _clock = ApplyClock::start_at(manual.now(), manual.clock());
+            advance_llm(state, message)
+        };
         let read_id = match first.effects.as_slice() {
             [Action::RuntimeBuiltinTool { effect_id, .. }] => effect_id.clone(),
             effects => panic!("expected one programmatic tool effect, got {effects:?}"),
         };
 
         // Do
+        let started = manual.now();
+        manual.advance(Duration::from_secs(3));
         let after_read = {
-            let _clock = ApplyClock::start_at(Instant::now() - Duration::from_secs(3));
+            let _clock = ApplyClock::start_at(started, manual.clock());
             advance_tool(first.state, read_id, json!({"content": "first"}), None)
         };
 
@@ -1948,6 +2302,77 @@ Do not repeat done calls; continue with the rest."
             let text = result.expect("the program ends in this input");
             assert!(text.contains("its 1 s execution limit"), "{text}");
         }
+    }
+
+    /// *Prepare*: A permission policy that denies `file_system.read_file`, in
+    /// a session with `max_round_ms` set or unset, where Core settles rounds
+    /// by replaying the program, as it does when it cannot settle them while
+    /// the program runs.
+    /// *Do*: Run a program that makes five reads one after another, on a
+    /// manual clock no deadline passes on.
+    /// *Assert*: Core settles the five denied rounds and the last one in one
+    /// apply. Under the Host's round limit they share one deadline and take
+    /// one isolate permit between them; unset, each of the six rounds has its
+    /// own deadline and waits for its own permit.
+    #[rstest::rstest]
+    #[case::host_limit(Some(2_000), 1)]
+    #[case::unset(None, 6)]
+    fn denied_rounds_share_an_isolate_permit_only_under_a_host_round_limit(
+        #[case] max_round_ms: Option<u64>,
+        #[case] permits_taken: usize,
+    ) {
+        // Prepare
+        let mut state = started();
+        edit_config(&mut state, |config| {
+            config.settings.tools.programmatic.max_round_ms = max_round_ms;
+            config.settings.tools.permissions = Some(
+                serde_json::from_value(json!({
+                    "rules": [{
+                        "tools": ["file_system.read_file"],
+                        "decision": "deny",
+                        "allowlist": [],
+                        "denylist": [],
+                        "sensitive": [],
+                    }],
+                    "default": "allow",
+                }))
+                .unwrap(),
+            );
+        });
+        let message = assistant_tool(
+            "run_typescript",
+            json!({
+                "code": "async function main() { let denied = 0; for (let i = 0; i < 5; i += 1) { try { await tools.file_system.read_file({ path: 'a.txt' }); } catch (error) { denied += 1; } } return denied; }"
+            }),
+        );
+        let _replay = settle_rounds_by_replay();
+        let taken_before = code_mode::isolate_permits_taken_on_this_thread();
+
+        let manual = ManualClock::new();
+
+        // Do
+        // `HarnessSession::apply` starts this clock in production.
+        let step = {
+            let _clock = ApplyClock::start_at(manual.now(), manual.clock());
+            advance_llm(state, message)
+        };
+
+        // Assert
+        assert_eq!(
+            code_mode::isolate_permits_taken_on_this_thread() - taken_before,
+            permits_taken
+        );
+        let result = step
+            .state
+            .context
+            .messages()
+            .iter()
+            .find_map(|stored| match &stored.message {
+                Message::Tool { .. } => Some(message_text(stored)),
+                _ => None,
+            })
+            .expect("the program's result");
+        assert_eq!(result, "5");
     }
 
     /// *Prepare*: A round Core cut, and programs that throw errors named or coded like a cut.
@@ -2130,19 +2555,21 @@ Do not repeat done calls; continue with the rest."
         );
         let action_id = awaiting_action_id(&first.state);
         let result = ToolResult::Success {
-            content: vec![ContentBlock::Image(
-                ImageContent::new("dXNlci1vbmx5", "image/png")
-                    .with_annotations(
-                        Annotations::default()
-                            .with_audience(vec![ContentRole::User])
-                            .with_priority(0.5),
-                    )
-                    .with_meta(MetaObject(
-                        json!({"block": "client-visible"})
-                            .as_object()
-                            .expect("block metadata fixture is an object")
-                            .clone(),
-                    )),
+            content: vec![crate::core::wire::content::ContentBlock::from(
+                rmcp::model::ContentBlock::Image(
+                    ImageContent::new("dXNlci1vbmx5", "image/png")
+                        .with_annotations(
+                            Annotations::default()
+                                .with_audience(vec![ContentRole::User])
+                                .with_priority(0.5),
+                        )
+                        .with_meta(MetaObject(
+                            json!({"block": "client-visible"})
+                                .as_object()
+                                .expect("block metadata fixture is an object")
+                                .clone(),
+                        )),
+                ),
             )],
             structured_content: StructuredContent::present(json!({"content": "visible"})),
             meta: Some(
@@ -2501,7 +2928,10 @@ Do not repeat done calls; continue with the rest."
         );
 
         let content = message_content(&completed.state.context.messages().last().unwrap().message);
-        let [ContentBlock::Text(content)] = content.as_slice() else {
+        let [block] = content.as_slice() else {
+            panic!("invalid block arrays should produce one JSON text block");
+        };
+        let Some(content) = block.block().as_text() else {
             panic!("invalid block arrays should produce one JSON text block");
         };
         assert_eq!(
@@ -2645,19 +3075,19 @@ Do not repeat done calls; continue with the rest."
         ));
         let content = message_content(message);
         assert!(matches!(
-            &content[0],
-            ContentBlock::Text(content)
+            content[0].block(),
+            rmcp::model::ContentBlock::Text(content)
                 if content.text.starts_with("run_typescript failed: ")
                     && content.text.contains("file was not found")
         ));
         assert!(matches!(
-            &content[1],
-            ContentBlock::Text(content)
+            content[1].block(),
+            rmcp::model::ContentBlock::Text(content)
                 if content.text == "Calls, in order:\ntools.file_system.read_file 1: failed, check effects"
         ));
         assert!(matches!(
-            &content[2],
-            ContentBlock::Text(content)
+            content[2].block(),
+            rmcp::model::ContentBlock::Text(content)
                 if content.text == "Additional content from `tools.file_system.read_file` (call 1):"
         ));
         assert_eq!(content[3], image);

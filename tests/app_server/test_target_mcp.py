@@ -24,6 +24,7 @@ from mistralai.vibe.harness.runtime.capabilities.plugins.mcp import (
     McpSourceUnavailableError,
     McpToolCallRequest,
 )
+from mistralai.vibe.harness.runtime.errors import ToolNameCollisionError
 import pytest
 
 from mistralai_vibe_local_harness.session_api.app_server.session import models as api_m
@@ -79,6 +80,7 @@ def _target_mcp(
     mcp._session_id = ""
     mcp._catalog = ResolvedMCPCatalog(revision="rev", servers=())
     mcp._http_servers, mcp._http_states, mcp._http_urls = {}, {}, {}
+    mcp._allow_legacy_host_fallback, mcp._legacy_host_servers = False, set()
     mcp._http_generation_seq = 0
     mcp._http_generations = {}
     mcp._http_auth_locks = {}
@@ -800,11 +802,11 @@ async def test_gate_mcp_app_tool_call_fails_closed_when_tool_disappears_before_h
 ) -> None:
     import shlex
 
-    from mistralai_vibe_local_harness.vibe._hook_config import (
-        ForeignHookDefinition,
-        compile_foreign_hooks,
-    )
     from mistralai_vibe_local_harness.vibe._mcp_models import MCPNormalizedResult
+    from vibe.app_server._hook_compile import (
+        ForeignHookDefinition,
+        compile_target_hooks,
+    )
     from vibe.app_server._mcp_app_requests import McpAppRequests
     from vibe.app_server._session_backend_port import SessionBackendError
     from vibe.app_server._target_hooks import TargetHookEnv
@@ -862,7 +864,7 @@ async def test_gate_mcp_app_tool_call_fails_closed_when_tool_disappears_before_h
         "-c",
         "import json; print(json.dumps({'decision': 'deny', 'reason': 'blocked'}))",
     ])
-    hooks = compile_foreign_hooks([
+    hooks = compile_target_hooks([
         ForeignHookDefinition(
             source="project",
             name="deny-refresh",
@@ -929,7 +931,11 @@ def _http_mcp(tmp_path: Path, *servers: port.ResolvedMCPServerConfig, **kw: Any)
     d |= {"mcp_client_certificate": kw.get("cert"), "mcp_user_agent": "vibe-test"}
     d["provided_names"] = ProvidedToolNames()
     ctx: Any = ns(**d)
-    return TargetSessionMCP(ctx, "s-http", http_transport_pool=pool), methods, ctx
+    allow = kw.get("allow_legacy_host_fallback", False)
+    mcp = TargetSessionMCP(
+        ctx, "s-http", http_transport_pool=pool, allow_legacy_host_fallback=allow
+    )
+    return mcp, methods, ctx
 
 
 def _http_session(tmp_path: Path, mcp: Any, **kw: Any) -> TargetRuntimeSession:
@@ -2111,3 +2117,61 @@ async def test_http_bookkeeping_dicts_pruned_and_readded_generation_monotonic(
     await stdio_mcp.authorization_changed(name="stdio-srv", descriptor_revision="s2")
     assert cast(Any, stdio_mcp._runtime).authorization_changed.await_count == 1
     assert stdio_mcp._http_auth_locks == {}
+
+
+async def test_legacy_host_http_sources_and_routing(tmp_path, monkeypatch):
+    ctor = MagicMock(side_effect=AssertionError("MCPRuntime"))
+    monkeypatch.setattr("vibe.app_server._target_mcp.MCPRuntime", ctor)
+    srv = http_t._srv("web", "static", disabled_tools=frozenset({"off"}))
+    mcp, methods, _ = _http_mcp(
+        tmp_path, srv, auth=http_t._FakeAuth(), tools=("ok", "off")
+    )
+    pins = {"web": "mcp_web", "rem": "mcp_rem"}
+    urls = {"rem": "https://rem.test/mcp"}
+    mcp.restore_namespaces(
+        saved_pins=pins,
+        saved_mcps={},
+        unreadable=False,
+        http_urls=urls,
+        legacy_host_servers=pins,
+    )
+    host_types = (agent_s.McpHostSourceConfiguration, api_m.McpHostSourceConfiguration)
+    api_srcs = mcp.api_sources(retain=("rem",))
+    for source in (mcp.sources()["web"], api_srcs["web"], api_srcs["rem"]):
+        assert isinstance(source, host_types)
+    host_src = _host_source("web")
+    assert [tool.name for tool in (await mcp.list_tools(host_src)).tools] == ["ok"]
+    result = await mcp.call_tool(_call_request(host_src, tool="ok"))
+    assert isinstance(result, McpToolCallSucceeded)
+    assert {"tools/list", "tools/call"} <= set(methods)
+    await mcp.aclose()
+    ctor.assert_not_called()
+
+
+@pytest.mark.parametrize(("name", "ns"), [("web", "mcp_web"), ("a'b", "mcp_a_b")])
+async def test_match_legacy_host_collision(tmp_path, name, ns):
+    def collision(key: str, left: str, right: str) -> ToolNameCollisionError:
+        msg = f"tool namespace {key!r} cannot hold tools of {left} and of {right}: x"
+        return ToolNameCollisionError(msg)
+
+    host_ref, http_ref = f"host source {name!r}", f"http source {http_t.URL!r}"
+    other_ref = "http source 'https://other.test/mcp'"
+    srv = http_t._srv(name, "none")
+    guarded = _http_mcp(tmp_path, srv)[0]
+    fallback = _http_mcp(tmp_path, srv, allow_legacy_host_fallback=True)[0]
+    for inst in (guarded, fallback):
+        inst.restore_namespaces(saved_pins={name: ns}, saved_mcps={}, unreadable=False)
+    matching = collision(ns, host_ref, http_ref)
+    assert guarded.match_legacy_host_collision(matching) is None
+    assert fallback.match_legacy_host_collision(matching) == name
+    for err in (
+        ValueError(str(matching)),
+        collision("mcp_x", host_ref, http_ref),
+        collision(ns, host_ref, other_ref),
+        collision(ns, http_ref, other_ref),
+    ):
+        assert fallback.match_legacy_host_collision(err) is None
+    fallback.mark_legacy_host_server(name)
+    assert fallback.match_legacy_host_collision(matching) is None
+    await guarded.aclose()
+    await fallback.aclose()

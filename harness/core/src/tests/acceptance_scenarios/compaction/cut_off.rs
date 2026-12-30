@@ -287,3 +287,41 @@ fn a_failed_cut_off_retry_keeps_the_saved_text() {
     );
     runtime.finish_turn_with_text(turn_id, &resumed, "done");
 }
+
+/// *Prepare*: A Turn waiting on its summary request, restored from a checkpoint whose compaction
+/// phase holds a field a newer build wrote.
+/// *Do*: The summary is cut off, so Core asks for it again.
+/// *Assert*: The retry's checkpoint still holds the field: the Turn still waits on the same
+/// compaction (ADR 0044).
+#[test]
+fn a_summary_retry_keeps_the_fields_a_newer_build_wrote_on_its_compaction_phase() {
+    // Prepare
+    let turn_id = "turn-retry-keeps-newer-fields";
+    let request = large_text("request requiring compaction");
+    let config = automatic_compaction_config();
+    let mut runtime = SynchronousRuntime::new(config.clone());
+    let compaction = runtime
+        .apply(
+            user_message(turn_id, &request, "queue"),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 0, 1))
+                .observe(turn_started(turn_id, &request)),
+        )
+        .only_action();
+    let mut saved = runtime.checkpoint_value();
+    assert_eq!(saved["turn"]["phase"]["type"], json!("awaiting_compaction"));
+    saved["turn"]["phase"]["saved_by_newer_build"] = json!(1);
+    runtime.restore_checkpoint_value(saved, config);
+
+    // Do
+    runtime.apply(
+        length_completion(&compaction, "a bare summary that stops mid"),
+        running(turn_id).dispatch(standalone_compaction_call("automatic", 0, 2)),
+    );
+
+    // Assert
+    assert_eq!(
+        runtime.checkpoint_value()["turn"]["phase"]["saved_by_newer_build"],
+        json!(1)
+    );
+}

@@ -57,6 +57,7 @@ description = "Report idle when the main agent's turn ends"
 [[hooks]]
 name = "exit"
 type = "session_end"
+match = "exit"
 command = '[ "$HERDR_ENV" = 1 ] || exit 0; exec python3 -I -S "$PLUGIN_ROOT/scripts/report_herdr.py"'
 timeout = 2.0
-description = "Release the pane when the session closes; the session that replaces it claims the pane again"
+description = "Release the pane when Vibe exits; cleared or replaced sessions keep the pane claimed"

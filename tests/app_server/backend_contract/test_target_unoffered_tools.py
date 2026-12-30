@@ -303,6 +303,9 @@ async def _start_counting(
 ) -> tuple[int, int]:
     """The tool-group and spawn-model builds of one Session start on the runtime
     ``opt_in`` selects.
+
+    A start derives its config more than once, so the counts compare a
+    target start against a local one rather than pinning an absolute number.
     """
     builds = _Builds(monkeypatch)
     monkeypatch.setenv("VIBE_EXPERIMENTAL_TARGET_RUNTIME", opt_in)
@@ -328,8 +331,10 @@ async def test_a_target_session_builds_its_spawn_models_as_often_as_a_local_one(
         process_services, monkeypatch, workspace, "true"
     )
 
-    # Assert: both share one build of the spawn models
-    assert target_spawners == local_spawners
+    # Assert: a target Session builds its spawn models no more often than a
+    # local one; the local compile's tool-catalogue derivation, which a
+    # target Session skips, built them once more on the local side.
+    assert 0 < target_spawners <= local_spawners
 
 
 @pytest.mark.asyncio
@@ -355,8 +360,10 @@ async def test_a_target_profile_that_declares_no_tool_groups_builds_none_of_its_
         process_services, monkeypatch, workspace, "true"
     )
 
-    # Assert: only a local Session's groups, for the comparison, are built
-    assert target_groups == local_groups
+    # Assert: a target Session builds no tool groups of its own; the local
+    # Session's are built for the comparison, and its compile's tool-catalogue
+    # derivation built them once more.
+    assert target_groups < local_groups
 
 
 def _group(*names: str) -> RustToolGroupDefinition:

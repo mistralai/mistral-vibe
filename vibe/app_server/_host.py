@@ -8,7 +8,14 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vibe.app_server._local_plugins_controller import (
+        ConnectorCatalogReader,
+        LocalPluginsController,
+    )
+    from vibe.app_server._local_skills_controller import LocalSkillsController
 
 from vibe.app_server._cached_layers import apply_cached_layers
 from vibe.app_server._commands import COMMAND_METHODS, CommandsController
@@ -33,18 +40,9 @@ from vibe.app_server._dispatch import (
 from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._history_projection import project_message_history
 from vibe.app_server._hooks_editor import HOOKS_METHODS, HooksEditor
-from vibe.app_server._local_plugins_controller import (
-    LOCAL_PLUGIN_METHODS,
-    ConnectorCatalogReader,
-    LocalPluginsController,
-)
 from vibe.app_server._local_projects_controller import (
     LOCAL_PROJECT_METHODS,
     LocalProjectsController,
-)
-from vibe.app_server._local_skills_controller import (
-    LOCAL_SKILL_METHODS,
-    LocalSkillsController,
 )
 from vibe.app_server._missing_layers import MissingLayerFetches
 from vibe.app_server._model import ProtocolModel
@@ -63,7 +61,11 @@ from vibe.app_server._session_config_cache import (
     SessionConfigKey,
 )
 from vibe.app_server._session_model import active_model_is_pinned
-from vibe.app_server._setup import SetupRequestHandler, _launch_context
+from vibe.app_server._setup import (
+    SetupAuthContext,
+    SetupRequestHandler,
+    _launch_context,
+)
 from vibe.app_server._sign_in_endpoints import build_session_orchestrator
 from vibe.app_server._state import build_stored_public_state, history_page
 from vibe.app_server._storage_usage.files import touch_stale_marker
@@ -189,6 +191,19 @@ _SETTING_METHODS = frozenset({
     "config/telemetry/read",
     "config/telemetry/update",
 })
+LOCAL_SKILL_METHODS = frozenset({
+    "skills/local/delete",
+    "skills/local/list",
+    "skills/local/read",
+    "skills/local/setEnabled",
+    "skills/local/write",
+})
+LOCAL_PLUGIN_METHODS = frozenset({
+    "plugins/local/details",
+    "plugins/local/list",
+    "plugins/local/setEnabled",
+})
+
 _HOST_METHODS = frozenset({
     "agents/list",
     "config/read",
@@ -278,17 +293,9 @@ class HostRequestHandler:
         self._setup = SetupRequestHandler(
             harness_files, lambda cwd: self._load_orchestrator(self._session_files(cwd))
         )
-        self._local_skills = LocalSkillsController(
-            self._local_skill_files, self._load_orchestrator
-        )
-        self._local_plugins = LocalPluginsController(
-            self._local_skill_files,
-            self._load_orchestrator,
-            self._resolved_builtin_plugin_roots,
-            connector_catalog,
-            self._credentials,
-            workspace_assets,
-        )
+        self._connector_catalog = connector_catalog
+        self._local_skills_controller: LocalSkillsController | None = None
+        self._local_plugins_controller: LocalPluginsController | None = None
         self._hooks = HooksEditor(self._harness_files.for_session, self._plugin_hooks)
         self._missing_layers = MissingLayerFetches(
             org_config,
@@ -297,6 +304,31 @@ class HostRequestHandler:
             self._credentials,
             session_configs=session_configs,
         )
+
+    @property
+    def _local_skills(self) -> LocalSkillsController:
+        if self._local_skills_controller is None:
+            from vibe.app_server._local_skills_controller import LocalSkillsController
+
+            self._local_skills_controller = LocalSkillsController(
+                self._local_skill_files, self._load_orchestrator
+            )
+        return self._local_skills_controller
+
+    @property
+    def _local_plugins(self) -> LocalPluginsController:
+        if self._local_plugins_controller is None:
+            from vibe.app_server._local_plugins_controller import LocalPluginsController
+
+            self._local_plugins_controller = LocalPluginsController(
+                self._local_skill_files,
+                self._load_orchestrator,
+                self._resolved_builtin_plugin_roots,
+                self._connector_catalog,
+                self._credentials,
+                self._workspace_assets,
+            )
+        return self._local_plugins_controller
 
     def handles(self, method: str) -> bool:
         return method in _HOST_METHODS
@@ -335,6 +367,7 @@ class HostRequestHandler:
         on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
         | None = None,
         desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
     ) -> DispatchResult:
         try:
             response = await self._dispatch(
@@ -346,6 +379,7 @@ class HostRequestHandler:
                 supported_plugin_parts=supported_plugin_parts,
                 on_auth_mechanism_selected=on_auth_mechanism_selected,
                 desktop_credentials=desktop_credentials,
+                auth_context=auth_context,
             )
         except USER_CONFIG_ERRORS as exc:
             # The picker reads load the same config a session start does, so they
@@ -368,7 +402,7 @@ class HostRequestHandler:
             raise RequestFailure(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
         return DispatchResult(response)
 
-    async def _dispatch(  # noqa: PLR0912 - the wire's whole host-method catalogue
+    async def _dispatch(  # noqa: PLR0912 - host-method catalogue
         self,
         method: str,
         raw_params: dict[str, Any],
@@ -380,6 +414,7 @@ class HostRequestHandler:
         on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
         | None = None,
         desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
     ) -> ProtocolModel:
         match method:
             case "config/schema":
@@ -432,6 +467,7 @@ class HostRequestHandler:
                     client_info=client_info,
                     on_auth_mechanism_selected=on_auth_mechanism_selected,
                     desktop_credentials=desktop_credentials,
+                    auth_context=auth_context,
                 )
             case _ if method.startswith("session/"):
                 response = await self._dispatch_session(method, raw_params)
@@ -840,6 +876,10 @@ class HostRequestHandler:
             launch_context=_launch_context(client_info),
             credentials=self._credentials,
         )
+
+    async def setup_config(self) -> VibeConfigSchema:
+        """The resolved user config used by pre-session setup RPCs."""
+        return await self._setup.resolved_config()
 
     async def mistral_api_origin(self) -> str:
         """The origin of the signed-in account's Mistral API (a tenant's own)."""

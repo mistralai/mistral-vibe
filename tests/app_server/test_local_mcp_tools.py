@@ -16,7 +16,10 @@ import pytest
 import pytest_asyncio
 import tomli_w
 
-from mistralai_vibe_local_harness.vibe._mcp_models import MCPRuntimeFailure
+from mistralai_vibe_local_harness.vibe._mcp_models import (
+    MCPHTTPStatusFailure,
+    MCPRuntimeFailure,
+)
 from mistralai_vibe_local_harness.vibe._mcp_runtime import MCPRuntime
 from vibe.app_server._dispatch import RequestFailure
 from vibe.app_server._local_mcp_tools import (
@@ -30,6 +33,7 @@ from vibe.app_server._local_mcp_tools import (
     UNKNOWN_SERVER,
     LocalMCPTools,
     LocalMCPToolsCallParams,
+    _call_failure,  # pyright: ignore[reportPrivateUsage]
     tool_approval,
 )
 from vibe.app_server._process_services import ProcessServices
@@ -427,6 +431,35 @@ def test_a_tools_approval_is_vibes_permission_for_its_config_name(
     assert tool_approval(config, "rich", "echo") == expected
 
 
+def test_only_unsent_stdio_calls_are_reclassified_as_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    params = LocalMCPToolsCallParams(server="rich", tool="echo", arguments={})
+    never_sent = MCPRuntimeFailure("mcp_transport_disconnected", "backing off")
+    never_sent.before_call_step = "initialize"
+    forbidden = MCPHTTPStatusFailure(403, "MCP initialize failed with an HTTP error")
+    forbidden.before_call_step = "initialize"
+    cut_off = MCPRuntimeFailure("mcp_transport_disconnected", "private-error-payload")
+
+    refused = _call_failure(params, never_sent, stdio=True)
+    refused_by_http = _call_failure(params, forbidden, stdio=False)
+    failed = _call_failure(params, cut_off, stdio=True)
+
+    assert refused.code is ProtocolErrorCode.CONFLICT
+    assert refused.data == {
+        "code": SERVER_UNAVAILABLE,
+        "mcpCode": "mcp_transport_disconnected",
+    }
+    assert str(refused) == (
+        "The MCP server 'rich' could not take the call (mcp_transport_disconnected)"
+    )
+    assert "private-error-payload" not in caplog.text
+    assert refused_by_http.code is ProtocolErrorCode.INTERNAL_ERROR
+    assert refused_by_http.data == {"code": TOOL_FAILED, "mcpCode": "mcp_http_error"}
+    assert failed.code is ProtocolErrorCode.INTERNAL_ERROR
+    assert failed.data == {"code": TOOL_FAILED, "mcpCode": "mcp_transport_disconnected"}
+
+
 @pytest.mark.asyncio
 async def test_concurrent_calls_share_one_runtime(
     client: AppServerClient, config_dir: Path, process_services: ProcessServices
@@ -458,9 +491,50 @@ async def test_a_server_that_dies_mid_call_is_a_tool_failure_with_its_mcp_code(
 
     error = failed.value.error
     assert error.code is ProtocolErrorCode.INTERNAL_ERROR
-    assert error.data == {"code": TOOL_FAILED, "mcpCode": "mcp_transport_failed"}
+    assert error.data == {"code": TOOL_FAILED, "mcpCode": "mcp_transport_disconnected"}
     assert marker not in json.dumps({"message": error.message, "data": error.data})
     assert sys.executable not in error.message
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_dies_mid_call_starts_again_at_a_later_call(
+    client: AppServerClient,
+    config_dir: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    now = 10.0
+    monkeypatch.setattr(process_services.mcp_stdio_pool.pool(), "_clock", lambda: now)
+    record = config_dir / "side-effects"
+    _write_user_config(
+        config_dir,
+        mcp_servers=[
+            _stdio("rich", str(RICH_SERVER), "crash", "--record", str(record))
+        ],
+    )
+    first = await _call(client, "rich", "pid", {})
+    with pytest.raises(AppServerResponseError) as interrupted:
+        await _call(client, "rich", "crash", {})
+    refused = await _refused(client, "rich", "echo")
+    now += 1
+    called = await _call(client, "rich", "echo", {"text": "back"})
+    second = await _call(client, "rich", "pid", {})
+
+    assert interrupted.value.error.data == {
+        "code": TOOL_FAILED,
+        "mcpCode": "mcp_transport_disconnected",
+    }
+    assert refused == (
+        ProtocolErrorCode.CONFLICT,
+        {"code": SERVER_UNAVAILABLE, "mcpCode": "mcp_transport_disconnected"},
+    )
+    assert record.read_text().splitlines() == [first["result"]["content"][0]["text"]]
+    assert first != second
+    assert called["result"]["content"] == [{"type": "text", "text": "echo: back"}]
+    assert "private-child-stderr" not in caplog.text
+    assert str(record) not in caplog.text
+    assert "mcp_transport_disconnected" in caplog.text
 
 
 @pytest.mark.asyncio

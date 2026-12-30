@@ -38,7 +38,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session import (
     UnsupportedSessionProcedureError,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
     CallbackResult as ApiCallbackResult,
     ContentBlock,
     EmbeddedResourceContentBlock,
@@ -51,7 +51,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ResourceLinkContentBlock,
     Session,
     SessionModel,
-    SubagentConfig,
+    SubagentHarnessState,
     TextContentBlock,
     ToolDefinition,
 )
@@ -215,15 +215,15 @@ AGENT_INSTRUCTIONS_KEY = "vibe.agent"
 it runs another agent than the one its instructions were built for."""
 
 
-type TargetModelWrite = Callable[[AgentConfig], Mapping[str, JsonValue]]
-"""The ``AgentConfig`` fields of a model write, for the ``AgentConfig`` the
+type TargetModelWrite = Callable[[AgentHarnessState], Mapping[str, JsonValue]]
+"""The ``AgentHarnessState`` fields of a model write, for the ``AgentHarnessState`` the
 Session runs: its completion type names the model settings its own way. No
 fields write nothing. ``subagents``, the agent types as JSON, rides along with
 them when the Session runs subagents."""
 
 
 type TargetModelFields = Callable[[SessionConfig], TargetModelWrite | None]
-"""The ``AgentConfig`` fields that carry Vibe's model on a target Session.
+"""The ``AgentHarnessState`` fields that carry Vibe's model on a target Session.
 
 ``None`` while the Session does not exist in the target runtime yet: its start
 builds the whole Agent from Vibe's settings then.
@@ -806,7 +806,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         await self.ensure_open()
         facts = config.core.settings.context.model_facts
 
-        def with_model(current: AgentConfig) -> AgentConfig:
+        def with_model(current: AgentHarnessState) -> AgentHarnessState:
             # The write is the whole configuration: a key the new model leaves
             # unset, such as ``top_p``, must not keep the previous model's value.
             return current.model_copy(
@@ -848,7 +848,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
             )
 
     async def write_tools(self, tools: Sequence[ToolDefinition]) -> bool:
-        """Make ``tools`` the Session's ``AgentConfig.tools``; ``False`` when
+        """Make ``tools`` the Session's ``AgentHarnessState.tools``; ``False`` when
         they are only recorded for an unstarted target Session's start, which
         may fail to write those declared while it starts: write them again once
         it started.
@@ -934,10 +934,10 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
     async def write_plugins(
         self,
         build: Callable[
-            [AgentConfig], tuple[Sequence[Any], str | None, Mapping[str, Any]]
+            [AgentHarnessState], tuple[Sequence[Any], str | None, Mapping[str, Any]]
         ],
     ) -> None:
-        def _apply(current: AgentConfig) -> AgentConfig:
+        def _apply(current: AgentHarnessState) -> AgentHarnessState:
             skills, skill_catalog_fingerprint, subagents = build(current)
             coerced_skills = [
                 s
@@ -954,8 +954,8 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
                     "builtins": current.builtins.model_copy(update={"skills": True}),
                     "subagents": {
                         k: v
-                        if isinstance(v, SubagentConfig)
-                        else SubagentConfig.model_validate(
+                        if isinstance(v, SubagentHarnessState)
+                        else SubagentHarnessState.model_validate(
                             v.model_dump(mode="json", by_alias=True)
                         )
                         for k, v in subagents.items()
@@ -1010,7 +1010,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         await self.ensure_open()
         target_model = self._target_model
 
-        def moved(current: AgentConfig) -> AgentConfig:
+        def moved(current: AgentHarnessState) -> AgentHarnessState:
             if write is not None:
                 current = _with_target_model(current, write=write)
             return current.model_copy(
@@ -1066,7 +1066,7 @@ class SessionApiCommands(SessionCommands):  # noqa: PLR0904 - implements Session
         """
         await self.ensure_open()
 
-        def moved(current: AgentConfig) -> AgentConfig:
+        def moved(current: AgentHarnessState) -> AgentHarnessState:
             return current.model_copy(update={"workdir": workdir})
 
         # No idle admission: the target lands a move written during a Turn
@@ -1251,11 +1251,13 @@ async def _no_active_turn() -> str | None:
     return None
 
 
-_SUBAGENTS = TypeAdapter(dict[str, SubagentConfig])
+_SUBAGENTS = TypeAdapter(dict[str, SubagentHarnessState])
 _SKILLS = TypeAdapter(list[MaterializedSkillDefinition])
 
 
-def _with_target_model(current: AgentConfig, *, write: TargetModelWrite) -> AgentConfig:
+def _with_target_model(
+    current: AgentHarnessState, *, write: TargetModelWrite
+) -> AgentHarnessState:
     """``current`` with the model fields ``write`` builds for it.
 
     ``fields`` name the models and their settings; the provider's type,
@@ -1313,9 +1315,9 @@ def _is_model_switch(
     Smart Approve policy, whose counters and classifier route live in the
     Session context. So are the tool groups: a resident Core takes them from
     the Session's own MCP and connector snapshots, and ``apply_config`` never
-    pushes them to it, on either path. The classifier model and pricing stay
-    fixed: they configure a utility completion, not the active model being
-    switched. Only a resident Session gets here (``ephemeral`` is checked
+    pushes them to it, on either path. The classifier's model, pricing,
+    levels and budget stay fixed: they configure a utility completion, not the
+    active model being switched. Only a resident Session gets here (``ephemeral`` is checked
     first).
 
     ``config/write`` carries no price, so the Runtime keeps the previous

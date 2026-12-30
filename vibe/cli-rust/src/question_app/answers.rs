@@ -11,12 +11,14 @@ use super::{
     current_question, delivered, is_other_selected, is_submit_selected, is_within_grace_period,
     other_option_idx, other_text, show_pending, switch_question, QuestionSource,
 };
-use crate::app::App;
+use crate::app::{AnswerInFlight, App};
 
 /// The server's reply to a question's `callback/result`; `retry` reopens a rejected answer whose callback is still open.
 pub struct Event {
     pub reply: Result<(), String>,
     pub retry: Option<(CallbackAddress, UserQuestionRequest)>,
+    /// The key and number of the answer in flight (`QuestionApp::answering`).
+    pub answered: Option<((String, String), u64)>,
 }
 
 /// Enter outside the free-text row.
@@ -193,6 +195,7 @@ pub fn dismiss(app: &mut App, source: &QuestionSource) {
         close(app);
         show_pending(app);
     }
+    super::ended::forget_closed(app);
     settle_loading(app);
 }
 
@@ -231,17 +234,34 @@ pub fn cancel(app: &mut App, client: &Arc<Client>) {
 /// Close the app, open the next question, and answer the callback the turn is blocked on.
 fn respond(app: &mut App, client: &Arc<Client>, result: UserQuestionResult) {
     let source = app.question_app.source.take();
+    let asked = source
+        .as_ref()
+        .map(|source| super::ended::first_asked(app, source).unwrap_or_default());
     let request = UserQuestionRequest {
         questions: app.question_app.questions.clone(),
         footer_note: app.question_app.footer_note.clone(),
     };
     close(app);
     show_pending(app);
+    super::ended::forget_closed(app);
     let address = match source {
         Some(QuestionSource::Callback(address)) => address,
         None => return settle_loading(app),
     };
     let retry = (!result.cancelled).then(|| (address.clone(), request));
+    let mut answered = None;
+    if let (Some(_), Some(first_asked)) = (&retry, asked) {
+        let state = &mut app.question_app;
+        state.answers_sent += 1;
+        let answer = AnswerInFlight {
+            answer: state.answers_sent,
+            address: address.clone(),
+            first_asked,
+        };
+        let key = super::ended::ask_key(app.session.session_id.as_deref(), &address);
+        state.answering.insert(key.clone(), answer);
+        answered = Some((key, state.answers_sent));
+    }
     let output = CallbackOutput::UserInput { result };
     let Some(params) = address.result_params(app.session.session_id.as_deref(), &output) else {
         tracing::error!(callback_id = address.callback_id, "question has no session");
@@ -258,12 +278,21 @@ fn respond(app: &mut App, client: &Arc<Client>, result: UserQuestionResult) {
         Event {
             reply: reply.map(drop).map_err(|error| format!("{error:#}")),
             retry: retry.filter(|_| !gone),
+            answered,
         }
     });
 }
 
-/// Show a rejected answer and reopen its question; a rejected cancel, a gone callback or a departed session's is dropped so it cannot trap the user.
+/// Show a rejected answer and reopen its question; a rejected cancel, a gone callback, one settled
+/// since the answer was sent, or a departed session's is dropped so it cannot trap the user.
 pub fn apply_event(app: &mut App, event: Event) {
+    // A later answer under the same id keeps its own record.
+    let first = event.answered.as_ref().and_then(|(key, answer)| {
+        let answering = &mut app.question_app.answering;
+        (answering.get(key)?.answer == *answer)
+            .then(|| answering.remove(key))?
+            .map(|sent| sent.first_asked)
+    });
     let Err(error) = event.reply else {
         return settle_loading(app);
     };
@@ -272,11 +301,17 @@ pub fn apply_event(app: &mut App, event: Event) {
     let Some((address, request)) = event.retry else {
         return settle_loading(app);
     };
+    // Settled while the answer was in flight: nothing waits for it anymore.
+    let Some(first) = first else {
+        return settle_loading(app);
+    };
     let departed = app.departed_session(address.session_id.as_deref());
     let source = QuestionSource::Callback(address);
     if departed || delivered(app, &source) {
         return settle_loading(app);
     }
+    // Still ordered by its first ask: the server has held it open since then.
+    super::ended::note_asked(app, &source, Some(first));
     app.question_app.pending.push_front((source, request));
     show_pending(app);
 }

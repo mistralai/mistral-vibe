@@ -297,7 +297,7 @@ class SessionConfigRejectedError(RuntimeError):
         message: The refusal reason.
         code: A machine-readable refusal code. Hosts may add codes, so treat an unknown
             code as a refusal without further detail: nothing was applied.
-        fields: The refused `AgentConfig` fields, when the refusal concerns fields.
+        fields: The refused `AgentHarnessState` fields, when the refusal concerns fields.
     """
 
     def __init__(
@@ -311,7 +311,7 @@ class SessionConfigRejectedError(RuntimeError):
         self.code: SessionConfigRejectedCode | str = code
         """A machine-readable refusal code."""
         self.fields: tuple[str, ...] = fields
-        """The refused `AgentConfig` fields, when the refusal concerns fields."""
+        """The refused `AgentHarnessState` fields, when the refusal concerns fields."""
 
 
 type SessionRewindRejectedCode = Literal[

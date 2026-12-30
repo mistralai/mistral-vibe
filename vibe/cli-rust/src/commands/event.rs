@@ -77,6 +77,8 @@ pub enum CommandEvent {
     ShellCompleted {
         operation_id: String,
         error: Option<String>,
+        /// Whether the model saw the output; false when a turn was running.
+        context_injected: bool,
     },
     /// A page of the output the background tasks window shows.
     TaskOutput(Box<crate::tasks_panel::Page>),

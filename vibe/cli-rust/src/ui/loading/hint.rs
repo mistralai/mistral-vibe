@@ -16,7 +16,7 @@ const COMPACT_NOW: Hint = (key::ENTER, action::COMPACT_NOW);
 /// The queue's own keys, on its `» Queued` header so the loading line keeps room for the rail.
 pub fn queue(app: &App) -> Vec<Hint> {
     const STEER: Hint = (key::ENTER, action::STEER);
-    let background = app.view.command_loading && app.session.shell_operation_id.is_none();
+    let background = app.view.command_loading && app.session.shell_operations.is_empty();
     let hidden = app.picker_focused()
         || app.subagents.viewed_subagent_id.is_some()
         || crate::rail::window_open(app)

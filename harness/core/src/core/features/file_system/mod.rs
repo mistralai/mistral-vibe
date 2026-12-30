@@ -22,14 +22,14 @@ pub(crate) use settings::{
 };
 
 pub(crate) const NAMESPACE: &str = "file_system";
-const READ_FILE_DESCRIPTION: &str = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
+const READ_FILE_DESCRIPTION: &str = "Read a text file with optional zero-based line `offset` and line `limit`. If `was_truncated` is true, continue at `next_offset` if numeric, stop if null, or use `offset + lines_read` if the field is absent. Advancing skips the rest of a cut line. Past EOF, expect empty text or an error. Some runtimes reject directories; others list up to 500 entries per call, marking subdirectories with `/`.";
 const READ_FILE_EXTRACTED_DOCUMENTS: &str =
     "PDF, Word, PowerPoint, and email files return their extracted text.";
 const READ_FILE_IMAGE_TEXT: &str = "An image file returns only the text found in the image.";
 const READ_FILE_IMAGE_METADATA: &str = "An image file returns its media type and size. `offset` and `limit` do not apply to an image file.";
 const READ_FILE_NATIVE_IMAGE: &str =
     "An image file returns the image itself. `offset` and `limit` do not apply to an image file.";
-const WRITE_FILE_DESCRIPTION: &str = "Create or overwrite a UTF-8 file. Line breaks in `content` can be `\\n`, `\\r\\n` or `\\r`: the file keeps the line endings of the file it replaces, and a new file uses the repository's line endings when they can be found, or the platform default otherwise. To change a file's line endings, run a command such as `unix2dos` or `dos2unix`.";
+const WRITE_FILE_DESCRIPTION: &str = "Create or overwrite a text file. A new file is UTF-8; a file it replaces keeps its encoding and byte-order mark, or becomes UTF-8 with a warning when `content` does not fit that encoding. Line breaks in `content` can be `\\n`, `\\r\\n` or `\\r`: the file keeps the line endings of the file it replaces, and a new file uses the repository's line endings when they can be found, or the platform default otherwise. To change a file's line endings, run a command such as `unix2dos` or `dos2unix`.";
 const EDIT_DESCRIPTION: &str = r#"Exact string replacement in a file.
 
 Read the current file first. `old_string` must match exactly, including whitespace and indentation. Line endings don't need to match: the file keeps its own. With `replace_all=false` (the default), `old_string` must occur exactly once; set `replace_all=true` only to replace every occurrence. If an edit fails, re-read the file before retrying.
@@ -105,6 +105,9 @@ struct ReadFileTextOutput {
     total_lines: Option<i64>,
     /// The `offset` to read the rest of the file from, or null when the read reached the end of the file.
     next_offset: Option<i64>,
+    /// Notes on the file's encoding: bytes that are not valid UTF-8, or a file that is not UTF-8.
+    #[schemars(default)]
+    warnings: Vec<String>,
 }
 
 #[derive(JsonSchema)]
@@ -128,6 +131,9 @@ struct WriteFileOutput {
     path: String,
     bytes_written: i64,
     file_existed: bool,
+    /// Set when the file could not keep its encoding and was written as UTF-8.
+    #[schemars(default)]
+    warnings: Vec<String>,
 }
 
 #[derive(JsonSchema)]
@@ -176,6 +182,9 @@ struct BashOutput {
     timed_out: bool,
 }
 
+/// The name the model calls `read_file` by.
+pub(crate) const READ_FILE_TOOL_NAME: &str = "read_file";
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ToolName {
     ReadFile,
@@ -189,7 +198,7 @@ impl ToolName {
 
     pub(crate) fn direct_name(self, environment: &CommandEnvironment) -> Option<&'static str> {
         match self {
-            Self::ReadFile => Some("read_file"),
+            Self::ReadFile => Some(READ_FILE_TOOL_NAME),
             Self::WriteFile => Some("write_file"),
             Self::Edit => Some("edit"),
             Self::Bash => environment.profile().map(|profile| profile.tool_name),

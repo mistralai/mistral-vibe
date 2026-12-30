@@ -40,6 +40,7 @@ fn screen(app: &mut App) -> String {
 fn ran(result: Result<ScheduledLoop, String>) -> Event {
     Event::Ran {
         session_id: "session".into(),
+        verb: "run",
         result,
     }
 }
@@ -115,4 +116,46 @@ fn r_on_an_empty_list_or_in_the_form_runs_nothing() {
     loops::handle_key(&mut app, &client, key(KeyCode::Char('r')));
     assert_eq!(app.loops.running, None);
     assert_eq!(app.loops.form.as_ref().unwrap().title.text, "r");
+}
+
+#[tokio::test]
+async fn p_pauses_the_highlighted_loop_and_p_again_resumes_it() {
+    let (client, mut frames) = Client::stub_answering();
+    let client = Arc::new(client);
+    let (tx, _rx) = mpsc::channel(8);
+    let mut app = with_loops(json!([every("a", "First\nx", 60.0)]));
+    app.events = Some(tx);
+    assert!(screen(&mut app).contains("p pause"));
+    loops::handle_key(&mut app, &client, key(KeyCode::Char('p')));
+    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        .await
+        .expect("the pause is sent")
+        .expect("a frame");
+    assert_eq!(frame["method"], "loops/pause");
+    assert_eq!(
+        frame["params"],
+        json!({"sessionId": "session", "loopId": "a"})
+    );
+    let mut paused = every("a", "First\nx", 60.0);
+    paused["paused"] = json!(true);
+    let paused = serde_json::from_value(paused).unwrap();
+    loops::apply_event(
+        &mut app,
+        Event::Ran {
+            session_id: "session".into(),
+            verb: "pause",
+            result: Ok(paused),
+        },
+    );
+    let shown = screen(&mut app);
+    let row = shown.lines().find(|row| row.contains("First")).unwrap();
+    assert!(row.contains("paused"), "{shown}");
+    assert!(shown.contains("p resume"), "{shown}");
+    assert!(!shown.contains("run now"), "{shown}");
+    loops::handle_key(&mut app, &client, key(KeyCode::Char('p')));
+    let frame = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+        .await
+        .expect("the resume is sent")
+        .expect("a frame");
+    assert_eq!(frame["method"], "loops/resume");
 }

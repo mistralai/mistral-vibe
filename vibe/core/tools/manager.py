@@ -18,6 +18,7 @@ from vibe.core.paths import DEFAULT_TOOL_DIR, dedup_paths
 from vibe.core.tools.base import BaseTool, BaseToolConfig, ToolPermission
 from vibe.core.tools.remote import MCPTool
 from vibe.core.utils import is_windows, name_matches, run_sync
+from vibe.core.utils.matching import namespace_excluded
 from vibe.observability.logging import logger
 from vibe.utils.session_environment import fallback_cwd
 
@@ -330,10 +331,17 @@ class ToolManager:
                 self._mcp_registry.sync_active_servers([])
             return
 
+        enabled = self._config.enabled_tools
+        disabled = self._config.disabled_tools
+        servers = [
+            server.model_copy(update={"disabled": True})
+            if not server.disabled
+            and namespace_excluded(f"{server.name}_", enabled, disabled)
+            else server
+            for server in self._config.mcp_servers
+        ]
         try:
-            mcp_tools = await self._get_mcp_registry().get_tools_async(
-                self._config.mcp_servers
-            )
+            mcp_tools = await self._get_mcp_registry().get_tools_async(servers)
         except Exception as exc:
             logger.warning("MCP integration failed: %s", exc)
             if raise_on_failure:

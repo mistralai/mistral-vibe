@@ -1522,3 +1522,18 @@ async def test_a_medium_3_5_on_a_regional_mistral_host_gets_the_warning(
     )
 
     assert NOT_ON_FREE_AND_PRO in config.validation_warnings
+
+
+@pytest.mark.asyncio
+async def test_an_entry_without_reasoning_does_not_advertise_off_for_always_thinking_models() -> (
+    None
+):
+    from vibe.app_server._completion_facts import compile_agent_route_facts
+
+    config = await _config(_catalog(_entry("mistral-5-0-flash", recommended=True)))
+    model = config.models["mistral-5-0-flash"]
+    facts = compile_agent_route_facts(config.get_provider_for_model(model), model)
+
+    assert not model.thinking_is_set
+    assert "off" not in facts.thinking_levels
+    assert facts.thinking_levels == ("low", "high", "max")

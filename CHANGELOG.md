@@ -5,6 +5,121 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.10] - 2026-12-30
+
+### Added
+
+- `/export [path]` saves the whole conversation as a Markdown file, by default `vibe-session-<id>.md` in the session folder
+- Vim mode: `W`, `B`, `E`, `gE`, `ge` and `g_` motions, with counts, in Normal and Visual mode and after `d`, `c` and `y`.
+- The loading line counts the tokens the model has generated this turn next to the elapsed time, as in `(12s ↓1.2k esc to interrupt)`
+- `p` in the `/loop` manager pauses the highlighted loop so it stops firing, and `p` again resumes it with the same prompt and schedule.
+- `smart_approve_classifier_timeout_seconds` sets how long smart approve waits for its classifier model (default 10).
+- Support standard ACP `session/set_title` to rename open and saved sessions in `vibe-acp`.
+- The agent can give each background process a short description, such as `Run dev server`, which clients show in place of the command.
+- `!` shell commands run at once, beside a running turn and beside each other.
+- A `!` command that ends while a turn runs says its output was not added to the model's context.
+- `/sandbox` opens the Sandbox setting in Permissions when the experimental sandbox is available.
+- Plugins can set `annotations` in the ai.mistral.vibe extension without the CLI warning about an unknown field
+- Vim Visual-mode `Y`, `D`/`X` and `C`/`S`/`R`, which yank, delete or change the selected lines
+
+### Changed
+
+- On Mistral models, a session sends as many images as the model takes in one request, and lowers that limit if the API refuses too many images, keeping it when you resume.
+- When you answer the agent's question with a question of your own or ask to discuss first, it replies in the conversation instead of asking again.
+- Configs with non-positive (including `api_timeout = 0`), non-finite, boolean, or above-cap (`> 10^9` s) timeout values now fail at load time instead of failing mid-turn
+- Triple-clicking a code block selects and copies the whole block, with its indentation
+- Shell approvals show the command first and group outside paths by directory (`p` expands them).
+- If the terminal is too small to show the command and warnings, enlarge it to approve or choose Deny.
+- `/config` gives descriptions below the settings list more room and hides the scroll hint.
+- Vibe now tries to resolve ambiguity and verify the work in `--prompt` runs without waiting for a reply.
+- Headless runs now omit interactive guidance and bundled self-help plugins from the prompt.
+- Esc or Ctrl+C interrupts every running `!` command at once, after the turn when one runs.
+- File read prompts now show the requested lines in plain language and avoid repeating the same path.
+- The shared app server no longer keeps the variables of the terminal that started it, such as tokens, beyond system, proxy and `VIBE_*` settings
+- A shared app server's own requests outside a session, such as telemetry, use your sign-in, `$VIBE_HOME/.env` or the keyring instead of the `MISTRAL_API_KEY` of the terminal that started it. Sessions still use the key their own terminal exports
+- While Vibe starts, the banner shows "Loading model…" and the default agent and approval policy until the session is ready, instead of the previous launch's values.
+- Older messages load faster when browsing long saved sessions.
+- User messages render on a gray background instead of a rule below them
+- On ANSI themes, the navigation mode cursor is bright black so it stands apart from user messages
+- `vibe-acp` starts faster by loading web fetch, plugin, and session backend code only when first needed
+- `vibe status` lists the sessions of a shared app server still draining after an update, and `vibe stop` can stop it
+
+### Fixed
+
+- On a server that advertises a larger context window than it serves, Vibe learns the real window from the first refusal and sizes later requests to it, and says when a model's window is too small for Vibe.
+- A `config.toml` that writes `mcp_servers` or `connectors` as a table (`[mcp_servers.<name>]`) is now reported as a configuration error, not an internal error.
+- Goal notices and continuation notices are no longer emitted twice when a subagent update runs concurrently.
+- A crashed local MCP server restarts on a later request after a short backoff. Vibe does not resend an interrupted tool call.
+- Headless runs with `--output text` or `json` no longer fail with "app-server response too large" when many history entries together exceed the response size limit.
+- Require approval for symlink-following traversal flags (`find -L`, `du -L`, `tree -l`), shell line-continuation variants, opaque `cd` targets, `jq` `$ ENV` reads and file-reading `tree` options.
+- Require approval for side-effecting `find` predicates after `--` and for read-only `git` commands in repositories or submodules with executable hooks.
+- Ignore credential-routing base URLs and global tool-approval bypass settings in project `.vibe/config.toml` files and agent profiles.
+- vibe-acp now withdraws a permission request from the editor when the approval times out, and keeps the session going.
+- Answering a late approval or question in `vibe-acp` after the turn already dropped it no longer fails the prompt with an internal error.
+- `vibe-acp` questions now let ACP editors offer a free-text "Other" answer, and hide it when the agent asks for options only.
+- A question answered elsewhere or closed by an interrupted turn now closes, so `/sessions` stops showing the session as waiting for you
+- Only you can read the app server's loopback registry in `~/.vibe/active/app-servers` (files `0600`, directory `0700`); one other users could write in is refused
+- A session no longer fails to start when two plugins provide the same skill file.
+- Session starts on Windows are less likely to fail with a lock timeout when several Vibe processes start at the same time.
+- Queued messages steered into a running turn no longer briefly disappear or get applied twice.
+- Listing sessions no longer fails when a saved project folder becomes a symlink loop
+- The shared app server now reads static MCP tokens named `MCP_*` from `$VIBE_HOME/.env` when the shell does not export them
+- Re-authenticating in `vibe-acp` after an HTTP 401 now launches sign-in instead of looping on a revoked credential, and cleans up confirmed dead legacy Vibe API keys after Mistral sign-in completes.
+- ACP: when Vibe's installation mixes package versions, vibe-acp now exits with a message asking to reinstall Vibe instead of crashing without explanation
+- In `vibe-acp`, requests for an unknown session now fail with the ACP `-32002` (Resource not found) error instead of an internal error, and closing an unknown or already closed session succeeds.
+- ACP: an editor disconnecting on Windows no longer sends a crash report
+- Avoid fork() fallback in macOS Keychain security subprocess calls when no extra inheritable descriptors exist
+- A rewind refused while a turn is in flight now reports a retryable conflict instead of an internal error
+- A shared app server that stops responding now ends itself after a minute and is replaced for new terminals, so new CLIs and `vibe --resume` no longer wait on it.
+- Long sessions with many file edits no longer retain duplicate file snapshots across turns in memory
+- A shared app server that always has a turn running no longer keeps growing in memory as sessions close
+- The app server no longer runs out of open files when running several sessions with subagents
+- `vibe` and `vibe-acp` now release session locks and file descriptors when session startup or teardown fails
+- Custom-console (`VIBE_CUSTOM_CONSOLE_URL`) and `credential_command` Mistral setups no longer pick up browser OIDC sessions, and sign-out clears dormant OIDC sessions even when OIDC environment overrides are invalid.
+- Reading or attaching a PNG that was cut off before its end now fails with a clear message, and sessions that already hold one no longer fail every later turn
+- Prevent sign-in and credential writes on Linux from hanging when the Secret Service keyring is locked or has no default collection
+- A terminal is no longer turned away from the shared app server as started by a session when the server was briefly busy; when the server takes too long to check a terminal, the terminal now says so and points to `vibe.log`
+- The `/goal` notice in the conversation keeps the line breaks of a multi-line objective instead of joining them into one line.
+- The experimental shared app server setting no longer carries over from one account to another when you switch API key or organization.
+- Vibe no longer hangs at startup or when starting a subagent when an OAuth MCP server's access token expires or its token endpoint is down
+- Links in replies no longer stop at an underscore or turn part of the URL into italics
+- Hardened custom OIDC sign-in with stricter origin parsing, `oidc_headers` destination checks and audience validation for workspace discovery and listing
+- vibe-acp: attaching an animated GIF now tells the editor to use one frame as a PNG or JPEG, instead of failing with an internal error
+- If the project folder is deleted while the ACP agent starts, the agent now says the folder no longer exists instead of asking you to reinstall Vibe.
+- Launching Vibe from a folder that holds many repositories no longer grows its memory by hundreds of megabytes: the @ file index stops at 250,000 entries
+- Keep the bundled `herdr` CLI plugin available when the `minimal_harness_prompt` experiment is active.
+- Smart approve turns reasoning off on a local or uncataloged classifier model whose `thinking_levels` lists `off` and at least one other level, instead of timing out.
+- Editing a UTF-8 file that holds a stray invalid byte keeps it UTF-8 instead of rewriting new text in another encoding.
+- Overwriting a file keeps its encoding and byte-order mark, and says so when the new content forces UTF-8.
+- Built-in `herdr` plugin now releases the pane only when Vibe exits, not on `/clear` or session replacement.
+- In `vibe-acp`, prompt content blocks whose `annotations.audience` excludes `assistant` are no longer forwarded to the model.
+- Settle turns left in progress by a crashed process when `vibe-acp` cold-loads or resumes a session, instead of resurrecting them in the background and blocking new prompts.
+- In `vibe-acp`, `session/load` and `session/resume` reject a mismatched `cwd` instead of opening or reusing the session in its original workspace while returning trust metadata for the requested directory.
+- Include tool call title, kind, locations, arguments, and approval reason in main-session ACP permission requests.
+- In ACP editors that track plans by ID, the todo list stays one plan across turns and disappears when cleared or rewound.
+- A todo update that fails or is still running no longer replaces the plan shown in ACP editors.
+- When another live Vibe process holds a session, `vibe-acp` now names that process's PID instead of pointing to another Vibe window that may not exist.
+- In `vibe-acp`, a streamed answer is no longer sent to the client a second time when the model splits it around its reasoning.
+- On the local runtime, Vibe's approval record is no longer counted or saved as part of a tool result: a result over 8 MiB is measured and saved as the tool returned it
+- On the local runtime, a tool call whose result was saved to a file, or whose `_meta` a hook removed, keeps its approval in the session history
+- Python `post_tool_call` handlers still see Vibe’s approval record on the local runtime, but editing it no longer changes what the session shows about the approval
+- Shell approval prompts show the command that will run, including a `grep` or `rg` command shown as a search and an approval shown again after a client reattaches.
+- Always-thinking models no longer advertise an `off` thinking level.
+- Prevented freezes from redundant file diffing when finishing turns or refreshing edit reviews
+- PageUp and PageDown no longer skip settings on short `/config` screens.
+- `vibe` no longer asks you to sign in again at every launch after a sign-in made in another Vibe window
+- Idle terminal sessions use less CPU on Linux
+- Strip custom headers on cross-origin MCP HTTP discovery redirects and prevent double-closing file descriptors in the MCP descriptor cache.
+- The first turn after a background process stops no longer uses a plugin you switched off while it was running.
+- `read_session` now pages a long session back to its first message, instead of repeating its latest pages.
+- Running tools no longer show “Waiting for approval” when no approval is needed.
+- When the shared app server crashes or stops responding, the CLI reconnects and resumes the session instead of ending or hanging it
+- MCP servers whose tools are all excluded by `enabled_tools` or `disabled_tools` are no longer started at session startup, avoiding spurious connection errors, and start automatically if the filter is relaxed.
+- Tips use the same muted gray as the other secondary text
+- Prevent concurrent hook runs from stalling the shared app server
+- `vibe status` and `vibe stop` no longer print control characters from a session's title to the terminal
+- Connectors now warn when no provider uses the Mistral backend, instead of loading none in silence.
+
 ## [3.2.9] - 2026-12-23
 
 ### Added

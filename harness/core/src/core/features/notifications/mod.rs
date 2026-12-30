@@ -102,7 +102,10 @@ pub(crate) fn held_agent_input(
             sender_agent_path,
             content,
         } => (
-            NotificationSource::AgentMessage { sender_agent_path },
+            NotificationSource::AgentMessage {
+                unknown: Default::default(),
+                sender_agent_path,
+            },
             content,
         ),
         AgentMessageContext::Result {
@@ -110,6 +113,7 @@ pub(crate) fn held_agent_input(
             termination,
         } => (
             NotificationSource::AgentResult {
+                unknown: Default::default(),
                 sender_agent_path,
                 termination,
             },
@@ -117,6 +121,7 @@ pub(crate) fn held_agent_input(
         ),
     };
     Ok(Notification {
+        unknown: Default::default(),
         id,
         source,
         level: NotificationLevel::Info,
@@ -127,15 +132,16 @@ pub(crate) fn held_agent_input(
 
 fn attributed_agent_context(notification: &Notification) -> Option<AgentMessageContext> {
     match &notification.source {
-        NotificationSource::AgentMessage { sender_agent_path } => {
-            Some(AgentMessageContext::Message {
-                sender_agent_path: sender_agent_path.clone(),
-                content: notification.content.clone(),
-            })
-        }
+        NotificationSource::AgentMessage {
+            sender_agent_path, ..
+        } => Some(AgentMessageContext::Message {
+            sender_agent_path: sender_agent_path.clone(),
+            content: notification.content.clone(),
+        }),
         NotificationSource::AgentResult {
             sender_agent_path,
             termination,
+            ..
         } => Some(AgentMessageContext::Result {
             sender_agent_path: sender_agent_path.clone(),
             termination: termination.clone(),

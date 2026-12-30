@@ -284,7 +284,7 @@ async def test_unrelated_bearer_credentials_are_not_rewritten(monkeypatch, token
     "url",
     [
         "https://other.example",
-        "https://api.globalaegis.net/v1/models",
+        "https://api.example.com/v1/models",
         "http://api.mistral.ai/v1/models",
         "https://api.mistral.ai:8443/v1/models",
     ],
@@ -876,3 +876,90 @@ async def test_non_transient_refresh_exception_requires_reauthentication(
     )
     result = await provider.resolve(PlatformCredentialTarget("https://api.mistral.ai"))
     assert result == PlatformCredentialRequired(reason="reauthentication_required")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "audience",
+    [
+        "",
+        "   ",
+        "vibe-cli",
+        "http://api.acme.example",
+        "https://api.acme.example?",
+        "https://api.acme.example#",
+    ],
+)
+async def test_discover_workspace_rejects_invalid_audience_without_http(
+    audience: str,
+) -> None:
+    import respx
+
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.setup.auth._oidc_runtime import _discover_workspace
+
+    config = OidcConfig(
+        issuer="https://auth.acme.example/realms/mistral",
+        client_id="vibe-cli",
+        audience=audience,
+        redirect_uri="http://127.0.0.1:8766/callback",
+    )
+    with respx.mock(assert_all_mocked=True) as router:
+        with pytest.raises(
+            OidcError, match="VIBE_CLI_OIDC_AUDIENCE.*VIBE_CLI_OIDC_ORGANIZATION_ID"
+        ):
+            await _discover_workspace(config, "id-token", "")
+        assert len(router.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_oidc_headers_delegates_to_destination_allowed(monkeypatch) -> None:
+    from vibe.setup.auth import _oidc_runtime
+
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example/realms/main")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
+    monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WEB_ORIGINS", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "acme-org")
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token_with_generation",
+        lambda: ("acme-id-token", None),
+    )
+
+    # Empty audience must never match relative URLs or the issuer origin.
+    for disallowed in (
+        "/relative/path",
+        "https://auth.acme.example/api",
+        "https://evil.example/api",
+    ):
+        with pytest.raises(OidcError, match="destination does not match"):
+            await _oidc_runtime.oidc_headers(disallowed)
+
+    # Configured audience, web origins (including wss), and regional API origins are allowed.
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.acme.example")
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.acme.example"
+    )
+    expected = {
+        "Authorization": "Bearer acme-id-token",
+        "x-external-organization-id": "acme-org",
+    }
+    for allowed in (
+        "https://api.acme.example/v1",
+        "https://chat.acme.example/api",
+        "wss://chat.acme.example/ws",
+        "https://api.eu.acme.example/v1",
+    ):
+        assert await _oidc_runtime.oidc_headers(allowed) == expected
+
+    for disallowed in (
+        "https://auth.acme.example/api",
+        "https://evil.example/api",
+        "https://chat.mistral.ai/api",
+    ):
+        with pytest.raises(OidcError, match="destination does not match"):
+            await _oidc_runtime.oidc_headers(disallowed)

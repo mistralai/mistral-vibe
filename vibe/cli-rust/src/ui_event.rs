@@ -68,6 +68,7 @@ ui_events! {
     DirListing(crate::dir_complete::Listed),
     Resync(crate::resync::Event),
     TranscriptSearch(crate::transcript_search::Event),
+    Export(crate::commands::export::Event),
 }
 
 /// Run `task` off the main thread and hand its answer back, holding the app busy until it lands.
@@ -126,5 +127,6 @@ pub fn apply(app: &mut App, client: &Arc<Client>, event: UiEvent) {
         UiEvent::DirListing(listed) => crate::dir_complete::apply_event(app, listed),
         UiEvent::Resync(event) => crate::resync::apply_event(app, client, event),
         UiEvent::TranscriptSearch(event) => crate::transcript_search::apply_event(app, event),
+        UiEvent::Export(event) => crate::commands::export::apply_event(app, event),
     }
 }

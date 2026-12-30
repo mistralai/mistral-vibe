@@ -195,8 +195,8 @@ fn subagent_tools(mode: &subagents::Mode, prompts: &subagents::Prompts) -> Vec<T
         .collect()
 }
 
-fn background_process_tools() -> Vec<ToolBinding> {
-    background_processes::tools()
+fn background_process_tools(descriptions: file_system::BashDescriptions) -> Vec<ToolBinding> {
+    background_processes::tools(descriptions)
         .into_iter()
         .map(|spec| ToolBinding {
             descriptor: TypeScriptTool {
@@ -352,7 +352,9 @@ pub(crate) fn hook_tool_catalog(config: &HarnessConfig) -> Vec<HookToolKey> {
         tools.push(skill_tool());
     }
     if config.settings.tools.background_processes.is_enabled() {
-        tools.extend(background_process_tools());
+        tools.extend(background_process_tools(
+            config.settings.tools.bash.descriptions,
+        ));
     }
     if config.settings.tools.subagents.is_enabled() {
         tools.extend(subagent_tools(
@@ -397,6 +399,7 @@ pub(crate) fn hook_tool_catalog(config: &HarnessConfig) -> Vec<HookToolKey> {
 pub(super) fn non_filesystem_runtime_builtin_tools(
     max_sleep_ms: u64,
     conversation_forking: bool,
+    descriptions: file_system::BashDescriptions,
 ) -> Vec<ToolBinding> {
     let mut tools = subagent_tools(
         &subagents::Mode::enabled().with_conversation_forking(conversation_forking),
@@ -404,7 +407,7 @@ pub(super) fn non_filesystem_runtime_builtin_tools(
     );
     tools.extend(self_tools(max_sleep_ms));
     tools.push(skill_tool());
-    tools.extend(background_process_tools());
+    tools.extend(background_process_tools(descriptions));
     tools.extend(session_tools());
     tools
 }
@@ -553,7 +556,7 @@ Example:
         let image_text = descriptions(&image_text);
 
         // Assert
-        let text = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
+        let text = "Read a text file with optional zero-based line `offset` and line `limit`. If `was_truncated` is true, continue at `next_offset` if numeric, stop if null, or use `offset + lines_read` if the field is absent. Advancing skips the rest of a cut line. Past EOF, expect empty text or an error. Some runtimes reject directories; others list up to 500 entries per call, marking subdirectories with `/`.";
         let documents = "PDF, Word, PowerPoint, and email files return their extracted text.";
         assert_eq!(
             documents_and_native_images,
@@ -596,7 +599,9 @@ Example:
         .into_iter()
         .chain(self_tools(30_000))
         .chain(std::iter::once(skill_tool()))
-        .chain(background_process_tools())
+        .chain(background_process_tools(
+            file_system::BashDescriptions::Enabled,
+        ))
         .chain(subagent_tools(
             &subagents::Mode::enabled(),
             &crate::core::prompt::PromptSettings::default().agent_tools,
@@ -785,14 +790,18 @@ Example:
         .into_iter()
         .map(|contract| contract.name)
         .chain(
-            non_filesystem_runtime_builtin_tools(30_000, false)
-                .into_iter()
-                .map(|tool| match tool.target {
-                    ToolTarget::RuntimeBuiltin { name } => name,
-                    ToolTarget::Provided { .. } => {
-                        unreachable!("resolved built-in tools contain no provided tools")
-                    }
-                }),
+            non_filesystem_runtime_builtin_tools(
+                30_000,
+                false,
+                file_system::BashDescriptions::Disabled,
+            )
+            .into_iter()
+            .map(|tool| match tool.target {
+                ToolTarget::RuntimeBuiltin { name } => name,
+                ToolTarget::Provided { .. } => {
+                    unreachable!("resolved built-in tools contain no provided tools")
+                }
+            }),
         )
         .collect::<Vec<_>>();
 

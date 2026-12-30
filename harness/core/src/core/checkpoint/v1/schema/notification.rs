@@ -7,6 +7,7 @@ use crate::core::features::notifications::{
     AsyncToolNotificationStatus, NotificationLevel, NotificationSource, ProcessTerminalStatus,
     SubagentNotificationStatus,
 };
+use crate::core::wire::message::UnknownFields;
 
 /// The kind that earlier checkpoints record for queued agent input. Only messages are queued
 /// now, so a saved queued task restores as a message from the same sender.
@@ -96,63 +97,91 @@ impl CheckpointAsyncToolNotificationStatus {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum CheckpointNotificationSource {
     AgentMessage {
         sender_agent_path: String,
         #[serde(default, skip_serializing)]
         kind: Option<SavedAgentMessageKind>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AgentResult {
         sender_agent_path: String,
         termination: CheckpointAgentResultTermination,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     BackgroundProcess {
         process_id: String,
         status: CheckpointProcessTerminalStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Subagent {
         agent_name: String,
         status: CheckpointSubagentNotificationStatus,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     AsyncTool {
         call_id: String,
         status: CheckpointAsyncToolNotificationStatus,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 impl CheckpointNotificationSource {
     fn capture(source: &NotificationSource) -> Self {
         match source {
-            NotificationSource::AgentMessage { sender_agent_path } => Self::AgentMessage {
+            NotificationSource::AgentMessage {
+                sender_agent_path,
+                unknown,
+            } => Self::AgentMessage {
                 sender_agent_path: sender_agent_path.clone(),
                 kind: None,
+                unknown: unknown.clone(),
             },
             NotificationSource::AgentResult {
                 sender_agent_path,
                 termination,
+                unknown,
             } => Self::AgentResult {
                 sender_agent_path: sender_agent_path.clone(),
                 termination: CheckpointAgentResultTermination::capture(termination),
+                unknown: unknown.clone(),
             },
             NotificationSource::BackgroundProcess {
                 process_id,
                 status,
                 exit_code,
+                unknown,
             } => Self::BackgroundProcess {
                 process_id: process_id.clone(),
                 status: CheckpointProcessTerminalStatus::capture(status),
                 exit_code: *exit_code,
+                unknown: unknown.clone(),
             },
-            NotificationSource::Subagent { agent_name, status } => Self::Subagent {
+            NotificationSource::Subagent {
+                agent_name,
+                status,
+                unknown,
+            } => Self::Subagent {
                 agent_name: agent_name.clone(),
                 status: CheckpointSubagentNotificationStatus::capture(status),
+                unknown: unknown.clone(),
             },
-            NotificationSource::AsyncTool { call_id, status } => Self::AsyncTool {
+            NotificationSource::AsyncTool {
+                call_id,
+                status,
+                unknown,
+            } => Self::AsyncTool {
                 call_id: call_id.clone(),
                 status: CheckpointAsyncToolNotificationStatus::capture(status),
+                unknown: unknown.clone(),
             },
         }
     }
@@ -162,30 +191,48 @@ impl CheckpointNotificationSource {
             Self::AgentMessage {
                 sender_agent_path,
                 kind: _,
-            } => NotificationSource::AgentMessage { sender_agent_path },
+                unknown,
+            } => NotificationSource::AgentMessage {
+                sender_agent_path,
+                unknown,
+            },
             Self::AgentResult {
                 sender_agent_path,
                 termination,
+                unknown,
             } => NotificationSource::AgentResult {
                 sender_agent_path,
                 termination: termination.restore(),
+                unknown,
             },
             Self::BackgroundProcess {
                 process_id,
                 status,
                 exit_code,
+                unknown,
             } => NotificationSource::BackgroundProcess {
                 process_id,
                 status: status.restore(),
                 exit_code,
+                unknown,
             },
-            Self::Subagent { agent_name, status } => NotificationSource::Subagent {
+            Self::Subagent {
+                agent_name,
+                status,
+                unknown,
+            } => NotificationSource::Subagent {
                 agent_name,
                 status: status.restore(),
+                unknown,
             },
-            Self::AsyncTool { call_id, status } => NotificationSource::AsyncTool {
+            Self::AsyncTool {
+                call_id,
+                status,
+                unknown,
+            } => NotificationSource::AsyncTool {
                 call_id,
                 status: status.restore(),
+                unknown,
             },
         }
     }
@@ -218,7 +265,6 @@ impl CheckpointNotificationLevel {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointNotification {
     id: String,
     source: CheckpointNotificationSource,
@@ -226,6 +272,8 @@ pub(in crate::core::checkpoint::v1) struct CheckpointNotification {
     message: String,
     #[serde(default, skip_serializing_if = "CheckpointContent::is_empty")]
     content: CheckpointContent,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointNotification {
@@ -236,6 +284,7 @@ impl CheckpointNotification {
             level: CheckpointNotificationLevel::capture(&notification.level),
             message: notification.message.clone(),
             content: CheckpointContent::capture(&notification.content),
+            unknown: notification.unknown.clone(),
         }
     }
 
@@ -246,6 +295,7 @@ impl CheckpointNotification {
             level: self.level.restore(),
             message: self.message,
             content: self.content.restore("pending notification content")?,
+            unknown: self.unknown,
         })
     }
 }

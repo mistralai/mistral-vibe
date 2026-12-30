@@ -18,11 +18,13 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     AgentMessageRecipient,
     AgentMessageSource,
     AgentResultContextMessageHistoryEntry,
+    CheckpointHistoryEntry,
     CompletedTermination,
     HistoryEntry,
     HistoryEntryAddedEvent,
     InputContextMessageHistoryEntry,
     MessageHistoryEntry,
+    NoticeHistoryEntry,
     TextContentBlock,
 )
 from vibe.app_server._session_api_projection import ApiHistoryProjection
@@ -438,3 +440,68 @@ def test_a_live_turn_whose_first_event_is_not_an_opener_matches_a_reset() -> Non
     assert in_order == expected
     assert out_of_order == expected
     assert from_reset == expected
+
+
+def _hook_notice(
+    entry_id: str, index: int, turn_id: str, scope: str
+) -> NoticeHistoryEntry:
+    return NoticeHistoryEntry(
+        **_base(entry_id, index, turn_id),
+        level="info",
+        message="hook",
+        details={"kind": "hook_run_started", "scope": scope},
+    )
+
+
+def _hook_checkpoint(
+    entry_id: str, index: int, turn_id: str, point: str
+) -> CheckpointHistoryEntry:
+    return CheckpointHistoryEntry(
+        **_base(entry_id, index, turn_id),
+        checkpoint_kind="hook_run",
+        message="Hook ran",
+        details={"hook": "check", "point": point, "outcome": "continue"},
+    )
+
+
+def test_pre_agent_hook_entries_before_a_turn_opener_do_not_make_it_a_steer() -> None:
+    """Pre-turn ``pre_agent`` notices and checkpoints keep the opening prompt as ``turn_start``."""
+    h1 = _hook_notice("n1", 0, "turn-1", "pre_agent")
+    start = _user("start", 1, "turn-1")
+    steer_hook = _hook_notice("n2", 2, "turn-1", "pre_agent")
+    steer = _user("steer", 3, "turn-1")
+    h2 = _hook_checkpoint("cp2", 4, "turn-2", "pre_agent_turn")
+    t2_start = _user("t2-start", 5, "turn-2")
+    entries = [h1, start, steer_hook, steer, h2, t2_start]
+    expected = {"start": "turn_start", "steer": "turn_steer", "t2-start": "turn_start"}
+
+    assert _sources(entries) == expected
+    assert _sources_from_events(entries) == expected
+    assert _sources_from_events([start, h1, steer, t2_start, h2]) == expected
+
+    projection = ApiHistoryProjection(
+        SESSION_ID, [Path("/work")], inputs_from_history=True
+    )
+    projection.reset([h1, start, h2, t2_start])
+    assert projection.turn_input("turn-1") == "start"
+    assert projection.turn_input("turn-2") == "t2-start"
+
+
+def test_a_page_starting_on_a_non_pre_agent_entry_still_marks_steers() -> None:
+    """Mid-turn hooks and ordinary notices/checkpoints still mark a Turn as already started."""
+    non_pre_agent: list[HistoryEntry] = [
+        _hook_notice("n-tool", 5, "turn-1", "pre_tool"),
+        _hook_checkpoint("cp-tool", 5, "turn-1", "pre_tool_call"),
+        NoticeHistoryEntry(
+            **_base("n-plain", 5, "turn-1"), level="info", message="notice"
+        ),
+        CheckpointHistoryEntry(
+            **_base("cp-compact", 5, "turn-1"),
+            checkpoint_kind="compaction",
+            message="Compacted",
+        ),
+    ]
+    for first in non_pre_agent:
+        entries = [first, _user("steer", 6, "turn-1")]
+        assert _sources(entries) == {"steer": "turn_steer"}
+        assert _sources_from_events(entries) == {"steer": "turn_steer"}

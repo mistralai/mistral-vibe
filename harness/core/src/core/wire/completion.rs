@@ -3,13 +3,15 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::wire::content::ContentBlock;
-use crate::core::wire::message::{CandidateMessage, ReasoningContent};
+use crate::core::wire::message::{CandidateMessage, ReasoningContent, UnknownFields};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(skip)]
+    pub unknown: UnknownFields,
     #[serde(default)]
     pub cached_input_tokens: u64,
     #[serde(default)]
@@ -81,6 +83,8 @@ pub(crate) struct CompletionCandidate {
     pub message: CandidateMessage,
     pub finish_reason: CompletionFinishReason,
     pub usage: Option<TokenUsage>,
+    #[serde(skip)]
+    pub unknown: UnknownFields,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

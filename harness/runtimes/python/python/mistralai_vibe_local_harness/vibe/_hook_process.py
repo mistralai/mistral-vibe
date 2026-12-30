@@ -12,6 +12,13 @@ import subprocess
 import sys
 from typing import Any
 
+from mistralai_vibe_local_harness.vibe._posix_spawn import (
+    PosixSpawnBackpressureError,
+    mark_posix_spawn_refused,
+    posix_shell_executable,
+    posix_spawn_usable,
+    run_posix_shell_command,
+)
 from mistralai_vibe_local_harness.vibe._processes._backend import TerminalBackendError
 from mistralai_vibe_local_harness.vibe._processes._windows import WindowsTerminalBackend
 from mistralai_vibe_local_harness.vibe._sandbox_helper import kill
@@ -66,6 +73,28 @@ class HookCommandError(RuntimeError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _find_exception[T](error: BaseException, exception_type: type[T]) -> T | None:
+    if isinstance(error, exception_type):
+        return error
+    if isinstance(error, BaseExceptionGroup):
+        for inner in error.exceptions:
+            if (found := _find_exception(inner, exception_type)) is not None:
+                return found
+    return None
+
+
+def _hook_command_error(error: BaseException) -> HookCommandError | None:
+    if _find_exception(error, TimeoutError) is not None:
+        return HookCommandError("timed out")
+    backpressure = _find_exception(error, PosixSpawnBackpressureError)
+    if backpressure is not None:
+        return HookCommandError(f"spawn executor is saturated: {backpressure}")
+    os_error = _find_exception(error, OSError)
+    if os_error is not None:
+        return HookCommandError(f"failed to start: {os_error}")
+    return None
 
 
 def execution_reason(error: Exception) -> str:
@@ -153,6 +182,42 @@ async def _spawn_hook_command(
             )
 
 
+async def _run_posix_hook_command(
+    command: str,
+    *,
+    default_cwd: Path,
+    timeout_s: float,
+    stdin: bytes,
+    hook_process: HookProcess,
+    base_env: Callable[[], Mapping[str, str]],
+) -> str:
+    cwd = str(hook_process.cwd or default_cwd)
+    try:
+        result = await run_posix_shell_command(
+            command,
+            cwd=cwd,
+            timeout_s=timeout_s,
+            stdin=stdin,
+            extra_env=hook_process.env,
+            base_env=base_env,
+            max_output_bytes=_MAX_HOOK_OUTPUT_BYTES,
+            allow_linux_syscall_fallback=False,
+        )
+    except (ExceptionGroup, PosixSpawnBackpressureError, OSError) as error:
+        hook_error = _hook_command_error(error)
+        if hook_error is None:
+            raise
+        raise hook_error from None
+    if result.returncode != 0:
+        reason = (
+            result.stderr.decode("utf-8", errors="replace").strip()
+            or result.stdout.decode("utf-8", errors="replace").strip()
+            or f"exited with code {result.returncode}"
+        )
+        raise HookCommandError(reason)
+    return result.stdout.decode("utf-8", errors="replace")
+
+
 async def run_hook_command(
     command: str,
     *,
@@ -172,6 +237,18 @@ async def run_hook_command(
     """
     if not command.strip():
         raise HookCommandError("hook command is empty")
+    if sys.platform != "win32" and posix_spawn_usable(posix_shell_executable()):
+        try:
+            return await _run_posix_hook_command(
+                command,
+                default_cwd=default_cwd,
+                timeout_s=timeout_s,
+                stdin=stdin,
+                hook_process=hook_process,
+                base_env=base_env,
+            )
+        except NotImplementedError as error:
+            mark_posix_spawn_refused(error)
     try:
         process = await _spawn_hook_command(
             command,

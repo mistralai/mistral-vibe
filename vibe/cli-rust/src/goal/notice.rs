@@ -31,6 +31,17 @@ fn stop_title(detail: &crate::server::NoticeDetail) -> Option<&'static str> {
     }
 }
 
+/// A goal notice on one line: its parts, then its stop reason, joined by ` · `.
+pub fn notice_line(detail: &crate::server::NoticeDetail, message: &str) -> String {
+    let (_, _, parts) = notice_parts(detail, message);
+    let reason = notice_reason(detail, message);
+    parts
+        .into_iter()
+        .chain(reason)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// Why a stop notice's goal stopped and what to do next, in the server's
 /// words after its title: `The turn failed: … Run /goal resume to try again.`
 pub fn notice_reason(detail: &crate::server::NoticeDetail, message: &str) -> Option<String> {

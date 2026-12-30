@@ -112,6 +112,8 @@ pub struct ConfigView {
     pub experimental_enable_tab_status: bool,
     #[serde(default)]
     pub enable_pr_monitoring: bool,
+    #[serde(default)]
+    pub experimental_enable_sandbox: bool,
     /// GrowthBook `vibe_storage_usage`; absent on an older server: off.
     #[serde(default)]
     pub experimental_enable_storage_usage: bool,

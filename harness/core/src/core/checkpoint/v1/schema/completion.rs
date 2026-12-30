@@ -7,7 +7,7 @@ use crate::core::wire::completion::{
     CompletionCandidate, CompletionFinishReason, TokenUsage, validate_token_usage,
 };
 use crate::core::wire::message::{
-    AssistantPart, AssistantSemanticPart, ToolArguments, validate_assistant_parts,
+    AssistantPart, AssistantSemanticPart, ToolArguments, UnknownFields, validate_assistant_parts,
 };
 
 use super::message::CheckpointCandidateMessage;
@@ -45,7 +45,6 @@ impl CheckpointCompletionFinishReason {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointTokenUsage {
     input_tokens: u64,
     output_tokens: u64,
@@ -56,6 +55,8 @@ pub(in crate::core::checkpoint::v1) struct CheckpointTokenUsage {
     cache_write_tokens: u64,
     #[serde(default)]
     reasoning_tokens: u64,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointTokenUsage {
@@ -67,6 +68,7 @@ impl CheckpointTokenUsage {
             cached_input_tokens: usage.cached_input_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             reasoning_tokens: usage.reasoning_tokens,
+            unknown: usage.unknown.clone(),
         }
     }
 
@@ -78,16 +80,18 @@ impl CheckpointTokenUsage {
             cached_input_tokens: self.cached_input_tokens,
             cache_write_tokens: self.cache_write_tokens,
             reasoning_tokens: self.reasoning_tokens,
+            unknown: self.unknown,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointCompletionCandidate {
     message: CheckpointCandidateMessage,
     finish_reason: CheckpointCompletionFinishReason,
     usage: Option<CheckpointTokenUsage>,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointCompletionCandidate {
@@ -99,6 +103,7 @@ impl CheckpointCompletionCandidate {
             message: CheckpointCandidateMessage::capture(&candidate.message),
             finish_reason: CheckpointCompletionFinishReason::capture(&candidate.finish_reason),
             usage: candidate.usage.as_ref().map(CheckpointTokenUsage::capture),
+            unknown: candidate.unknown.clone(),
         })
     }
 
@@ -107,6 +112,7 @@ impl CheckpointCompletionCandidate {
             message: self.message.restore(),
             finish_reason: self.finish_reason.restore(),
             usage: self.usage.map(CheckpointTokenUsage::restore),
+            unknown: self.unknown,
         };
         validate_restored_candidate(&candidate)?;
         Ok(candidate)
@@ -152,7 +158,7 @@ fn validate_restored_candidate(candidate: &CompletionCandidate) -> Result<(), St
 
 fn validate_tool_arguments(arguments: &ToolArguments) -> Result<(), String> {
     match arguments {
-        ToolArguments::Json { raw, value } => {
+        ToolArguments::Json { raw, value, .. } => {
             let parsed = serde_json::from_str::<Value>(raw).map_err(|error| {
                 format!("checkpoint JSON tool arguments contain invalid raw JSON: {error}")
             })?;
@@ -162,7 +168,7 @@ fn validate_tool_arguments(arguments: &ToolArguments) -> Result<(), String> {
                 );
             }
         }
-        ToolArguments::InvalidJson { raw, error } => {
+        ToolArguments::InvalidJson { raw, error, .. } => {
             if error.trim().is_empty() {
                 return Err("checkpoint invalid JSON tool arguments need an error".to_string());
             }

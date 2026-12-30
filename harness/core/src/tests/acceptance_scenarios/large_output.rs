@@ -261,6 +261,115 @@ fn direct_large_output_is_written_before_the_effective_result_is_committed() {
 }
 
 ///
+/// *Prepare*: A direct provided tool returns JSON above the configured Core limit, so its
+/// private filesystem write is pending.
+/// *Do*: Restore a checkpoint with a field a newer build wrote on every object of the batch:
+/// the execution, its source and the source's call, the pending write and its original result.
+/// *Assert*: The next checkpoint writes each field back on its own object (ADR 0044 rule 7).
+///
+#[test]
+fn a_pending_large_output_write_writes_back_the_fields_a_newer_build_wrote() {
+    // Prepare
+    let turn_id = "turn-large-output-fields";
+    let call_id = "direct-large";
+    let value = json!({"text": "x".repeat(200)});
+    let serialized = serde_json::to_string_pretty(&value).unwrap();
+    let mut runtime = SynchronousRuntime::new(large_output_config(ProvidedToolExposure::Direct));
+    let first_completion = runtime.start_turn(turn_id, "look up the large result");
+    let direct_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &[tool_call(call_id, "large_lookup", json!({}))],
+            [provided_action(json!({}))],
+        )
+        .only_action();
+    runtime.apply(
+        structured_tool_success(&direct_action, value),
+        running(turn_id)
+            .dispatch(filesystem_write(
+                "tool-results/large_lookup-direct-large.json",
+            ))
+            .observe(serialized_observation(
+                turn_id,
+                call_id,
+                "large_lookup",
+                serialized.encode_utf16().count(),
+            )),
+    );
+    let saved = runtime.checkpoint_with_a_newer_field_on_every_batch_object();
+
+    // Do
+    runtime.restore_checkpoint_value(
+        saved.clone(),
+        large_output_config(ProvidedToolExposure::Direct),
+    );
+
+    // Assert
+    assert_eq!(runtime.checkpoint_value(), saved);
+}
+
+///
+/// *Prepare*: A direct provided tool call sent to the Runtime, restored from a checkpoint whose
+/// execution object and call object each hold a field a newer build wrote.
+/// *Do*: The tool returns JSON above the configured Core limit, so the call's private
+/// filesystem write is pending, with the call as its source.
+/// *Assert*: The next checkpoint loads; the pending write, a new object, does not carry the
+/// field of the stage that ended, and the source's call, the same object, keeps its own
+/// (ADR 0044 rule 7).
+///
+#[test]
+fn a_direct_call_whose_output_is_written_keeps_its_call_fields() {
+    // Prepare
+    let turn_id = "turn-large-output-call-fields";
+    let call_id = "direct-large";
+    let value = json!({"text": "x".repeat(200)});
+    let serialized = serde_json::to_string_pretty(&value).unwrap();
+    let config = large_output_config(ProvidedToolExposure::Direct);
+    let mut runtime = SynchronousRuntime::new(config.clone());
+    let first_completion = runtime.start_turn(turn_id, "look up the large result");
+    let direct_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &first_completion,
+            &[tool_call(call_id, "large_lookup", json!({}))],
+            [provided_action(json!({}))],
+        )
+        .only_action();
+    let mut saved = runtime.checkpoint_value();
+    let execution = &mut saved["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["type"], "direct_pending");
+    execution["saved_by_newer_build"] = json!(1);
+    execution["call"]["call_saved_by_newer_build"] = json!(2);
+    runtime.restore_checkpoint_value(saved, config);
+
+    // Do
+    runtime.apply(
+        structured_tool_success(&direct_action, value),
+        running(turn_id)
+            .dispatch(filesystem_write(
+                "tool-results/large_lookup-direct-large.json",
+            ))
+            .observe(serialized_observation(
+                turn_id,
+                call_id,
+                "large_lookup",
+                serialized.encode_utf16().count(),
+            )),
+    );
+
+    // Assert
+    let next = runtime.checkpoint_value();
+    crate::core::Checkpoint::load(&next.to_string()).expect("the next checkpoint loads");
+    let execution = &next["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["saved_by_newer_build"], Value::Null);
+    assert_eq!(
+        execution["source"]["call"]["call_saved_by_newer_build"],
+        json!(2)
+    );
+}
+
+///
 /// *Prepare*: A direct provided tool returns JSON above the configured Core limit, and Core
 /// checkpoints while its private filesystem write is pending. The checkpoint is rewritten into
 /// the shape of an earlier release, which did not save how long the tool ran.
@@ -1606,7 +1715,7 @@ fn a_restored_large_output_write_cannot_hold_a_malformed_source_image() {
 
     // Do
     let checkpoint =
-        crate::core::decode_checkpoint(&checkpoint.to_string()).expect("the checkpoint decodes");
+        crate::core::Checkpoint::load(&checkpoint.to_string()).expect("the checkpoint decodes");
     let error = HarnessSession::restore(config, checkpoint, 0).err();
 
     // Assert

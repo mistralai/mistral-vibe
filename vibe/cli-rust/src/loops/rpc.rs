@@ -66,6 +66,8 @@ pub fn properties(app: &App, method: &str, params: &Value) -> Option<BTreeMap<St
         method::LOOPS_CREATE => "create",
         method::LOOPS_UPDATE => "update",
         method::LOOPS_RUN => "run",
+        method::LOOPS_PAUSE => "pause",
+        method::LOOPS_RESUME => "resume",
         method::LOOPS_DELETE => "delete",
         _ => return None,
     };

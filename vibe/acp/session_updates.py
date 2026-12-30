@@ -6,6 +6,8 @@ from typing import Literal, assert_never, cast
 
 from acp.schema import (
     AgentMessageChunk,
+    AgentPlanContentUpdate,
+    AgentPlanRemovedUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
     BlobResourceContents as AcpBlobResourceContents,
@@ -14,6 +16,7 @@ from acp.schema import (
     FileEditToolCallContent,
     ImageContentBlock as AcpImageContentBlock,
     PlanEntry,
+    PlanUpdateItems,
     ResourceContentBlock as AcpResourceContentBlock,
     SessionInfoUpdate,
     TextContentBlock as AcpTextContentBlock,
@@ -30,6 +33,7 @@ from pydantic import BaseModel, JsonValue
 
 from vibe.acp._schema import SessionUpdate, ToolCallContentVariant
 from vibe.acp.user_display_content import USER_DISPLAY_CONTENT_META_KEY
+from vibe.app_server._conversation_summary import summary_details
 from vibe.app_server.events import (
     AppServerEvent,
     HistoryEntryAdded,
@@ -44,7 +48,6 @@ from vibe.app_server.models import (
     FailedEffectState,
     FileEditEffectBatchInput,
     FileEditEffectDetail,
-    FileEditEffectInput,
     FileEditEffectOutput,
     FileImageSource,
     FileReadEffectDetail,
@@ -124,8 +127,33 @@ _TOOL_KINDS: dict[ToolEffectKind, ToolKind] = {
 # Recorded in the session journal but not shown in the conversation.
 _JOURNAL_ONLY_CHECKPOINT_KINDS = frozenset({"agent_change"})
 
+# A session holds one todo list, so a client that takes plans by ID gets it as
+# this one plan across turns, live and on replay alike.
+TODO_PLAN_ID = "todo"
 
-def replay_session_updates(state: PublicSessionState) -> list[SessionUpdate]:
+# Checkpoints after which the session's todo list is empty.
+_TODO_CLEARING_CHECKPOINT_KINDS = frozenset({"rewind", "rollback", "clear"})
+
+
+def _clears_todos(entry: PublicCheckpointEntry) -> bool:
+    if entry.kind in _TODO_CLEARING_CHECKPOINT_KINDS:
+        return True
+    # A summary from here cuts the history like a rewind and forgets the list too.
+    if entry.kind != "summary":
+        return False
+    details = summary_details(entry)
+    return details is not None and details.scope == "from_here"
+
+
+type _PlanUpdate = AgentPlanUpdate | AgentPlanContentUpdate | AgentPlanRemovedUpdate
+
+
+def replay_session_updates(
+    state: PublicSessionState,
+    *,
+    plans_by_id: bool = False,
+    base_dir: Path | None = None,
+) -> list[SessionUpdate]:
     updates: list[SessionUpdate] = []
     if display_title := _display_title(state.session):
         updates.append(_session_info_update(display_title, state.session.updated_at))
@@ -134,24 +162,29 @@ def replay_session_updates(state: PublicSessionState) -> list[SessionUpdate]:
             entry.detail, SessionTitleUpdatedNoticeDetail
         ):
             continue
-        updates.extend(replay_history_entry(entry))
+        updates.extend(
+            replay_history_entry(entry, plans_by_id=plans_by_id, base_dir=base_dir)
+        )
     return updates
 
 
-def replay_history_entry(entry: PublicHistoryEntry) -> list[SessionUpdate]:
+def replay_history_entry(
+    entry: PublicHistoryEntry,
+    *,
+    plans_by_id: bool = False,
+    base_dir: Path | None = None,
+) -> list[SessionUpdate]:
     match entry:
         case PublicMessageEntry():
             return _message_updates(entry)
         case PublicReasoningEntry():
             return _reasoning_updates(entry)
         case PublicEffectEntry():
-            return _effect_replay_updates(entry)
-        case PublicCheckpointEntry():
-            return (
-                []
-                if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS
-                else [_checkpoint_start(entry)]
+            return _effect_replay_updates(
+                entry, plans_by_id=plans_by_id, base_dir=base_dir
             )
+        case PublicCheckpointEntry():
+            return _checkpoint_updates(entry, plans_by_id=plans_by_id)
         case PublicNoticeEntry():
             return _notice_updates(entry)
         case _:
@@ -184,7 +217,11 @@ def _hook_updates(entry_id: str, detail: HookNoticeDetail) -> list[SessionUpdate
 
 
 def session_updates_for_event(
-    event: AppServerEvent, *, omit_user_message_id: str | None = None
+    event: AppServerEvent,
+    *,
+    omit_user_message_id: str | None = None,
+    plans_by_id: bool = False,
+    base_dir: Path | None = None,
 ) -> list[SessionUpdate]:
     match event:
         case HistoryEntryAdded(entry=entry) | HistoryEntryUpdated(entry=entry) if (
@@ -192,9 +229,13 @@ def session_updates_for_event(
         ):
             return []
         case HistoryEntryAdded(entry=entry):
-            return _added_entry_updates(entry)
+            return _added_entry_updates(
+                entry, plans_by_id=plans_by_id, base_dir=base_dir
+            )
         case HistoryEntryUpdated(previous=previous, entry=entry):
-            return _updated_entry_updates(previous, entry)
+            return _updated_entry_updates(
+                previous, entry, plans_by_id=plans_by_id, base_dir=base_dir
+            )
         case SessionUpdated(previous=previous, session=session):
             # The client renders the title verbatim, so fold the first-message
             # preview into the effective title: an untitled session still gets a
@@ -216,29 +257,38 @@ def _is_user_message(entry: PublicHistoryEntry, message_id: str | None) -> bool:
     )
 
 
-def _added_entry_updates(entry: PublicHistoryEntry) -> list[SessionUpdate]:
+def _added_entry_updates(
+    entry: PublicHistoryEntry, *, plans_by_id: bool, base_dir: Path | None = None
+) -> list[SessionUpdate]:
     if isinstance(entry, PublicNoticeEntry) and isinstance(
         entry.detail, SessionTitleUpdatedNoticeDetail
     ):
         return []
-    return replay_history_entry(entry)
+    return replay_history_entry(entry, plans_by_id=plans_by_id, base_dir=base_dir)
 
 
 def _updated_entry_updates(
-    previous: PublicHistoryEntry, entry: PublicHistoryEntry
+    previous: PublicHistoryEntry,
+    entry: PublicHistoryEntry,
+    *,
+    plans_by_id: bool,
+    base_dir: Path | None = None,
 ) -> list[SessionUpdate]:
     if isinstance(previous, PublicMessageEntry) and isinstance(
         entry, PublicMessageEntry
     ):
-        delta = _text_delta(previous.text, entry.text)
+        # Streaming appends every text block to the first one.
+        delta = _appended_text(_streamed_text(previous), _streamed_text(entry))
         return _message_updates(entry, text=delta) if delta else []
     if isinstance(previous, PublicReasoningEntry) and isinstance(
         entry, PublicReasoningEntry
     ):
-        delta = _text_delta(previous.text, entry.text)
+        delta = _appended_text(previous.text, entry.text)
         return _reasoning_updates(entry, text=delta) if delta else []
     if isinstance(previous, PublicEffectEntry) and isinstance(entry, PublicEffectEntry):
-        return _effect_progress_updates(previous, entry)
+        return _effect_progress_updates(
+            previous, entry, plans_by_id=plans_by_id, base_dir=base_dir
+        )
     if isinstance(previous, PublicCheckpointEntry) and isinstance(
         entry, PublicCheckpointEntry
     ):
@@ -368,14 +418,18 @@ def _reasoning_updates(
     ]
 
 
-def _effect_replay_updates(entry: PublicEffectEntry) -> list[SessionUpdate]:
-    updates: list[SessionUpdate] = [_effect_start(entry)]
-    if plan := _plan_update(entry):
+def _effect_replay_updates(
+    entry: PublicEffectEntry, *, plans_by_id: bool, base_dir: Path | None = None
+) -> list[SessionUpdate]:
+    updates: list[SessionUpdate] = [_effect_start(entry, base_dir=base_dir)]
+    if plan := _plan_update(entry, plans_by_id=plans_by_id):
         updates.append(plan)
     return updates
 
 
-def _effect_start(entry: PublicEffectEntry) -> ToolCallStart:
+def _effect_start(
+    entry: PublicEffectEntry, *, base_dir: Path | None = None
+) -> ToolCallStart:
     return ToolCallStart(
         session_update="tool_call",
         tool_call_id=entry.id,
@@ -383,28 +437,84 @@ def _effect_start(entry: PublicEffectEntry) -> ToolCallStart:
         kind=_TOOL_KINDS[entry.detail.kind],
         status=_effect_status(entry),
         content=_replayed_effect_content(entry),
-        locations=_effect_locations(entry),
+        locations=_effect_locations(entry, base_dir=base_dir),
         raw_input=effect_input_json(entry.detail),
         raw_output=_raw_output(entry),
-        field_meta=_effect_meta(entry),
+        field_meta=_effect_meta(entry, base_dir=base_dir),
     )
 
 
 def permission_tool_call(
-    tool_call_id: str, title: str, effect: EffectDetail
+    tool_call_id: str,
+    title: str,
+    effect: EffectDetail,
+    *,
+    include_content: bool = True,
+    status: ToolCallStatus | None = "pending",
+    resolved_path: str | None = None,
+    reason: str | None = None,
+    base_dir: Path | None = None,
 ) -> ToolCallUpdate:
+    field_meta = _tool_meta(effect)
+    if reason:
+        field_meta["approval_reason"] = reason
     return ToolCallUpdate(
         tool_call_id=tool_call_id,
         title=effect.display.summary or title,
         kind=_TOOL_KINDS[effect.kind],
-        content=_call_effect_content(effect),
+        status=status,
+        content=_call_effect_content(effect) if include_content else None,
+        locations=_call_effect_locations(
+            effect, resolved_path=resolved_path, base_dir=base_dir
+        ),
         raw_input=effect_input_json(effect),
-        field_meta=_tool_meta(effect),
+        field_meta=field_meta,
     )
 
 
+def _call_effect_locations(
+    detail: EffectDetail,
+    *,
+    resolved_path: str | None = None,
+    base_dir: Path | None = None,
+) -> list[ToolCallLocation] | None:
+    authoritative = (
+        _resolved_path(resolved_path, base_dir=base_dir)
+        if resolved_path and resolved_path.strip()
+        else None
+    )
+    match detail:
+        case FileEditEffectDetail(input=value) | FileWriteEffectDetail(input=value) if (
+            value is not None
+        ):
+            if authoritative is not None:
+                return [ToolCallLocation(path=authoritative)]
+            return _file_locations(value.file_path, base_dir=base_dir)
+        case FileReadEffectDetail(input=FileReadEffectInput() as value):
+            location = _read_call_location(
+                value, base_dir=base_dir, path_override=authoritative
+            )
+            return [location] if location is not None else None
+        case WebFetchEffectDetail(input=WebFetchEffectInput() as value):
+            return [
+                ToolCallLocation(
+                    path=_normalized_web_url(value.url), field_meta={"type": "url"}
+                )
+            ]
+        case _:
+            return (
+                [ToolCallLocation(path=authoritative)]
+                if authoritative is not None
+                else None
+            )
+
+
 def _effect_progress_updates(
-    previous: PublicEffectEntry, entry: PublicEffectEntry
+    previous: PublicEffectEntry,
+    entry: PublicEffectEntry,
+    *,
+    plans_by_id: bool,
+    base_dir: Path | None = None,
 ) -> list[SessionUpdate]:
     previous_output = _output_text(previous)
     output = _output_text(entry)
@@ -445,17 +555,17 @@ def _effect_progress_updates(
         status=_effect_status(entry),
         content=content or None,
         locations=(
-            _effect_locations(entry)
+            _effect_locations(entry, base_dir=base_dir)
             if detail_changed or became_terminal or state_changed
             else None
         ),
         raw_input=effect_input_json(entry.detail) if detail_changed else None,
         raw_output=(_raw_output(entry) if became_terminal or state_changed else None),
-        field_meta=_effect_meta(entry),
+        field_meta=_effect_meta(entry, base_dir=base_dir),
     )
     updates: list[SessionUpdate] = [progress]
-    if plan := _plan_update(entry):
-        if became_terminal or state_changed:
+    if became_terminal or state_changed:
+        if plan := _plan_update(entry, plans_by_id=plans_by_id):
             updates.append(plan)
     return updates
 
@@ -523,31 +633,26 @@ def _result_effect_content(
 
 def _call_effect_content(detail: EffectDetail) -> list[ToolCallContentVariant] | None:
     match detail:
-        case FileEditEffectDetail(input=FileEditEffectInput() as value):
-            old_text, new_text = normalize_edit_strings(
-                value.old_string, value.new_string
+        case FileEditEffectDetail(input=value) if value is not None:
+            changes = (
+                value.changes
+                if isinstance(value, FileEditEffectBatchInput)
+                else (value,)
             )
-            return [
-                FileEditToolCallContent(
-                    type="diff",
-                    path=value.file_path,
-                    old_text=old_text,
-                    new_text=new_text,
+            content: list[ToolCallContentVariant] = []
+            for change in changes:
+                old_text, new_text = normalize_edit_strings(
+                    change.old_string, change.new_string
                 )
-            ]
-        case FileEditEffectDetail(input=FileEditEffectBatchInput() as value):
-            return [
-                FileEditToolCallContent(
-                    type="diff",
-                    path=value.file_path,
-                    old_text=old_text,
-                    new_text=new_text,
+                content.append(
+                    FileEditToolCallContent(
+                        type="diff",
+                        path=value.file_path,
+                        old_text=old_text,
+                        new_text=new_text,
+                    )
                 )
-                for old_text, new_text in (
-                    normalize_edit_strings(change.old_string, change.new_string)
-                    for change in value.changes
-                )
-            ]
+            return content
         case FileWriteEffectDetail(input=FileWriteEffectInput() as value):
             return [
                 FileEditToolCallContent(
@@ -563,42 +668,49 @@ def _call_effect_content(detail: EffectDetail) -> list[ToolCallContentVariant] |
     return None
 
 
-def _effect_locations(entry: PublicEffectEntry) -> list[ToolCallLocation] | None:
+def _effect_locations(
+    entry: PublicEffectEntry, *, base_dir: Path | None = None
+) -> list[ToolCallLocation] | None:
     match entry.detail:
         case FileEditEffectDetail(input=value) if value is not None:
             output = _effect_output(entry, FileEditEffectOutput)
             path = output.file if output is not None else value.file_path
-            locations = _file_locations(path)
+            locations = _file_locations(path, base_dir=base_dir)
         case FileWriteEffectDetail(input=value) if value is not None:
             output = _effect_output(entry, FileWriteEffectOutput)
             path = output.file_path if output is not None else value.file_path
-            locations = _file_locations(path)
+            locations = _file_locations(path, base_dir=base_dir)
         case FileSearchEffectDetail():
-            locations = _file_search_locations(entry)
+            locations = _file_search_locations(entry, base_dir=base_dir)
         case FileReadEffectDetail(input=FileReadEffectInput() as value):
             output = _effect_output(entry, FileReadEffectOutput)
             if output is not None:
-                location = _read_result_location(output)
+                location = _read_result_location(output, base_dir=base_dir)
             else:
-                location = _read_call_location(value)
+                location = _read_call_location(value, base_dir=base_dir)
             locations = [location] if location is not None else None
         case WebSearchEffectDetail():
             locations = _web_search_locations(entry)
         case WebFetchEffectDetail(input=WebFetchEffectInput() as value):
             locations = _web_fetch_locations(entry, value)
         case SkillEffectDetail():
-            locations = _skill_locations(entry)
+            locations = _skill_locations(entry, base_dir=base_dir)
         case _:
             locations = None
     return locations
 
 
-def _file_search_locations(entry: PublicEffectEntry) -> list[ToolCallLocation] | None:
+def _file_search_locations(
+    entry: PublicEffectEntry, *, base_dir: Path | None = None
+) -> list[ToolCallLocation] | None:
     output = _effect_output(entry, FileSearchEffectOutput)
     if output is None:
         return None
     locations = [
-        ToolCallLocation(path=match.path, line=match.line)
+        ToolCallLocation(
+            path=_resolved_path(match.path, base_dir=base_dir) or match.path,
+            line=match.line,
+        )
         for match in output.parsed_matches
     ]
     return locations or None
@@ -639,20 +751,29 @@ def _web_fetch_locations(
     ]
 
 
-def _skill_locations(entry: PublicEffectEntry) -> list[ToolCallLocation] | None:
+def _skill_locations(
+    entry: PublicEffectEntry, *, base_dir: Path | None = None
+) -> list[ToolCallLocation] | None:
     output = _effect_output(entry, SkillEffectOutput)
     if output is None or output.skill_dir is None:
         return None
-    return _file_locations(output.skill_dir)
+    return _file_locations(output.skill_dir, base_dir=base_dir)
 
 
-def _file_locations(value: str) -> list[ToolCallLocation] | None:
-    path = _resolved_path(value)
+def _file_locations(
+    value: str, *, base_dir: Path | None = None
+) -> list[ToolCallLocation] | None:
+    path = _resolved_path(value, base_dir=base_dir)
     return [ToolCallLocation(path=path)] if path is not None else None
 
 
-def _read_call_location(value: FileReadEffectInput) -> ToolCallLocation | None:
-    path = _resolved_path(value.file_path)
+def _read_call_location(
+    value: FileReadEffectInput,
+    *,
+    base_dir: Path | None = None,
+    path_override: str | None = None,
+) -> ToolCallLocation | None:
+    path = path_override or _resolved_path(value.file_path, base_dir=base_dir)
     if path is None:
         return None
     if value.limit != FileReadEffectInput.DEFAULT_LIMIT:
@@ -667,8 +788,10 @@ def _read_call_location(value: FileReadEffectInput) -> ToolCallLocation | None:
     return ToolCallLocation(path=path, line=value.offset, field_meta={"type": "file"})
 
 
-def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation | None:
-    path = _resolved_path(value.file_path)
+def _read_result_location(
+    value: FileReadEffectOutput, *, base_dir: Path | None = None
+) -> ToolCallLocation | None:
+    path = _resolved_path(value.file_path, base_dir=base_dir)
     if path is None:
         return None
     if (
@@ -688,10 +811,13 @@ def _read_result_location(value: FileReadEffectOutput) -> ToolCallLocation | Non
     )
 
 
-def _resolved_path(value: str) -> str | None:
+def _resolved_path(value: str, *, base_dir: Path | None = None) -> str | None:
     # Tool-call paths come from model output and may be invalid for the OS.
     try:
-        return str(Path(value).resolve())
+        candidate = Path(value)
+        if not candidate.is_absolute() and base_dir is not None:
+            candidate = base_dir / candidate
+        return str(candidate.resolve())
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -713,14 +839,26 @@ def _effect_output[ModelT: BaseModel](
     return model_type.model_validate(entry.state.output)
 
 
-def _todo_items(entry: PublicEffectEntry) -> list[TodoEffectItem]:
+def _todo_items(entry: PublicEffectEntry) -> list[TodoEffectItem] | None:
+    """The session's todo list after ``entry``, or None when it does not say.
+
+    Only a todo call that ran reads or sets the list: one still running, failed
+    or skipped left it as it was.
+    """
     if not isinstance(entry.detail, TodoEffectDetail):
-        return []
+        return None
+    if not isinstance(entry.state, CompletedEffectState) or (
+        entry.state.decision == "skip"
+    ):
+        return None
     if output := _effect_output(entry, TodoEffectOutput):
         return output.todos
-    if isinstance(entry.detail.input, TodoEffectInput):
-        return entry.detail.input.todos or []
-    return []
+    # A result too large to keep comes without output; a write still stored
+    # the list it sent, a read gives nothing to show.
+    value = entry.detail.input
+    if isinstance(value, TodoEffectInput) and value.action == "write":
+        return value.todos or []
+    return None
 
 
 def _effect_status(entry: PublicEffectEntry) -> ToolCallStatus:
@@ -789,7 +927,9 @@ def _tool_meta(detail: EffectDetail) -> dict[str, JsonValue]:
     }
 
 
-def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
+def _effect_meta(
+    entry: PublicEffectEntry, *, base_dir: Path | None = None
+) -> dict[str, JsonValue]:
     meta = _tool_meta(entry.detail)
     match entry.detail:
         case ShellEffectDetail():
@@ -799,7 +939,7 @@ def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
         case FileSearchEffectDetail(input=FileSearchEffectInput() as value):
             meta.update(
                 query=value.pattern,
-                search_path=_resolved_path(value.path) or value.path,
+                search_path=_resolved_path(value.path, base_dir=base_dir) or value.path,
             )
         case WebSearchEffectDetail(input=WebSearchEffectInput() as value):
             meta["query"] = value.query
@@ -816,12 +956,13 @@ def _effect_meta(entry: PublicEffectEntry) -> dict[str, JsonValue]:
     return meta
 
 
-def _plan_update(entry: PublicEffectEntry) -> AgentPlanUpdate | None:
-    if not isinstance(entry.detail, TodoEffectDetail):
+def _plan_update(entry: PublicEffectEntry, *, plans_by_id: bool) -> _PlanUpdate | None:
+    items = _todo_items(entry)
+    if items is None:
         return None
 
     plan_entries: list[PlanEntry] = []
-    for item in _todo_items(entry):
+    for item in items:
         status = item.status.value
         if status == "cancelled":
             continue
@@ -834,11 +975,35 @@ def _plan_update(entry: PublicEffectEntry) -> AgentPlanUpdate | None:
                 priority=cast(Literal["low", "medium", "high"], item.priority.value),
             )
         )
-    return AgentPlanUpdate(
-        session_update="plan",
-        entries=plan_entries,
-        field_meta={"effect_entry_id": entry.id},
+    meta: dict[str, JsonValue] = {"effect_entry_id": entry.id}
+    if not plans_by_id:
+        return AgentPlanUpdate(
+            session_update="plan", entries=plan_entries, field_meta=meta
+        )
+    # An emptied list is an abandoned plan: removing it closes it in the client,
+    # where an empty plan would stay open. A later write reopens the same ID.
+    if not plan_entries:
+        return todo_plan_removed()
+    return AgentPlanContentUpdate(
+        session_update="plan_update",
+        plan=PlanUpdateItems(type="items", plan_id=TODO_PLAN_ID, entries=plan_entries),
+        field_meta=meta,
     )
+
+
+def todo_plan_removed() -> AgentPlanRemovedUpdate:
+    return AgentPlanRemovedUpdate(session_update="plan_removed", plan_id=TODO_PLAN_ID)
+
+
+def _checkpoint_updates(
+    entry: PublicCheckpointEntry, *, plans_by_id: bool
+) -> list[SessionUpdate]:
+    if entry.kind in _JOURNAL_ONLY_CHECKPOINT_KINDS:
+        return []
+    updates: list[SessionUpdate] = [_checkpoint_start(entry)]
+    if plans_by_id and _clears_todos(entry):
+        updates.append(todo_plan_removed())
+    return updates
 
 
 def _checkpoint_start(entry: PublicCheckpointEntry) -> ToolCallStart:
@@ -893,6 +1058,18 @@ def _text_delta(previous: str, current: str) -> str:
     if current.startswith(previous):
         return current[len(previous) :]
     return current
+
+
+def _streamed_text(entry: PublicMessageEntry) -> str:
+    return "".join(
+        block.text for block in entry.content if isinstance(block, TextContentBlock)
+    )
+
+
+def _appended_text(previous: str, current: str) -> str:
+    # The client only appends to the text it holds. A committed entry can split
+    # or join the streamed text differently, and the client already shows it.
+    return current[len(previous) :] if current.startswith(previous) else ""
 
 
 def _display_title(session: PublicSession) -> str | None:

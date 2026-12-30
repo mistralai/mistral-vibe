@@ -133,7 +133,6 @@ from vibe.core.tools.builtins.web_fetch import (
     parse_ip_literal,
     parse_web_fetch_config,
 )
-from vibe.core.tools.builtins.windows_shell import windows_redirect_writes
 from vibe.core.tools.manager import NoSuchToolError, ToolManager
 from vibe.core.tools.models import (
     ApprovedRule,
@@ -521,6 +520,8 @@ def shell_writes(
     """
     match environment:
         case "powershell":
+            from vibe.core.tools.builtins.windows_shell import windows_redirect_writes
+
             writes = windows_redirect_writes(command)
             place = _powershell_path
         case "git_bash":

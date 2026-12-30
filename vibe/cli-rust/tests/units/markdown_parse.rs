@@ -221,6 +221,44 @@ fn bare_urls_autolink_inside_paragraphs() {
 }
 
 #[test]
+fn emphasis_never_forms_inside_a_bare_url_but_still_wraps_one() {
+    let italic = |source: &str| -> (String, String) {
+        let blocks = parse(source);
+        let Block::Paragraph(inline) = &blocks[0] else {
+            panic!("expected a paragraph");
+        };
+        let italic = inline
+            .iter()
+            .filter(|sc| sc.1.add_modifier.contains(Modifier::ITALIC))
+            .map(|sc| sc.0)
+            .collect();
+        (text(inline), italic)
+    };
+    let source = "see https://example.com/hello/_somepage_/123 and https://example.com/*a*";
+    assert_eq!(italic(source), (source.to_owned(), String::new()));
+    assert_eq!(
+        italic("_a_ https://example.com/_b_ *https://example.com/c* _d_"),
+        (
+            "a https://example.com/_b_ https://example.com/c d".to_owned(),
+            "ahttps://example.com/cd".to_owned()
+        )
+    );
+    let blocks = parse("**https://example.com/a_b** too");
+    let Block::Paragraph(inline) = &blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    let linked_bold: String = inline
+        .iter()
+        .filter(|sc| {
+            sc.1.add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        })
+        .map(|sc| sc.0)
+        .collect();
+    assert_eq!(linked_bold, "https://example.com/a_b");
+}
+
+#[test]
 fn strikethrough_composes_with_emphasis() {
     let blocks = parse("~~a *b*~~");
     let Block::Paragraph(inline) = &blocks[0] else {

@@ -5,11 +5,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
 from vibe.app_server._plugins import packaged_cli_plugin_root
 
+HOOKS = packaged_cli_plugin_root() / "herdr" / "ai.mistral.vibe" / "hooks.toml"
 SCRIPT = packaged_cli_plugin_root() / "herdr" / "scripts" / "report_herdr.py"
 PANE = "w1:p2"
 SESSION = "6f1c2a9e-0b7d-4c55-9a3e-1d2f3a4b5c6d"
@@ -258,6 +260,10 @@ def test_an_unexpected_tool_name_reaches_herdr_as_no_message(
         (_main("post_agent"), {"HERDR_REPORT": "0"}),
         (_main("notification", notification_type="turn_completed"), {}),
         (_main("post_llm"), {}),
+        (_main("session_end", reason="clear"), {}),
+        (_main("session_end", reason="other"), {}),
+        (_main("session_end"), {}),
+        (_main("session_end", reason="unknown"), {}),
         ("not json", {}),
         ("[1, 2]", {}),
     ],
@@ -267,6 +273,10 @@ def test_an_unexpected_tool_name_reaches_herdr_as_no_message(
         "opted-out",
         "unwired-notification",
         "unwired-hook",
+        "session-end-clear",
+        "session-end-other",
+        "session-end-missing-reason",
+        "session-end-unknown-reason",
         "invalid-json",
         "not-an-object",
     ],
@@ -297,3 +307,19 @@ def test_a_failing_herdr_never_fails_the_hook(tmp_path: Path, herdr: Path) -> No
     # Assert
     assert code == 0
     assert len(calls) == 1
+
+
+def test_exit_hook_matches_only_exit_reason() -> None:
+    """*Prepare*: The packaged herdr plugin's ``hooks.toml``.
+    *Do*: Parse its ``hooks`` entries.
+    *Assert*: The ``session_end`` hook filters on ``match = "exit"`` so cleared
+      or replaced sessions do not spawn the reporter.
+    """
+    # Do
+    hooks = tomllib.loads(HOOKS.read_text(encoding="utf-8"))["hooks"]
+    session_end_hooks = [hook for hook in hooks if hook.get("type") == "session_end"]
+
+    # Assert
+    assert len(session_end_hooks) == 1
+    assert session_end_hooks[0].get("name") == "exit"
+    assert session_end_hooks[0].get("match") == "exit"

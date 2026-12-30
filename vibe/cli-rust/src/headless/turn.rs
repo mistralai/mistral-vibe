@@ -203,9 +203,13 @@ async fn read_reported_history(
     format: &OutputFormat,
     state: &Mutex<RunState>,
 ) -> Result<Value, String> {
-    let entries = read_history(client, session_id)
-        .await
-        .map_err(|error| format!("read session history: {error:#}"))?;
+    let entries = read_history(
+        client,
+        session_id,
+        crate::headless_history::HEADLESS_MAX_ENTRIES,
+    )
+    .await
+    .map_err(|error| format!("read session history: {error:#}"))?;
     let turn = turn_entries(&entries, turn_id);
     report_denials(state, format, turn.as_array().into_iter().flatten());
     Ok(entries)

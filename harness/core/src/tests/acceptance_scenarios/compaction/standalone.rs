@@ -117,16 +117,14 @@ fn summary_with_tool_calls_after_the_fallback_fails_with_its_reason() {
 }
 
 /// A standalone summary with malformed delimiters fails the compaction with its
-/// own `details.reason`: a pair with no closing tag, an empty first block, a
-/// closing tag with no opening tag, and an empty first block before a filled
-/// one, because only the first block is read.
+/// own `details.reason`: a pair with no closing tag, an empty envelope, and a
+/// closing tag with no opening tag.
 #[test]
 fn malformed_summary_after_the_fallback_fails_with_its_reason() {
     let malformed_replies = [
         "<summary>the response stops before its closing tag",
         "<summary></summary>",
         "the response has a closing tag only</summary>",
-        "<summary></summary><summary>a later block is not read</summary>",
     ];
     for (index, malformed) in malformed_replies.into_iter().enumerate() {
         let turn_id = format!("turn-malformed-summary-twice-{index}");

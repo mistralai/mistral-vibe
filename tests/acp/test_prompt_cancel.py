@@ -95,6 +95,30 @@ class TestPromptCancel:
         assert response.stop_reason == "cancelled"
 
     @pytest.mark.asyncio
+    async def test_answer_to_a_missing_callback_returns_cancelled(self) -> None:
+        agent, session = _make_agent(connection_closed=False)
+        _stub_callback_answer_failing_with(agent, session, ProtocolErrorCode.NOT_FOUND)
+
+        response = await agent.prompt(session.id, [])
+
+        assert response.stop_reason == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_missing_session_on_callback_answer_still_fails_the_prompt(
+        self,
+    ) -> None:
+        agent, session = _make_agent(connection_closed=False)
+        _stub_callback_answer_failing_with(
+            agent,
+            session,
+            ProtocolErrorCode.NOT_FOUND,
+            data={"harnessCode": "session_not_found"},
+        )
+
+        with pytest.raises(InternalError):
+            await agent.prompt(session.id, [])
+
+    @pytest.mark.asyncio
     async def test_other_callback_answer_failures_still_fail_the_prompt(self) -> None:
         agent, session = _make_agent(connection_closed=False)
         _stub_callback_answer_failing_with(
@@ -106,7 +130,11 @@ class TestPromptCancel:
 
 
 def _stub_callback_answer_failing_with(
-    agent: VibeAcpAgent, session: AcpSession, answer_error: ProtocolErrorCode
+    agent: VibeAcpAgent,
+    session: AcpSession,
+    answer_error: ProtocolErrorCode,
+    *,
+    data: dict[str, Any] | None = None,
 ) -> None:
     callback = PublicCallbackEntry(
         id="callback:question-1",
@@ -140,7 +168,9 @@ def _stub_callback_answer_failing_with(
     app_server.act = MagicMock(side_effect=events)
     app_server.deny_callback = AsyncMock(
         side_effect=AppServerResponseError(
-            ProtocolError(code=answer_error, message="Callback is closed: question-1")
+            ProtocolError(
+                code=answer_error, message="Callback is closed: question-1", data=data
+            )
         )
     )
     app_server.state.turns = [

@@ -121,7 +121,7 @@ class _Host:
         if self.settle_error is not None:
             raise self.settle_error
 
-    async def wait_until_clients_saw_turn_end(self) -> None:
+    async def flush_client_events(self) -> None:
         self.order.append("flush")
 
     async def running_turn_entries(self) -> list[PublicHistoryEntry]:
@@ -2131,13 +2131,23 @@ async def test_the_head_prompt_joins_a_turn_that_only_waits() -> None:
 async def test_a_prompt_queued_while_the_turn_waits_joins_it() -> None:
     """*Prepare*: A Turn whose only running tool call is ``wait``.
     *Do*: Queue B.
-    *Assert*: B is steered into that Turn.
+    *Assert*: B is steered into that Turn, and clients receive the steered
+    history entry before the queue update removes B (and B remains in the
+    public queue while that flush runs).
     """
     # Prepare
     runtime, host = _Runtime(active="turn-a"), _Host()
     queue = _queue(runtime, host)
     queue.entry_reported(_tool("call-1", "self.wait", running=True))
     await _settle(queue)
+    host.order.clear()
+    items_during_flush: list[list[str]] = []
+
+    async def recording_flush() -> None:
+        host.order.append("flush")
+        items_during_flush.append([item.id for item in queue.state.public.items])
+
+    host.flush_client_events = recording_flush  # type: ignore[method-assign]
 
     # Do
     b = await _enqueue(queue, "B")
@@ -2145,6 +2155,124 @@ async def test_a_prompt_queued_while_the_turn_waits_joins_it() -> None:
 
     # Assert
     assert runtime.steered == [("B", "turn-a", f"queue-steer:{b}")]
+    # Publish of the enqueued item precedes the wait-steer's flush then publish.
+    assert host.order == ["publish", "flush", "publish"]
+    assert items_during_flush == [[b]]
+    assert host.published[-1].items == []
+
+
+@pytest.mark.asyncio
+async def test_a_steer_still_retires_and_publishes_when_client_flush_fails() -> None:
+    """*Prepare*: B queued behind a running Turn; flushing client events fails.
+    *Do*: Steer B into the Turn.
+    *Assert*: Because the runtime already applied the steer, B is still retired
+    and the updated empty queue is published.
+    """
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    b = await _enqueue(queue, "B")
+    await _settle(queue)
+    host.order.clear()
+
+    async def failing_flush() -> None:
+        host.order.append("flush")
+        raise RuntimeError("transient read error")
+
+    host.flush_client_events = failing_flush  # type: ignore[method-assign]
+
+    assert await queue.steer(b, "turn-a") == "turn-a"
+    assert queue.state.items == ()
+    assert host.order == ["flush", "publish"]
+    assert host.published[-1].items == []
+
+
+@pytest.mark.asyncio
+async def test_a_steer_cancelled_during_flush_still_retires_and_publishes_after_flush() -> (
+    None
+):
+    """*Prepare*: B queued behind a running Turn; the client flush blocks once.
+    *Do*: Steer B and cancel the caller while the flush runs.
+    *Assert*: The caller sees cancellation, B leaves the queue, and the follow-up
+    background task flushes again before publishing the empty queue.
+    """
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    b = await _enqueue(queue, "B")
+    await _settle(queue)
+    host.order.clear()
+    flushing = asyncio.Event()
+    calls = 0
+
+    async def slow_first_flush() -> None:
+        nonlocal calls
+        calls += 1
+        host.order.append("flush")
+        if calls == 1:
+            flushing.set()
+            await asyncio.Event().wait()
+
+    host.flush_client_events = slow_first_flush  # type: ignore[method-assign]
+
+    call = asyncio.ensure_future(queue.steer(b, "turn-a"))
+    await flushing.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    await _settle(queue)
+
+    assert queue.state.items == ()
+    assert host.order == ["flush", "flush", "publish"]
+    assert host.published[-1].items == []
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_publish_after_a_cancelled_steer_flushes_first() -> None:
+    """*Prepare*: B queued behind a running Turn; B's steer is cancelled while
+    the runtime accepts it, and a concurrent publish (e.g. pause) fires before
+    the background publish completes its flush.
+    *Do*: Trigger ``pause_for_user`` as soon as the steer raises cancellation.
+    *Assert*: No queue update is published before a client flush completes.
+    """
+    runtime, host = _Runtime(active="turn-a"), _Host()
+    queue = _queue(runtime, host)
+    b = await _enqueue(queue, "B")
+    await _settle(queue)
+    host.order.clear()
+    accepting = asyncio.Event()
+    release_steer = asyncio.Event()
+    release_flush = asyncio.Event()
+    base_steer = runtime.steer_queued_turn
+
+    async def slow_steer(item: QueuedItem, *, expected_turn_id: str, key: str) -> None:
+        accepting.set()
+        await release_steer.wait()
+        await base_steer(item, expected_turn_id=expected_turn_id, key=key)
+
+    async def gated_flush() -> None:
+        host.order.append("flush")
+        await release_flush.wait()
+
+    runtime.steer_queued_turn = slow_steer  # type: ignore[method-assign]
+    host.flush_client_events = gated_flush  # type: ignore[method-assign]
+
+    call = asyncio.ensure_future(queue.steer(b, "turn-a"))
+    await accepting.wait()
+    call.cancel()
+    await asyncio.sleep(0)
+    release_steer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+    # Concurrent publish triggered while the background steer flush is still waiting.
+    queue.pause_for_user()
+    await asyncio.sleep(0)
+    assert "publish" not in host.order
+
+    release_flush.set()
+    await _settle(queue)
+    first_publish = host.order.index("publish")
+    assert host.order.index("flush") < first_publish
+    assert host.published[-1].items == []
 
 
 @pytest.mark.asyncio

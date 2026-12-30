@@ -14,6 +14,7 @@ from vibe.core.checkpoints import (
     TurnRegion,
     TurnStateError,
 )
+from vibe.core.checkpoints._events import _Edit, _TurnMark
 
 
 def _txt(text: str) -> FileState:
@@ -720,3 +721,314 @@ class TestRewindTruncation:
 
         regions = forked.view({"f": _txt("A1\n")}).regions("f")
         assert {tr.owner for tr in regions} == {AgentTurn(1), ManualEdit(1)}
+
+
+class TestFileStateInterning:
+    def test_carried_noop_turns_intern_filestate_and_preserve_semantics(self) -> None:
+        cp = Checkpointer()
+        pre_bytes = b"v0-" + b"a" * 64
+        post_bytes = b"v1-" + b"b" * 64
+
+        cp.begin_turn(1)
+        cp.record_pre_edit("f", FileState(bytes(bytearray(pre_bytes))))
+        cp.record_post_edit("f", FileState(bytes(bytearray(post_bytes))))
+        cp.seal_turn()
+
+        for turn_id in range(2, 51):
+            cp.begin_turn(turn_id)
+            cp.record_pre_edit("f", FileState(bytes(bytearray(post_bytes))))
+            cp.record_post_edit("f", FileState(bytes(bytearray(post_bytes))))
+            cp.seal_turn()
+
+        marks = [e for e in cp._events if isinstance(e, _TurnMark)]
+        edits = [e for e in cp._events if isinstance(e, _Edit)]
+        assert len(marks) == 50
+        assert len(edits) == 1
+        turn1_post = edits[0].after
+        assert all(mark.pre["f"] is turn1_post for mark in marks[1:])
+
+        retained_data_ids = {
+            id(state.data)
+            for event in cp._events
+            for state in (
+                event.pre.values()
+                if isinstance(event, _TurnMark)
+                else (event.before, event.after)
+                if isinstance(event, _Edit)
+                else ()
+            )
+            if state.data is not None
+        }
+        assert len(retained_data_ids) == 2
+        assert len(cp._states) == 2
+
+        assert cp.view().last_turn_paths() == ["f"]
+        assert cp.view().restore_plan_to_turn(1) == {"f": FileState(pre_bytes)}
+        assert cp.view().restore_plan_to_turn(50) == {"f": FileState(post_bytes)}
+
+        # Manual drift after carried no-op turns still captures a manual edit
+        # whose before state shares the interned turn-1 post FileState.
+        drifted = FileState(b"manual-drift-" + b"c" * 64)
+        cp.begin_turn(51)
+        cp.record_pre_edit("f", drifted)
+        cp.record_post_edit("f", drifted)
+        cp.seal_turn()
+
+        manual_edits = [
+            e
+            for e in cp._events
+            if isinstance(e, _Edit) and isinstance(e.owner, ManualEdit)
+        ]
+        assert len(manual_edits) == 1
+        assert manual_edits[0].before is turn1_post
+        assert manual_edits[0].after is cp._states[drifted]
+        assert [tr.owner for tr in cp.view({"f": drifted}).regions("f")] == [
+            AgentTurn(1),
+            ManualEdit(1),
+        ]
+
+    def test_drop_turns_prefix_before_and_atomic_prune_intern_table(self) -> None:
+        cp = Checkpointer()
+        _turn(cp, 1, "f", "v0-data\n", "v1-data\n")
+        _turn(cp, 2, "f", "v1-data\n", "v2-data\n")
+        assert set(cp._states) == {
+            _txt("v0-data\n"),
+            _txt("v1-data\n"),
+            _txt("v2-data\n"),
+        }
+
+        forked = cp.prefix_before(2)
+        assert set(forked._states) == {_txt("v0-data\n"), _txt("v1-data\n")}
+        assert _txt("v2-data\n") not in forked._states
+
+        copied = cp.sealed_copy()
+        assert set(copied._states) == set(cp._states)
+        assert copied._states[_txt("v1-data\n")] is cp._states[_txt("v1-data\n")]
+
+        with pytest.raises(RuntimeError), cp.atomic():
+            cp.reconcile("f", _txt("v3-rolled-back\n"))
+            assert _txt("v3-rolled-back\n") in cp._states
+            raise RuntimeError("disk write failed")
+        assert _txt("v3-rolled-back\n") not in cp._states
+        assert set(cp._states) == {
+            _txt("v0-data\n"),
+            _txt("v1-data\n"),
+            _txt("v2-data\n"),
+        }
+
+        cp.drop_turns_from(2)
+        assert set(cp._states) == {_txt("v0-data\n"), _txt("v1-data\n")}
+        assert _txt("v2-data\n") not in cp._states
+
+        cp.clear()
+        assert cp._states == {}
+
+    def test_open_turn_staging_and_view_do_not_pin_states(self) -> None:
+        cp = Checkpointer()
+        cp.begin_turn(1)
+        cp.record_pre_edit("f", _txt("provisional-pre\n"))
+        cp.replace_open_pre_edit("f", _txt("refined-pre\n"))
+        cp.record_post_edit("f", _txt("provisional-post\n"))
+        assert cp.view({"f": _txt("live-disk\n")}).content("f") == _txt("live-disk\n")
+        assert cp._states == {}
+
+        cp.seal_turn()
+        assert set(cp._states) == {_txt("refined-pre\n"), _txt("provisional-post\n")}
+
+
+class TestLazyDiffMemo:
+    def test_unreviewed_turns_and_restore_plan_do_zero_diffs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import vibe.core.checkpoints.history as history_mod
+
+        calls = 0
+        real_sm = history_mod.SequenceMatcher
+
+        def counting_sm(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_sm(*args, **kwargs)
+
+        monkeypatch.setattr(history_mod, "SequenceMatcher", counting_sm)
+
+        cp = Checkpointer()
+        lines = [f"line_{i}\n" for i in range(40)]
+        cur = "".join(lines)
+        for turn_id in range(1, 21):
+            pre = cur
+            if turn_id == 10:
+                lines[0] = "manual_edit\n"
+                pre = "".join(lines)
+            lines[turn_id] = f"turn_{turn_id}\n"
+            cur = "".join(lines)
+            _turn(cp, turn_id, "f", pre, cur)
+
+        _turn(cp, 21, "f", cur, cur)
+        cp.reconcile("f", _txt(cur))
+        assert cp.view().restore_plan_to_turn(1) == {
+            "f": _txt("".join(f"line_{i}\n" for i in range(40)))
+        }
+        assert cp.prefix_before(10).view().has_turn(9)
+        assert cp.sealed_copy().view().has_turn(20)
+        assert calls == 0
+
+        # Open-turn content read does zero diffs; first regions() diffs each edit once.
+        live_lines = list(lines)
+        live_lines[35] = "provisional_edit\n"
+        live = "".join(live_lines)
+        cp.begin_turn(22)
+        cp.record_pre_edit("f", _txt(cur))
+        assert cp.view({"f": _txt(live)}).content("f") == _txt(live)
+        assert calls == 0
+
+        assert len(cp.view({"f": _txt(live)}).regions("f")) == 22
+        assert calls == 22
+
+        cp.record_post_edit("f", _txt(live))
+        cp.seal_turn()
+        assert calls == 22
+
+        regions = cp.view({"f": _txt(live)}).regions("f")
+        assert len(regions) == 22
+        assert calls == 23
+        assert cp.view({"f": _txt(live)}).regions("f") == regions
+        assert calls == 23
+
+    def test_repeated_review_reads_across_turns_diff_each_edit_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import vibe.core.checkpoints.history as history_mod
+
+        calls = 0
+        real_sm = history_mod.SequenceMatcher
+
+        def counting_sm(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_sm(*args, **kwargs)
+
+        monkeypatch.setattr(history_mod, "SequenceMatcher", counting_sm)
+
+        cp = Checkpointer()
+        lines = [f"line_{i}\n" for i in range(40)]
+        cur = "".join(lines)
+        for turn_id in range(1, 21):
+            pre = cur
+            lines[turn_id] = f"turn_{turn_id}\n"
+            cur = "".join(lines)
+            _turn(cp, turn_id, "f", pre, cur)
+            cp.reconcile("f", _txt(cur))
+            cp.view({"f": _txt(cur)}).regions("f")
+
+        assert calls == 20
+
+    def test_lazy_deps_and_compute_deps_match_eager_across_reverts_and_forks(
+        self,
+    ) -> None:
+        cp_lazy = Checkpointer()
+        cp_eager = Checkpointer()
+
+        def step(turn_id: int, pre: str, post: str) -> None:
+            for cp in (cp_lazy, cp_eager):
+                _turn(cp, turn_id, "f", pre, post)
+            cp_eager.view().regions("f")
+
+        step(1, "a\nb\nc\n", "A\nb\nc\n")
+        step(2, "A\nb\nc\n", "A\nB\nc\n")
+        step(3, "A\nB\nc\n", "A\nB2\nc\n")
+        assert cp_lazy.view().regions("f") == cp_eager.view().regions("f")
+
+        for cp in (cp_lazy, cp_eager):
+            cp.decide_scope("f", AgentTurn(1), Decision.REVERT)
+        step(4, "a\nB2\nc\n", "A2\nB2\nC\n")
+        step(5, "A2\nB2\nC\n", "A2\nB2\nC2\n")
+
+        with pytest.raises(RuntimeError), cp_lazy.atomic():
+            cp_lazy.decide_scope("f", AgentTurn(2), Decision.KEEP)
+            raise RuntimeError("boom")
+
+        assert cp_lazy.view().regions("f") == cp_eager.view().regions("f")
+        assert cp_lazy.view().content("f") == cp_eager.view().content("f")
+        assert cp_lazy.prefix_before(4).view().regions("f") == cp_eager.prefix_before(
+            4
+        ).view().regions("f")
+        assert cp_lazy.view().compute_deps(
+            "f", _txt("A2\nB2\nC2\n"), _txt("A2\nB3\nC2\n")
+        ) == cp_eager.view().compute_deps(
+            "f", _txt("A2\nB2\nC2\n"), _txt("A2\nB3\nC2\n")
+        )
+
+    def test_batch_revert_coalesces_recompute_applied(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import vibe.core.checkpoints.history as history_mod
+
+        recomputes = 0
+        orig = history_mod._recompute_applied
+
+        def counting(*args, **kwargs):
+            nonlocal recomputes
+            recomputes += 1
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(history_mod, "_recompute_applied", counting)
+
+        base = [f"line_{i}\n" for i in range(120)]
+        t1 = list(base)
+        for i in range(0, 120, 3):
+            t1[i] = f"t1_{i}\n"
+        cp = Checkpointer()
+        _turn(cp, 1, "f", "".join(base), "".join(t1))
+        cp.decide_scope("f", AgentTurn(1), Decision.REVERT)
+        t2 = list(base)
+        t2[0] = "t2_0\n"
+        _turn(cp, 2, "f", "".join(base), "".join(t2))
+        t2_regs = [r for r in cp.view().regions("f") if r.owner == AgentTurn(2)]
+        assert len(t2_regs) == 1 and t2_regs[0].depends_on == ()
+        assert recomputes == 1
+
+    @pytest.mark.parametrize(
+        ("pre", "post"),
+        [
+            (FileState(b"a\r\nb\r\n"), FileState(b"a\nb\n")),
+            (FileState(b"a\r\nb\r\n"), FileState(b"A\nb\n")),
+            (FileState(b"a\nb\n"), FileState(b"A\r\nb\r\n")),
+            (FileState(b"\xef\xbb\xbfa\nb\n"), FileState(b"A\nb\n")),
+            (FileState("a\nb\n".encode("utf-16")), FileState(b"A\nb\n")),
+            (FileState("a_\xe9\n".encode("cp1252")), FileState("A_\xe9\n".encode())),
+            (FileState(b"a\rb\r"), FileState(b"A\rb\r")),
+            (FileState(b"a\r\nb\nc\r\n"), FileState(b"A\r\nb\nc\r\n")),
+            (FileState(b"solo"), FileState(b"a\r\nb\r\n")),
+            (FileState(b"a\r\nb\r\n"), FileState(b"solo")),
+            (FileState.absent(), FileState(b"")),
+            (FileState(b""), FileState.absent()),
+            (FileState(b"\x00bin"), FileState(b"text\n")),
+            (FileState(b"text\n"), FileState(b"\x00bin")),
+        ],
+    )
+    def test_fast_path_projection_matches_reconstruct(
+        self, pre: FileState, post: FileState
+    ) -> None:
+        cp = Checkpointer()
+        cp.begin_turn(1)
+        cp.record_pre_edit("f", pre)
+        cp.record_post_edit("f", post)
+        cp.seal_turn()
+        history = cp.view()
+        assert history.project("f", only_kept=False) == history._reconstruct(
+            "f", history._applied("f", only_kept=False)
+        )
+
+    def test_fast_path_projection_handles_non_contiguous_replaced_pre(self) -> None:
+        cp = Checkpointer()
+        _turn(cp, 1, "f", "a\nb\nc\n", "A\nb\nc\n")
+        cp.begin_turn(2)
+        cp.record_pre_edit("f", _txt("A\nb\nc\n"))
+        cp.replace_open_pre_edit("f", _txt("X\nb\nc\n"))
+        cp.record_post_edit("f", _txt("X\nb\nC\n"))
+        cp.seal_turn()
+        history = cp.view()
+        assert history.project("f", only_kept=False) == history._reconstruct(
+            "f", history._applied("f", only_kept=False)
+        )

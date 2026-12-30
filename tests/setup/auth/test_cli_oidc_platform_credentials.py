@@ -111,7 +111,7 @@ async def test_principal_survives_token_rotation_but_not_a_user_change(tokens):
         "https://api.ap.mistral.ai/v1",
         "https://api.acme.mistral.ai/v1",
         "https://api.custom.example/v1",
-        "https://api.eu.globalaegis.net/v1",
+        "https://api.eu.acme.example/v1",
         "http://api.eu.mistral.ai/v1",
         "https://api.eu.mistral.ai:8443/v1",
         "http://api.us.mistral.ai/v1",
@@ -173,7 +173,7 @@ def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monke
         "https://api.ap.mistral.ai/v1",
         "https://api.acme.mistral.ai/v1",
         "https://api.custom.example/v1",
-        "https://api.eu.globalaegis.net/v1",
+        "https://api.eu.acme.example/v1",
         "ws://api.eu.mistral.ai/v1/realtime",
         "ws://api.us.mistral.ai/v1/realtime",
         "https://user:pass@api.eu.mistral.ai/v1",
@@ -195,19 +195,22 @@ def test_destination_allowed_handles_regional_hosts_and_audience_overrides(monke
     assert destination_allowed(custom_config, "https://chat.mistral.ai/api") is False
     assert destination_allowed(custom_config, "https://console.mistral.ai/api") is False
 
-    # Staging issuer allows staging EU origin and rejects staging US and prod regional origins.
-    monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE")
-    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.globalaegis.net")
-    staging_config = OidcConfig.from_env()
-    assert (
-        destination_allowed(staging_config, "https://api.eu.globalaegis.net/v1") is True
+    # An issuer with no built-in registration allows the origins configured for
+    # it, and neither unconfigured regional origins nor prod ones.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", "https://auth.acme.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "acme-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.acme.example")
+    monkeypatch.setenv("VIBE_CLI_OIDC_WEB_ORIGINS", "https://chat.acme.example")
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.acme.example"
     )
-    assert (
-        destination_allowed(staging_config, "https://api.us.globalaegis.net/v1")
-        is False
-    )
-    assert destination_allowed(staging_config, "https://api.eu.mistral.ai/v1") is False
-    assert destination_allowed(staging_config, "https://api.us.mistral.ai/v1") is False
+    acme_config = OidcConfig.from_env()
+    assert destination_allowed(acme_config, "https://api.acme.example/v1") is True
+    assert destination_allowed(acme_config, "https://api.eu.acme.example/v1") is True
+    assert destination_allowed(acme_config, "https://chat.acme.example/api") is True
+    assert destination_allowed(acme_config, "https://api.us.acme.example/v1") is False
+    assert destination_allowed(acme_config, "https://api.eu.mistral.ai/v1") is False
+    assert destination_allowed(acme_config, "https://api.us.mistral.ai/v1") is False
 
 
 @pytest.mark.asyncio
@@ -1456,3 +1459,90 @@ async def test_tenant_switch_during_discovery_returns_transient_instead_of_reaut
         stored_tokens=lambda: current[0],
     )
     assert await provider.resolve(API) == PlatformCredentialRequired(reason="transient")
+
+
+@pytest.mark.asyncio
+async def test_custom_issuer_id_token_attaches_only_to_configured_origins(
+    monkeypatch, tokens
+):
+    import respx
+
+    from vibe.core.platform_auth import (
+        MistralPlatformHTTPClient,
+        PlatformCredentialUnavailable,
+        is_mistral_platform_host,
+    )
+
+    issuer = "https://auth.acme.example/realms/mistral"
+    audience = "https://api.acme.example"
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", issuer)
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", "vibe-cli")
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", audience)
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_WEB_ORIGINS",
+        "https://chat.acme.example, https://console.acme.example:8443",
+    )
+    monkeypatch.setenv(
+        "VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", "https://api.eu.acme.example"
+    )
+    monkeypatch.setenv("VIBE_CLI_OIDC_ORGANIZATION_ID", "acme-org")
+
+    custom_tokens = tokens.model_copy(
+        update={
+            "issuer": issuer,
+            "client_id": "vibe-cli",
+            "audience": audience,
+            "access_token": SecretStr("acme-access-unused"),
+            "id_token": SecretStr("acme-id-token-1"),
+        }
+    )
+    provider, _ = _provider(custom_tokens)
+
+    assert is_mistral_platform_host("https://chat.acme.example/api") is True
+    assert is_mistral_platform_host("https://api.eu.acme.example/v1") is True
+    assert is_mistral_platform_host("https://auth.acme.example/api") is False
+
+    with respx.mock(assert_all_called=False) as router:
+        chat_route = router.get("https://chat.acme.example/api/ping").respond(200)
+        regional_route = router.get("https://api.eu.acme.example/v1/ping").respond(200)
+        issuer_route = router.get("https://auth.acme.example/api/ping").respond(200)
+
+        for base_url, route in (
+            ("https://chat.acme.example/api", chat_route),
+            ("https://api.eu.acme.example/v1", regional_route),
+        ):
+            async with MistralPlatformHTTPClient(
+                base_url=base_url, credentials=provider
+            ) as client:
+                resp = await client.get("/ping")
+                assert resp.status_code == 200
+            assert route.called
+            assert route.calls.last.request.headers["Authorization"] == (
+                "Bearer acme-id-token-1"
+            )
+            assert (
+                route.calls.last.request.headers["x-external-organization-id"]
+                == "acme-org"
+            )
+
+        async with MistralPlatformHTTPClient(
+            base_url="https://auth.acme.example/api", credentials=provider
+        ) as client:
+            with pytest.raises(PlatformCredentialUnavailable) as exc_info:
+                await client.get("/ping")
+            assert exc_info.value.required == PlatformCredentialRequired(
+                reason="invalid"
+            )
+        assert not issuer_route.called
+
+    # Empty audience without configured origins rejects every destination with no HTTP.
+    monkeypatch.delenv("VIBE_CLI_OIDC_AUDIENCE", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_WEB_ORIGINS", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS", raising=False)
+    monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
+    with respx.mock(assert_all_mocked=True) as router:
+        result = await provider.resolve(
+            PlatformCredentialTarget(base_url="https://auth.acme.example/api")
+        )
+        assert result == PlatformCredentialRequired(reason="invalid")
+        assert len(router.calls) == 0

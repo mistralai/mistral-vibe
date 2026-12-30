@@ -4,7 +4,6 @@ import asyncio
 import os
 import threading
 
-import httpx2
 from pydantic import BaseModel
 
 from vibe.core.utils.concurrency import run_sync
@@ -21,7 +20,7 @@ from vibe.setup.auth._oidc_service import (
     _id_token_is_fresh,
     _id_token_revision,
 )
-from vibe.setup.auth._oidc_tenant import is_transient_oidc_error
+from vibe.setup.auth._oidc_tenant import _audience_base_url, is_transient_oidc_error
 from vibe.utils.http import VibeAsyncHTTPClient, build_ssl_context
 
 _WORKSPACE_PAGE_SIZE = 100
@@ -86,14 +85,10 @@ def _stored_tenant(tokens: OidcTokens, selection: str) -> OidcTenant | None:
 
 
 async def oidc_headers(url: str) -> dict[str, str]:
+    from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
+
     config = _runtime_oidc_config()
-    destination = httpx2.URL(url)
-    audience = httpx2.URL(config.audience)
-    origins = {(audience.scheme, audience.host, audience.port)}
-    for origin in map(httpx2.URL, config.web_origins):
-        origins.add((origin.scheme, origin.host, origin.port))
-    scheme = {"wss": "https", "ws": "http"}.get(destination.scheme, destination.scheme)
-    if (scheme, destination.host, destination.port) not in origins:
+    if not destination_allowed(config, url):
         raise OidcError(
             "OIDC destination does not match the configured issuer/audience"
         )
@@ -192,6 +187,7 @@ def _tenant_header_values(tenant: OidcTenant) -> dict[str, str]:
 async def _discover_workspace(
     config: OidcConfig, token: str, selected_id: str
 ) -> _Workspace:
+    base_url = _audience_base_url(config.audience, action="workspace discovery")
     # Producer: dashboard/users/public/routes.py:list_workspaces populates
     # organization_id from each workspace's organization. The list is ordered.
     async with VibeAsyncHTTPClient(
@@ -200,7 +196,7 @@ async def _discover_workspace(
         offset = 0
         while True:
             response = await client.get(
-                f"{config.audience.rstrip('/')}/v1/users/me/workspaces",
+                f"{base_url}/v1/users/me/workspaces",
                 params={"limit": _WORKSPACE_PAGE_SIZE, "offset": offset},
                 headers={"Authorization": f"Bearer {token}"},
             )

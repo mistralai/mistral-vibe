@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from vibe.acp.exceptions import (
     COMPACTION_FAILED,
     CONFIGURATION_ERROR,
@@ -151,18 +153,32 @@ def test_context_too_long_points_to_commands_acp_has() -> None:
     assert "new session" in str(error)
 
 
-def test_context_too_long_after_compaction_keeps_its_code_and_message() -> None:
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        (
+            "after_compaction",
+            "The provider refused the request as too long even after compaction. "
+            "Check the model's context window.",
+        ),
+        (
+            "minimal_summary_request",
+            "The provider refused the compaction request as too long even at its "
+            "smallest size. Check the model's context window.",
+        ),
+    ],
+    ids=["after_compaction", "minimal_summary_request"],
+)
+def test_context_too_long_compacting_could_not_fix_keeps_its_code_and_message(
+    reason: str, message: str
+) -> None:
     # The harness names no provider or model when compacting could not help.
-    message = (
-        "The provider refused the request as too long even after compaction. "
-        "Check the model's context window."
-    )
     error = from_public_error(
         PublicError(
             code=TurnErrorCode.CONTEXT_TOO_LONG,
             message=message,
             details={
-                "reason": "after_compaction",
+                "reason": reason,
                 "provider_message": "Prompt contains 140000 tokens, too large",
                 "provider_details": {},
             },
@@ -172,7 +188,7 @@ def test_context_too_long_after_compaction_keeps_its_code_and_message() -> None:
     assert isinstance(error, ContextTooLongError)
     assert error.code == CONTEXT_TOO_LONG
     assert str(error) == message
-    assert error.data == {"reason": "after_compaction"}
+    assert error.data == {"reason": reason}
 
 
 def test_context_too_long_without_details_maps_to_context_too_long() -> None:
@@ -277,3 +293,14 @@ def test_unauthenticated_for_provider_wording() -> None:
     assert str(UnauthenticatedError.for_provider("custom")) == (
         "Missing API key for custom provider."
     )
+
+
+def test_app_server_unauthorized_maps_to_unauthenticated() -> None:
+    message = "Your Mistral sign-in was rejected. Sign in again."
+    error = from_app_server_error(
+        ProtocolError(code=ProtocolErrorCode.UNAUTHORIZED, message=message)
+    )
+
+    assert isinstance(error, UnauthenticatedError)
+    assert error.code == UNAUTHENTICATED
+    assert str(error) == message

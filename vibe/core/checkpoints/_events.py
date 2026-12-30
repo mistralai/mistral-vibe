@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
-from vibe.core.checkpoints.models import FileState, Owner, RegionId
+from vibe.core.checkpoints.models import (
+    FileState,
+    OpaqueChange,
+    Owner,
+    Region,
+    RegionId,
+)
 
 
 @dataclass(slots=True)
@@ -18,8 +25,12 @@ class _TurnMark:
 
 @dataclass(slots=True)
 class _Edit:
-    """One file's ``before -> after`` change with its ``owner``. ``deps`` maps each
-    hunk ordinal to the earlier hunks it was built on, fixed at append time.
+    """One file's ``before -> after`` change with its ``owner``.
+
+    ``changes``, ``deps`` and ``chain_style`` are pure functions of this edit's
+    immutable ``before``/``after`` and its log prefix, computed lazily on first
+    read and memoized on the edit object so later ``History`` views never
+    re-diff or re-scan it.
     """
 
     seq: int
@@ -27,7 +38,15 @@ class _Edit:
     path: str
     before: FileState
     after: FileState
-    deps: dict[int, tuple[RegionId, ...]]
+    deps: dict[int, tuple[RegionId, ...]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    changes: tuple[tuple[int, Region | OpaqueChange], ...] | None = field(
+        default=None, compare=False, repr=False
+    )
+    chain_style: str | Literal[False] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(slots=True)

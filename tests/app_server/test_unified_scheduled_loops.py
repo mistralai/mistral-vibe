@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -358,6 +359,86 @@ async def test_running_an_unknown_loop_is_refused(tmp_path: Path) -> None:
         await loops.run_now("missing")
     assert str(caught.value) == "No scheduled loop with id `missing`."
     assert await loops.list() == [created]
+
+
+def test_a_paused_next_run_is_a_time_windows_can_convert_to_local() -> None:
+    """*Prepare*: The next run a paused loop stores, which an older build lists
+    as a local time since it does not know `paused`.
+    *Do*: Compare it with the last instant Windows' localtime accepts.
+    *Assert*: It is 2999-01-01 UTC and stays within that limit in any timezone.
+    """
+    # Prepare
+    windows_last_local_time = 32_535_215_999.0  # 3000-12-31 23:59:59 UTC
+    widest_utc_offset = 14 * 3600.0
+
+    # Do
+    paused_until = datetime.fromtimestamp(scheduled_loops_module.PAUSED_UNTIL, UTC)
+
+    # Assert
+    assert paused_until == datetime(2999, 1, 1, tzinfo=UTC)
+    assert (
+        scheduled_loops_module.PAUSED_UNTIL + widest_utc_offset
+        <= windows_last_local_time
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_paused_loop_never_comes_due_and_stays_paused_on_restore(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A persistent store with one due loop, paused.
+    *Do*: Look for a due loop, run it, change its schedule, then restore.
+    *Assert*: It is never due, run is refused, the edit and the restore keep it
+    paused.
+    """
+    # Prepare
+    path = tmp_path / "scheduled-loops.json"
+    loops = UnifiedScheduledLoops(path, persistent=lambda: True)
+    created = await loops.create("10m", "check the build")
+    paused = await loops.set_paused(created.id, True)
+
+    # Do
+    due = await loops.due(now=created.next_fire_at + 86_400.0)
+    with pytest.raises(LoopError) as caught:
+        await loops.run_now(created.id)
+    edited = await loops.update(
+        created.id, schedule=ScheduledLoopSchedule(interval_seconds=60, cron=None)
+    )
+    restored = UnifiedScheduledLoops(path, persistent=lambda: True)
+    await restored.restore()
+
+    # Assert
+    assert paused.paused
+    assert due is None
+    assert str(caught.value) == "Resume the loop to run it."
+    assert edited.paused
+    assert edited.interval_seconds == 60
+    assert await restored.list() == [edited]
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_loop_schedules_its_next_run_from_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A paused 10m loop.
+    *Do*: Resume it at t=5000.
+    *Assert*: It is no longer paused and runs 10m later, not at its old time.
+    """
+    # Prepare
+    loops = UnifiedScheduledLoops(
+        tmp_path / "scheduled-loops.json", persistent=lambda: False
+    )
+    created = await loops.create("10m", "check the build")
+    await loops.set_paused(created.id, True)
+    monkeypatch.setattr(scheduled_loops_module.time, "time", lambda: 5_000.0)
+
+    # Do
+    resumed = await loops.set_paused(created.id, False)
+
+    # Assert
+    assert not resumed.paused
+    assert resumed.next_fire_at == 5_600.0
+    assert await loops.due(now=5_600.0) == resumed
 
 
 def test_a_missing_loop_store_loads_as_none(tmp_path: Path) -> None:

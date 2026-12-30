@@ -5,12 +5,12 @@
 use serde_json::Value;
 use serde_json::json;
 
+use crate::core::Checkpoint;
 use crate::core::HarnessApplyResult;
 use crate::core::HarnessConfig;
 use crate::core::HarnessInput;
 use crate::core::HarnessSession;
 use crate::core::HookPoint;
-use crate::core::decode_checkpoint;
 
 mod acceptance_scenarios;
 mod background_processes;
@@ -290,7 +290,7 @@ fn restore_preserves_a_pending_tool_continuation_and_restarts_step_delivery() {
     let original_inspection = inspection_value(&original);
     let checkpoint = original.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
 
     // Do
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
@@ -356,7 +356,7 @@ fn restore_regenerates_model_input_from_the_current_configuration() {
     let action_id = dispatched_action_id(&started).to_string();
     let checkpoint = original.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut current_config = config();
     current_config.system_instructions = "current restore instructions".to_string();
 
@@ -437,7 +437,7 @@ fn pending_notification_survives_restore_and_enters_next_model_input() {
     );
     let checkpoint = original.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let completed = completion(
         &action_id,
@@ -593,7 +593,7 @@ fn restore_preserves_semantic_continuation_but_resets_disposable_step_state() {
     let hook_action_id = dispatched_action_id(&hook_pending).to_string();
     let checkpoint = original.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
 
     // Do

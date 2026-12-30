@@ -4,6 +4,8 @@ use serde::Serialize;
 use serde::Serializer;
 use serde_json::Value;
 
+use crate::core::wire::message::UnknownFields;
+
 use crate::core::wire::content::ContentBlock;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -177,4 +179,12 @@ mod tests {
             Value::Null
         );
     }
+}
+
+/// Fields a newer build wrote on a tool result object and on its protocol error, kept
+/// beside the result (ADR 0044).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ToolResultUnknown {
+    pub(crate) result: UnknownFields,
+    pub(crate) error: UnknownFields,
 }

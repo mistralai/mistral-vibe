@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::config::ImageDeliveryMode;
+use crate::core::features::compaction::context::truncate_middle_to_tokens;
 use crate::core::features::compaction::overflow::EstimateCorrection;
 use crate::core::prompt::PromptSettings;
 use crate::core::wire::message::{AssistantPart, AssistantSemanticPart, ToolArguments};
@@ -28,9 +29,11 @@ fn reply(text: &str, calls: &[(&str, &str)]) -> StoredMessage {
     let mut parts = vec![AssistantPart::Content(ContentBlock::text(text))];
     parts.extend(calls.iter().map(|(id, name)| {
         AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+            unknown: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             arguments: ToolArguments::Json {
+                unknown: Default::default(),
                 raw: "{}".to_string(),
                 value: serde_json::json!({}),
             },
@@ -110,6 +113,61 @@ fn estimate(projection: &CompactionProjection) -> u64 {
 /// computes it.
 fn refit_limit(projection: &CompactionProjection) -> u64 {
     EstimateCorrection::refit_limit(estimate(projection))
+}
+
+fn image(data: &str) -> ContentBlock {
+    serde_json::from_value(serde_json::json!({
+        "type": "image",
+        "data": data,
+        "mimeType": "image/png",
+    }))
+    .expect("the image decodes")
+}
+
+fn image_data(messages: &[StoredMessage]) -> std::collections::BTreeSet<String> {
+    fn collect(value: &serde_json::Value, images: &mut std::collections::BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                if object.get("type") == Some(&serde_json::json!("image"))
+                    && let Some(data) = object.get("data").and_then(|data| data.as_str())
+                {
+                    images.insert(data.to_string());
+                }
+                for value in object.values() {
+                    collect(value, images);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    collect(value, images);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut images = std::collections::BTreeSet::new();
+    collect(&serde_json::to_value(messages).unwrap(), &mut images);
+    images
+}
+
+fn omit_from_both(
+    projection: &CompactionProjection,
+    conversation: &[StoredMessage],
+    keep_latest: usize,
+    omittable: impl Fn(usize, &StoredMessage) -> bool,
+) -> (CompactionProjection, Vec<StoredMessage>) {
+    let older = OlderImages::choose(conversation, keep_latest, omittable);
+    let mut next_conversation = conversation.to_vec();
+    older.apply(&mut next_conversation);
+    let next_projection = match projection
+        .without_older_images(&older, conversation, &[], budget(None), &prompts())
+        .expect("the projection refits")
+    {
+        CompactionImageOmission::Refitted { projection, .. } => projection,
+        CompactionImageOmission::Unchanged => projection.clone(),
+        CompactionImageOmission::TooLarge => panic!("the projection fits without a size limit"),
+    };
+    (next_projection, next_conversation)
 }
 
 #[test]
@@ -262,6 +320,7 @@ fn a_cut_off_summary_is_asked_for_again_with_the_instruction() {
         assert_eq!(
             retry.phase(),
             &CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
                 attempt: 1,
                 partial: partial("partial"),
             }
@@ -281,6 +340,7 @@ fn an_empty_cut_off_text_is_no_partial() {
     assert_eq!(
         retry.phase(),
         &CompactionPhase::CutOffRetry {
+            unknown: Default::default(),
             attempt: 1,
             partial: None,
         }
@@ -447,6 +507,7 @@ fn restore_renders_the_phase_and_rejects_an_impossible_attempt() {
         restore(
             2,
             CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
                 attempt: 1,
                 partial: None,
             },
@@ -463,6 +524,7 @@ fn restore_renders_the_phase_and_rejects_an_impossible_attempt() {
         restore(
             1,
             CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
                 attempt: 2,
                 partial: None,
             },
@@ -474,6 +536,7 @@ fn restore_renders_the_phase_and_rejects_an_impossible_attempt() {
         restore(
             0,
             CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
                 attempt: 1,
                 partial: None,
             },
@@ -514,6 +577,240 @@ fn restore_refits_under_the_recorded_refit_limit() {
         .unwrap(),
     );
     assert_eq!(restored, refit);
+}
+
+/// *Prepare*: An in-context compaction, carrying a checkpoint field this version does not
+/// know, whose history holds two images in an earlier user message.
+/// *Do*: Drop its older images, keeping the newest one; then again on a projection without
+/// images.
+/// *Assert*: The oldest image becomes a note in what the summary covers and in the request
+/// it sends; the phase, attempt and unknown checkpoint fields stay. Without images there is
+/// nothing to replace.
+#[test]
+fn a_compaction_drops_its_older_images_and_refits_its_request() {
+    // Prepare
+    let image = serde_json::from_value::<ContentBlock>(serde_json::json!({
+        "type": "image",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+        "mimeType": "image/png",
+    }))
+    .expect("the image decodes");
+    let conversation = [
+        system(),
+        StoredMessage::visible(Message::user(vec![
+            ContentBlock::text("Compare these"),
+            image.clone(),
+            image.clone(),
+        ])),
+        reply("They differ.", &[]),
+    ];
+    let projection = initial(&conversation, None)
+        .with_unknown([("from_a_newer_harness".to_string(), serde_json::json!(true))].into());
+    let older = OlderImages::choose(&conversation, 1, |_, message| {
+        !message.is_generated_system()
+    });
+
+    // Do
+    let CompactionImageOmission::Refitted {
+        projection: dropped,
+        omitted,
+    } = projection
+        .without_older_images(&older, &conversation, &[], budget(None), &prompts())
+        .expect("the projection refits")
+    else {
+        panic!("an image was replaced");
+    };
+    let unchanged = in_context()
+        .without_older_images(&older, &conversation, &[], budget(None), &prompts())
+        .expect("the projection refits");
+
+    // Assert
+    assert_eq!(omitted, 1);
+    let Message::User { content, .. } = &dropped.messages()[1].message else {
+        panic!("the first message after the system prompt is the user's");
+    };
+    assert!(matches!(
+        content[1].block(),
+        rmcp::model::ContentBlock::Text(_)
+    ));
+    assert_eq!(content[2], image);
+    assert_eq!(dropped.model_messages(), dropped.messages());
+    assert_eq!(dropped.phase(), projection.phase());
+    assert_eq!(dropped.attempt(), projection.attempt());
+    assert_eq!(dropped.unknown(), projection.unknown());
+    assert!(matches!(unchanged, CompactionImageOmission::Unchanged));
+}
+
+/// *Prepare*: A current, unfitted checkpoint projection whose generated system, reply and prompt
+/// are followed by two omission rungs.
+/// *Do*: Derive its restore alignment and omit the older, then the remaining, image from history
+/// and the projection.
+/// *Assert*: Every restore keeps the positional Core path, and both copies retain exactly the
+/// same image after each rung.
+#[test]
+fn a_normal_checkpoint_keeps_positional_coverage_across_omission_rungs() {
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+    const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let conversation = vec![
+        system(),
+        StoredMessage::visible(Message::user(vec![ContentBlock::text("old"), image(RED)])),
+        reply("old answer", &[]),
+        StoredMessage::visible(Message::user(vec![ContentBlock::text("new"), image(BLUE)])),
+        reply("new answer", &[]),
+    ];
+    let projection = initial(&conversation, None);
+    assert_eq!(
+        CompactionProjection::restored_conversation_indices(projection.messages(), &conversation),
+        None,
+        "a normal checkpoint must not enter legacy content alignment"
+    );
+
+    let (projection, conversation) = omit_from_both(&projection, &conversation, 1, |_, message| {
+        !message.is_generated_system()
+    });
+    let expected = [BLUE.to_string()].into();
+    assert_eq!(image_data(&conversation), expected);
+    assert_eq!(image_data(projection.messages()), expected);
+    assert_eq!(
+        CompactionProjection::restored_conversation_indices(projection.messages(), &conversation),
+        None,
+        "an omitted normal checkpoint still has positional coverage"
+    );
+
+    let (projection, conversation) = omit_from_both(&projection, &conversation, 0, |_, message| {
+        !message.is_generated_system()
+    });
+    assert!(image_data(&conversation).is_empty());
+    assert!(image_data(projection.messages()).is_empty());
+    assert_eq!(
+        CompactionProjection::restored_conversation_indices(projection.messages(), &conversation),
+        None
+    );
+}
+
+/// *Prepare*: A legacy removal-fitted request whose latest sent user was cut by the old fitter,
+/// shifting a later tool result that holds the newest image.
+/// *Do*: Restore its canonical alignment and omit the older image while keeping the newest.
+/// *Assert*: The truncated user maps to its original canonical position and the shifted tool
+/// result keeps the same newest image as history and the rendered request.
+#[test]
+fn a_legacy_latest_user_truncation_preserves_the_shifted_newest_image() {
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+    const BLUE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let long_text = "word ".repeat(1_000);
+    let truncated_text = truncate_middle_to_tokens(&long_text, 32);
+    assert!(truncated_text.contains("tokens truncated here for size"));
+    let call = reply("Reading.", &[("call-1", "read_file")]);
+    let tool = StoredMessage::visible(Message::tool(
+        "call-1".to_string(),
+        "read_file".to_string(),
+        ToolOutcome::Success,
+        vec![ContentBlock::text("result"), image(BLUE)],
+        None,
+    ));
+    let conversation = vec![
+        system(),
+        StoredMessage::visible(Message::user(vec![ContentBlock::text("old"), image(RED)])),
+        reply("Old answer.", &[]),
+        user(long_text.clone()),
+        call.clone(),
+        tool.clone(),
+    ];
+    let prompts = prompts();
+    let legacy = vec![
+        system(),
+        user(truncated_text),
+        call,
+        tool,
+        prompt_message(prompts.in_context.as_deref(), ""),
+    ];
+
+    assert!(is_truncated_user_message(
+        &legacy[1].message,
+        &conversation[3].message
+    ));
+    assert!(!is_truncated_user_message(
+        &user("arbitrary replacement").message,
+        &conversation[3].message
+    ));
+    let prefix_only = truncate_middle_to_tokens(&long_text, 1);
+    assert!(!prefix_only.contains("truncated here for size"));
+    assert!(is_truncated_user_message(
+        &user(prefix_only).message,
+        &conversation[3].message
+    ));
+
+    let indices = CompactionProjection::restored_conversation_indices(&legacy, &conversation)
+        .expect("the verified latest-user cut has stable canonical coverage");
+    assert_eq!(indices, vec![None, Some(3), Some(4), Some(5), None]);
+    let projection = fitted(
+        CompactionProjection::restore(
+            legacy,
+            0,
+            CompactionPhase::InContext,
+            None,
+            &[],
+            budget(None),
+            &prompts,
+        )
+        .unwrap(),
+    )
+    .with_conversation_indices(Some(indices.into_boxed_slice()));
+
+    let (projection, conversation) = omit_from_both(&projection, &conversation, 1, |_, message| {
+        !message.is_generated_system()
+    });
+    let expected = [BLUE.to_string()].into();
+    assert_eq!(image_data(&conversation), expected);
+    assert_eq!(image_data(projection.messages()), expected);
+    assert_eq!(image_data(projection.model_messages()), expected);
+}
+
+/// *Prepare*: A visible and an injected waiting-context user have identical content and image,
+/// but only the visible user is omittable. A legacy fitted projection retains the visible one.
+/// *Do*: Restore its alignment and omit with the waiting tail protected.
+/// *Assert*: Source-aware coverage maps the visible message to canonical history, not to the
+/// newer identical injection; the projection drops that image while the waiting copy keeps it.
+#[test]
+fn a_legacy_repeated_message_does_not_capture_waiting_context() {
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+    let repeated = || Message::user(vec![ContentBlock::text("repeat"), image(RED)]);
+    let visible = StoredMessage::visible(repeated());
+    let waiting = StoredMessage::injected(repeated());
+    let conversation = vec![system(), visible.clone(), reply("Done.", &[]), waiting];
+    let prompts = prompts();
+    let legacy = vec![
+        system(),
+        visible,
+        prompt_message(prompts.in_context.as_deref(), ""),
+    ];
+
+    let indices = CompactionProjection::restored_conversation_indices(&legacy, &conversation)
+        .expect("History and Injection make the repeated content unambiguous");
+    assert_eq!(indices, vec![None, Some(1), None]);
+    let projection = fitted(
+        CompactionProjection::restore(
+            legacy,
+            0,
+            CompactionPhase::InContext,
+            None,
+            &[],
+            budget(None),
+            &prompts,
+        )
+        .unwrap(),
+    )
+    .with_conversation_indices(Some(indices.into_boxed_slice()));
+
+    let waiting_from = conversation.len() - 1;
+    let (projection, conversation) =
+        omit_from_both(&projection, &conversation, 0, |index, message| {
+            !message.is_generated_system() && index < waiting_from
+        });
+    assert!(image_data(&conversation[1..2]).is_empty());
+    assert_eq!(image_data(&conversation[3..]), [RED.to_string()].into());
+    assert!(image_data(projection.messages()).is_empty());
+    assert!(image_data(projection.model_messages()).is_empty());
 }
 
 /// A cut-off text without usage; `None` when it is empty.

@@ -23,14 +23,18 @@ import asyncio
 import atexit
 import base64
 import codecs
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+import concurrent.futures
 import contextlib
 import errno
+import functools
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import select
@@ -44,8 +48,11 @@ import sys
 import tempfile
 import threading
 import time
-from typing import IO, Any, Literal, NamedTuple, Protocol
+from typing import IO, Any, Literal, NamedTuple, Protocol, TypeVar
 import zlib
+
+_logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 SNIFF_BYTES = 4_096
 _FIRST_PRINTABLE = 0x20
@@ -77,6 +84,14 @@ _MAX_NEIGHBOR_ENTRIES = 2_000
 _MAX_NEIGHBOR_FILES = 8
 _MAX_NEIGHBOR_PARENTS = 3
 _LINE_ENDING = re.compile(r"\r\n|\n|\r")
+_ESCAPED_BYTE = re.compile("[\udc80-\udcff]")
+_BOM_CODECS = {
+    b"\xef\xbb\xbf": ("utf-8-sig", "utf-8"),
+    b"\xff\xfe\x00\x00": ("utf-32", "utf-32-le"),
+    b"\x00\x00\xfe\xff": ("utf-32", "utf-32-be"),
+    b"\xff\xfe": ("utf-16", "utf-16-le"),
+    b"\xfe\xff": ("utf-16", "utf-16-be"),
+}
 MAX_OUTPUT_BYTES = 512 * 1_024
 """The most of one output stream a command's result carries whole. Past it,
 the result keeps the stream's first and last ``MAX_OUTPUT_BYTES // 2`` bytes."""
@@ -202,40 +217,52 @@ def read_file(
         mime_type = _image_mime_type(raw_prefix)
         if mime_type is not None:
             return _read_image(path, handle, raw_prefix, mime_type=mime_type)
-    for encoding in _candidate_encodings(raw_prefix):
-        if _has_binary_nul(raw_prefix, encoding):
+        sample = raw_prefix + handle.read(MAX_NEWLINE_SNIFF_BYTES - len(raw_prefix))
+        lookahead = handle.read(3) if len(sample) == MAX_NEWLINE_SNIFF_BYTES else b""
+    for encoding in _candidate_encodings(sample, lookahead=lookahead):
+        if _has_binary_nul(raw_prefix, encoding.codec):
             raise ValueError(f"Binary files are not supported: {path}")
         try:
             resolved_offset = _resolve_read_offset(
                 path, encoding=encoding, offset=offset
             )
-            window = _read_content(
-                path,
-                encoding=encoding,
-                offset=resolved_offset,
-                limit=limit,
-                count_lines=file_size_bytes <= MAX_COUNTED_FILE_BYTES,
-            )
+            with _open_text(path, encoding) as handle:
+                result = read_lines(
+                    path,
+                    handle,
+                    offset=resolved_offset,
+                    limit=limit,
+                    file_size_bytes=file_size_bytes,
+                    count_lines=file_size_bytes <= MAX_COUNTED_FILE_BYTES,
+                    encoding=encoding,
+                )
         except UnicodeDecodeError:
             continue
-        content = window.content
-        return {
-            "path": str(path),
-            "content": content,
-            "file_size_bytes": file_size_bytes,
-            "returned_bytes": len(content.encode("utf-8")),
-            "offset": resolved_offset,
-            "lines_read": len(content.splitlines()),
-            "total_lines": window.total_lines,
-            "next_offset": window.next_offset,
-            "was_truncated": window.next_offset is not None or window.line_cut,
-        }, None
+        return result, None
     raise ValueError(f"Could not decode text file with supported encodings: {path}")
+
+
+def _read_warnings(encoding: _TextEncoding, *, escaped: int) -> list[str]:
+    if not encoding.is_unicode:
+        return [
+            f"the file is not UTF-8 and reads as {encoding.codec}; edit and"
+            " write_file keep that encoding"
+        ]
+    if escaped:
+        return [
+            f"the file has bytes that are not valid UTF-8 ({escaped} in this read):"
+            " they read as U+FFFD, and edit keeps each one where new_string keeps"
+            " its U+FFFD"
+        ]
+    return []
+
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _image_mime_type(raw: bytes) -> str | None:
     """The image type ``raw``, a file's first bytes, starts with, if any."""
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+    if raw.startswith(PNG_SIGNATURE):
         return "image/png"
     if raw.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
@@ -298,6 +325,20 @@ def is_animated_gif(data: bytes) -> bool:
     return False
 
 
+# Every complete PNG holds this IEND chunk: no data, so a fixed CRC. A file cut
+# off while being written lacks it, and the model refuses it.
+PNG_END = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+TRUNCATED_PNG_MESSAGE = (
+    "incomplete PNG: it ends before its IEND chunk, as a file still being "
+    "written does; read it again once it is complete"
+)
+
+
+def is_truncated_png(data: bytes) -> bool:
+    """Whether ``data`` is a PNG that never reaches its IEND chunk."""
+    return data.startswith(PNG_SIGNATURE) and PNG_END not in data
+
+
 def _read_image(
     path: Path, handle: IO[bytes], raw_prefix: bytes, *, mime_type: str
 ) -> tuple[dict[str, Any], dict[str, str]]:
@@ -312,6 +353,8 @@ def _read_image(
         raise ValueError(f"{path}: {image_too_large_message(size)}")
     if is_animated_gif(data):
         raise ValueError(f"{path}: {ANIMATED_GIF_MESSAGE}")
+    if is_truncated_png(data):
+        raise ValueError(f"{path}: {TRUNCATED_PNG_MESSAGE}")
     return {
         "path": str(path),
         "content": f"Image file ({mime_type}, {len(data)} bytes).",
@@ -422,6 +465,36 @@ def write_file(
     file is written with one line ending: the replaced file's dominant one, or
     :func:`new_file_newline` for a new file or one without a line break.
     """
+    data, result, previous_content = _prepare_write_bytes(
+        path, content, sandbox=sandbox, workspace=workspace
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_bytes(path, data, new_file_mode=0o666)
+    return result, previous_content
+
+
+def prepare_write(
+    path: Path, content: str, *, sandbox: bool, workspace: Path | None
+) -> tuple[str, dict[str, Any], str | None]:
+    """The text :func:`write_file` writes, its result and the text it replaces."""
+    content, _data, result, previous_content = _prepare_write(
+        path, content, sandbox=sandbox, workspace=workspace
+    )
+    return content, result, previous_content
+
+
+def _prepare_write_bytes(
+    path: Path, content: str, *, sandbox: bool, workspace: Path | None
+) -> tuple[bytes, dict[str, Any], str | None]:
+    _content, data, result, previous_content = _prepare_write(
+        path, content, sandbox=sandbox, workspace=workspace
+    )
+    return data, result, previous_content
+
+
+def _prepare_write(
+    path: Path, content: str, *, sandbox: bool, workspace: Path | None
+) -> tuple[str, bytes, dict[str, Any], str | None]:
     if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
         raise ValueError(f"Content exceeds {MAX_WRITE_BYTES} bytes limit")
     if path.exists() and path.is_dir():
@@ -429,18 +502,32 @@ def write_file(
 
     file_existed = path.exists()
     previous_content = _replaced_content(path) if file_existed else None
-    newline = (_existing_newline(path) if file_existed else None) or new_file_newline(
+    existing_newline, encoding = (
+        _existing_format(path) if file_existed else (None, _UTF8)
+    )
+    newline = existing_newline or new_file_newline(
         path, sandbox=sandbox, workspace=workspace
     )
     content = _from_lf(_to_lf(content), newline)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(path, content, "utf-8", new_file_mode=0o666)
-    result = {
+    if encoding.bom:
+        content = content.removeprefix("\ufeff")
+    warnings: list[str] = []
+    try:
+        data = encoding.encode(content)
+    except UnicodeEncodeError as error:
+        data = content.encode("utf-8")
+        warnings.append(
+            f"the file was {encoding.codec}, which cannot hold"
+            f" {_unencodable(error)!r}, so it was written as UTF-8"
+        )
+    result: dict[str, Any] = {
         "path": str(path),
-        "bytes_written": len(content.encode("utf-8")),
+        "bytes_written": len(data),
         "file_existed": file_existed,
     }
-    return result, previous_content
+    if warnings:
+        result["warnings"] = warnings
+    return content, data, result, previous_content
 
 
 def edit(
@@ -461,6 +548,32 @@ def edit(
     :func:`_replace_passages` picks; a file without a line break falls back
     to :func:`new_file_newline`.
     """
+    raw, decoded, encoding = load_editable(path)
+    updated, result, previews = replace_text(
+        path,
+        decoded,
+        old_string,
+        new_string,
+        replace_all=replace_all,
+        sandbox=sandbox,
+        workspace=workspace,
+    )
+    if updated != decoded:
+        try:
+            data = encoding.encode(updated)
+        except UnicodeEncodeError as error:
+            raise ValueError(
+                f"{path} is encoded as {encoding.codec}, which cannot hold"
+                f" {_unencodable(error)!r} from new_string. Use characters"
+                f" {encoding.codec} can hold, or convert the file to UTF-8 first"
+                " (for example with iconv)"
+            ) from error
+        _atomic_write_bytes(path, data, new_file_mode=0o666)
+    return result, previews, replaced_text(raw, decoded, encoding)
+
+
+def load_editable(path: Path) -> tuple[bytes, str, _TextEncoding]:
+    """The bytes of a file :func:`edit` can edit, their text and its encoding."""
     handle, status = _open_file(path)
     with handle:
         if status.st_size > MAX_EDIT_FILE_SIZE_BYTES:
@@ -469,42 +582,69 @@ def edit(
             )
         raw = handle.read()
     decoded, encoding = _decode_editable_text(raw, path)
-    previews: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    return raw, decoded, encoding
 
+
+def replace_text(
+    path: Path,
+    text: str,
+    old_string: str,
+    new_string: str,
+    *,
+    replace_all: bool,
+    sandbox: bool,
+    workspace: Path | None,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+    """:func:`edit`'s replacement in ``text``, the content of ``path``: the
+    updated text, the result and the line previews.
+    """
+    previews: list[dict[str, Any]] = []
     updated, lines_changed = _replace(
-        decoded,
+        text,
         old_string,
         new_string,
         replace_all,
         path,
         previews,
         default_newline=lambda: (
-            _dominant_newline(decoded)
+            _dominant_newline(text)
             or new_file_newline(path, sandbox=sandbox, workspace=workspace)
         ),
     )
-
-    if updated == decoded:
-        warnings.append("the edit leaves the file unchanged")
-    else:
-        _atomic_write_text(path, updated, encoding, new_file_mode=0o666)
-
+    warnings = [] if updated != text else ["the edit leaves the file unchanged"]
+    escaped = _count_escaped(text)
+    dropped = escaped - _count_escaped(updated)
+    if dropped:
+        warnings.append(
+            "bytes that are not valid UTF-8 were in the replaced text and new_string"
+            f" did not keep them as U+FFFD, so they were dropped ({dropped})"
+        )
+    elif escaped:
+        warnings.append(
+            f"the file has bytes that are not valid UTF-8 ({escaped}): the edit"
+            " kept them as they are"
+        )
     result = {"file": str(path), "lines_changed": lines_changed, "warnings": warnings}
+    return updated, result, previews
+
+
+def replaced_text(
+    raw: bytes, decoded: str, encoding: str | _TextEncoding
+) -> str | None:
+    """The text an edit of a file whose bytes are ``raw`` replaces, if exact."""
     # Carried text is exact only when re-encoding it as UTF-8 reproduces the
     # file's bytes and it fits the cap, so other codecs carry nothing.
     # utf-8-sig strips the BOM on decode; keep it so the carried text still
     # re-encodes to the file's exact bytes. The text is the decoded file, not
     # its LF form, so it keeps the file's line endings.
-    if len(raw) > MAX_WRITE_PREVIOUS_CONTENT_BYTES:
-        previous_content = None
-    elif encoding == "utf-8":
-        previous_content = decoded
-    elif encoding == "utf-8-sig":
-        previous_content = "\ufeff" + decoded
-    else:
-        previous_content = None
-    return result, previews, previous_content
+    if len(raw) > MAX_WRITE_PREVIOUS_CONTENT_BYTES or _count_escaped(decoded):
+        return None
+    codec = encoding.codec if isinstance(encoding, _TextEncoding) else encoding
+    if codec == "utf-8":
+        return decoded
+    if codec == "utf-8-sig":
+        return "\ufeff" + decoded
+    return None
 
 
 def _replace(
@@ -517,12 +657,16 @@ def _replace(
     *,
     default_newline: Callable[[], str],
 ) -> tuple[str, int]:
+    try:
+        new_string.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("new_string is not valid UTF-8") from error
     if not old_string.removesuffix("\r"):
         raise ValueError("old_string cannot be empty")
     old_str, new_str = _edit_strings_to_lf(old_string, new_string)
     if old_str == new_str:
         raise ValueError("old_string and new_string must differ")
-    text = _to_lf(original)
+    text = _to_lf(_shown(original))
     matches = text.count(old_str)
     if matches == 0:
         raise ValueError(_not_found_message(text, old_str, path))
@@ -545,8 +689,8 @@ def _replace(
         previews.append({
             "old_start_line": old_start_line,
             "new_start_line": old_start_line + line_delta,
-            "old_lines": passage.splitlines(keepends=True),
-            "new_lines": replacement.splitlines(keepends=True),
+            "old_lines": _shown(passage).splitlines(keepends=True),
+            "new_lines": _shown(replacement).splitlines(keepends=True),
         })
         line_delta += new_line_count - old_line_count
     lines_changed = max(old_line_count, new_line_count) * replacement_count
@@ -565,7 +709,7 @@ def _replace_passages(
     passage ends on, else ``default_newline()``. Returns the new text and each
     (replaced passage, replacement) pair, both as written.
     """
-    text = _to_lf(original)
+    text = _to_lf(_shown(original))
     positions = _OriginalPositions(original)
     pieces: list[str] = []
     passages: list[tuple[str, int]] = []
@@ -585,7 +729,10 @@ def _replace_passages(
             or (line_end.group() if line_end is not None else None)
             or default_newline()
         )
-        pieces += [original[cursor:passage_start], _from_lf(new, newline)]
+        pieces += [
+            original[cursor:passage_start],
+            _with_escaped_bytes(passage, _from_lf(new, newline)),
+        ]
         passages.append((passage, len(pieces) - 1))
         cursor = passage_end
     pieces.append(original[cursor:])
@@ -871,27 +1018,7 @@ def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
     tool = request["tool"]
     arguments = request["arguments"]
     policy = request["policy"]
-    if tool not in FILE_TOOL_PATH_KEYS:
-        raise ValueError(f"Unsupported file tool: {tool}")
-    raw_path = arguments[FILE_TOOL_PATH_KEYS[tool]]
-    authorized = policy.get("authorized")
-    if authorized is None:
-        path = resolve_path(
-            raw_path,
-            cwd=policy["cwd"],
-            roots=policy["roots"],
-            roots_are_a_boundary=policy["roots_are_a_boundary"],
-        )
-    else:
-        path = Path(authorized).expanduser()
-    if authorized is not None and policy.get("authorized_as_written"):
-        # Approved as written, by a resolver that cannot see this file
-        # system's links, such as the Host's for a sandbox. Follow them here,
-        # as that resolver does on its own file system; the roots are not
-        # checked, since the approval may be for a path outside them. A path
-        # the resolver already resolved is used as given, so a link planted
-        # there since is refused when opened.
-        path = path.resolve()
+    path = resolve_request_path(request)
     if tool == "read_file":
         result, image = read_file(
             path, offset=arguments["offset"], limit=arguments["limit"]
@@ -917,6 +1044,34 @@ def run_file_tool(request: Mapping[str, Any]) -> dict[str, Any]:
         "annotations": previews,
         "previous_content": previous_content,
     }
+
+
+def resolve_request_path(request: Mapping[str, Any]) -> Path:
+    """The path a :func:`run_file_tool` request targets, under its ``policy``."""
+    tool = request["tool"]
+    policy = request["policy"]
+    if tool not in FILE_TOOL_PATH_KEYS:
+        raise ValueError(f"Unsupported file tool: {tool}")
+    raw_path = request["arguments"][FILE_TOOL_PATH_KEYS[tool]]
+    authorized = policy.get("authorized")
+    if authorized is None:
+        path = resolve_path(
+            raw_path,
+            cwd=policy["cwd"],
+            roots=policy["roots"],
+            roots_are_a_boundary=policy["roots_are_a_boundary"],
+        )
+    else:
+        path = Path(authorized).expanduser()
+    if authorized is not None and policy.get("authorized_as_written"):
+        # Approved as written, by a resolver that cannot see this file
+        # system's links, such as the Host's for a sandbox. Follow them here,
+        # as that resolver does on its own file system; the roots are not
+        # checked, since the approval may be for a path outside them. A path
+        # the resolver already resolved is used as given, so a link planted
+        # there since is refused when opened.
+        path = path.resolve()
+    return path
 
 
 def _replaced_content(path: Path) -> str | None:
@@ -978,14 +1133,18 @@ def _open_file(path: Path) -> tuple[IO[bytes], os.stat_result]:
     return handle, status
 
 
-def _open_text(path: Path, encoding: str) -> IO[str]:
+def _open_text(path: Path, encoding: _TextEncoding) -> IO[str]:
     """Text counterpart of :func:`_open_bytes`."""
     return open(
-        path, encoding=encoding, errors="strict", newline="", opener=_no_follow_opener
+        path,
+        encoding=encoding.codec,
+        errors=encoding.errors,
+        newline="",
+        opener=_no_follow_opener,
     )
 
 
-def _resolve_read_offset(path: Path, *, encoding: str, offset: int) -> int:
+def _resolve_read_offset(path: Path, *, encoding: _TextEncoding, offset: int) -> int:
     if offset >= 0:
         return offset
     if offset != -1:
@@ -1000,80 +1159,85 @@ def _resolve_read_offset(path: Path, *, encoding: str, offset: int) -> int:
     return max(line_count - 1, 0)
 
 
-class _ReadWindow:
-    def __init__(
-        self,
-        content: str,
-        *,
-        next_offset: int | None,
-        total_lines: int | None,
-        line_cut: bool,
-    ) -> None:
-        self.content = content
-        self.next_offset = next_offset
-        self.total_lines = total_lines
-        self.line_cut = line_cut
-
-
-def _read_content(
-    path: Path, *, encoding: str, offset: int, limit: int | None, count_lines: bool
-) -> _ReadWindow:
-    """Read up to ``limit`` whole lines from ``offset``, within ``MAX_READ_BYTES``.
+def read_lines(
+    path: Path,
+    source: Iterable[str],
+    *,
+    offset: int,
+    limit: int | None,
+    file_size_bytes: int,
+    count_lines: bool,
+    encoding: _TextEncoding | None = None,
+) -> dict[str, Any]:
+    """The ``read_file`` result of up to ``limit`` whole lines from ``offset``,
+    within ``MAX_READ_BYTES``, of a file whose lines ``source`` yields.
 
     A first line longer than the byte cap is cut, and the window moves past it.
-    With ``count_lines``, the rest of the file is read to count its lines;
+    With ``count_lines``, the rest of ``source`` is read to count its lines;
     otherwise ``total_lines`` is known only when the window reaches the end.
     """
     parts: list[str] = []
     bytes_written = 0
     lines = 0
     next_offset: int | None = None
+    total_lines: int | None = None
     line_cut = False
+    escaped = 0
 
-    with _open_text(path, encoding) as handle:
-        for line in handle:
-            index = lines
-            lines += 1
-            if index < offset:
-                continue
-            yielded = index - offset
-            if limit is not None and yielded >= limit:
-                next_offset = index
-                break
-            line_bytes = _model_bytes(line)
-            if bytes_written + line_bytes <= MAX_READ_BYTES:
-                parts.append(line)
-                bytes_written += line_bytes
-                continue
-            if yielded > 0:
-                next_offset = index
-                break
-            # One line longer than the whole budget: return its start.
-            parts.append(_model_prefix(line, MAX_READ_BYTES))
-            line_cut = True
-            next_offset = lines
+    handle = iter(source)
+    for index, line in enumerate(handle):
+        lines = index + 1
+        if index < offset:
+            continue
+        if limit is not None and index - offset >= limit:
+            next_offset = index
             break
-        else:
-            if offset > 0 and offset >= lines:
-                raise ValueError(_past_end_message(offset, lines))
-            return _ReadWindow(
-                "".join(parts), next_offset=None, total_lines=lines, line_cut=False
-            )
+        shown_line, line_escaped = _ESCAPED_BYTE.subn("\ufffd", line)
+        line_bytes = _model_bytes(shown_line)
+        if bytes_written + line_bytes <= MAX_READ_BYTES:
+            parts.append(shown_line)
+            bytes_written += line_bytes
+            escaped += line_escaped
+            continue
+        if index > offset:
+            next_offset = index
+            break
+        # One line longer than the whole budget: return its start.
+        cut = _model_prefix(shown_line, MAX_READ_BYTES)
+        parts.append(cut)
+        if line_escaped:
+            escaped += _count_escaped(line[: len(cut)])
+        line_cut = True
+        next_offset = lines
+        break
+    else:
+        if offset > 0 and offset >= lines:
+            raise ValueError(_past_end_message(offset, lines))
+        total_lines = lines
+    if next_offset is not None:
         if count_lines:
             total_lines = _count_remaining(handle, lines)
-        else:
-            total_lines = None
-            if line_cut and next(handle, None) is None:
-                total_lines = lines
+        elif line_cut and next(handle, None) is None:
+            total_lines = lines
+        if line_cut and total_lines is not None and lines >= total_lines:
+            next_offset = None
 
-    if line_cut and total_lines is not None and lines >= total_lines:
-        next_offset = None
-    return _ReadWindow(
-        "".join(parts),
-        next_offset=next_offset,
-        total_lines=total_lines,
-        line_cut=line_cut,
-    )
+    content = "".join(parts)
+    result: dict[str, Any] = {
+        "path": str(path),
+        "content": content,
+        "file_size_bytes": file_size_bytes,
+        "returned_bytes": len(content.encode("utf-8")),
+        "offset": offset,
+        "lines_read": len(content.splitlines()),
+        "total_lines": total_lines,
+        "next_offset": next_offset,
+        "was_truncated": next_offset is not None or line_cut,
+    }
+    warnings = _read_warnings(encoding or _UTF8, escaped=escaped)
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _model_bytes(text: str) -> int:
@@ -1094,7 +1258,7 @@ def _model_prefix(text: str, budget: int) -> str:
     return text[:low]
 
 
-def _count_remaining(handle: IO[str], counted: int) -> int | None:
+def _count_remaining(handle: Iterator[str], counted: int) -> int | None:
     """``counted`` plus the lines left in ``handle``, or None if they do not
     decode: the window read fine, so it is still returned.
     """
@@ -1115,13 +1279,16 @@ def _past_end_message(offset: int, lines: int) -> str:
     )
 
 
-def _decode_editable_text(raw: bytes, path: Path) -> tuple[str, str]:
-    for encoding in _candidate_encodings(raw[:SNIFF_BYTES]):
+def _decode_editable_text(raw: bytes, path: Path) -> tuple[str, _TextEncoding]:
+    for encoding in _candidate_encodings(
+        raw[:MAX_NEWLINE_SNIFF_BYTES],
+        lookahead=raw[MAX_NEWLINE_SNIFF_BYTES : MAX_NEWLINE_SNIFF_BYTES + 3],
+    ):
         try:
-            text = raw.decode(encoding, errors="strict")
+            text = raw.decode(encoding.codec, errors=encoding.errors)
         except UnicodeDecodeError:
             continue
-        if _looks_binary(text, raw, encoding):
+        if _looks_binary(text, raw, encoding.codec):
             raise ValueError(f"Binary files are not supported: {path}")
         return text, encoding
     raise ValueError(f"Could not decode text file with supported encodings: {path}")
@@ -1130,7 +1297,14 @@ def _decode_editable_text(raw: bytes, path: Path) -> tuple[str, str]:
 def _existing_newline(
     path: Path, *, limit: int = MAX_NEWLINE_SNIFF_BYTES
 ) -> str | None:
-    """The dominant line ending of the file's start, if it has one.
+    return _existing_format(path, limit=limit)[0]
+
+
+def _existing_format(
+    path: Path, *, limit: int = MAX_NEWLINE_SNIFF_BYTES
+) -> tuple[str | None, _TextEncoding]:
+    """The dominant line ending of the file's start, if it has one, and the
+    encoding to write it back in.
 
     Reads the whole file, or its first ``limit`` bytes, so line endings past
     the first ones still count.
@@ -1138,21 +1312,37 @@ def _existing_newline(
     try:
         with _open_bytes(path) as handle:
             prefix = handle.read(limit)
-            truncated = len(prefix) == limit
-            if truncated:
-                # Up to one more code unit, so a CRLF the boundary splits is
-                # read whole in any encoding.
-                prefix += handle.read(4)
+            # Up to one more code unit, so a CRLF the boundary splits is
+            # read whole in any encoding.
+            extra = handle.read(4) if len(prefix) == limit else b""
     except OSError:
-        return None
-    # The first candidate is the BOM's encoding, which decodes UTF-16 and
-    # UTF-32, or UTF-8, which every BOM-less candidate shares line endings with.
-    encoding = _candidate_encodings(prefix)[0]
-    text = prefix.decode(encoding, errors="ignore")
+        return None, _UTF8
+    truncated = bool(extra)
+    # Every candidate shares line endings with the first, so its text finds
+    # them even where another candidate is the file's encoding.
+    candidates = _candidate_encodings(prefix, lookahead=extra[:3])
+    text = (prefix + extra).decode(candidates[0].codec, errors="ignore")
     if truncated:
         # A CR the extended read still ends on may be half of a CRLF.
         text = text.removesuffix("\r")
-    return _dominant_newline(text)
+    return _dominant_newline(text), _writable_encoding(
+        prefix, candidates, final=not truncated
+    )
+
+
+def _writable_encoding(
+    prefix: bytes, candidates: list[_TextEncoding], *, final: bool
+) -> _TextEncoding:
+    for encoding in candidates:
+        decoder = codecs.getincrementaldecoder(encoding.codec)(encoding.errors)
+        try:
+            decoder.decode(prefix, final=final)
+        except UnicodeDecodeError:
+            continue
+        if _has_binary_nul(prefix[:SNIFF_BYTES], encoding.codec):
+            return _UTF8
+        return encoding._replace(errors="strict")
+    return _UTF8
 
 
 def new_file_newline(
@@ -1189,6 +1379,29 @@ def _git_repository(directory: Path) -> Path | None:
     return None
 
 
+def _run_git_check_attr(argv: list[str]) -> tuple[int, str] | None:
+    if sys.platform != "win32" and _posix_spawn_usable():
+        try:
+            posix_result = _run_posix_captured(
+                argv, timeout=_GIT_ATTRIBUTE_TIMEOUT_SECONDS
+            )
+        except NotImplementedError:
+            pass
+        else:
+            if posix_result is None:
+                return None
+            return posix_result[0], posix_result[1].decode("utf-8", errors="replace")
+    completed = subprocess.run(
+        argv,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        timeout=_GIT_ATTRIBUTE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return completed.returncode, completed.stdout
+
+
 def _git_eol(path: Path, repository: Path) -> str | None:
     """The line ending git's ``eol`` attribute gives ``path``, if any.
 
@@ -1202,33 +1415,24 @@ def _git_eol(path: Path, repository: Path) -> str | None:
         return None
     try:
         relative = path.relative_to(repository).as_posix()
-        completed = subprocess.run(
-            [
-                git,
-                # No fsmonitor hook from the repository's own config, which
-                # could run a command, and no optional locks.
-                "-c",
-                "core.fsmonitor=",
-                "--no-optional-locks",
-                "-C",
-                str(repository),
-                "check-attr",
-                "eol",
-                "--",
-                relative,
-            ],
-            capture_output=True,
-            # On Windows, git stalls at startup while another thread reads an
-            # inherited stdin pipe, and the timeout cannot kill its child.
-            stdin=subprocess.DEVNULL,
-            text=True,
-            timeout=_GIT_ATTRIBUTE_TIMEOUT_SECONDS,
-            check=False,
-        )
+        outcome = _run_git_check_attr([
+            git,
+            "-c",
+            "core.fsmonitor=",
+            "--no-optional-locks",
+            "-C",
+            str(repository),
+            "check-attr",
+            "eol",
+            "--",
+            relative,
+        ])
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    value = completed.stdout.rsplit(": ", 1)[-1].strip()
-    return _GIT_EOL_NEWLINES.get(value) if completed.returncode == 0 else None
+    if outcome is None or outcome[0] != 0:
+        return None
+    value = outcome[1].rsplit(": ", 1)[-1].strip()
+    return _GIT_EOL_NEWLINES.get(value)
 
 
 def _has_git_attributes(path: Path, repository: Path) -> bool:
@@ -1362,6 +1566,12 @@ def _looks_binary(text: str, raw: bytes, encoding: str) -> bool:
 def _atomic_write_text(
     path: Path, content: str, encoding: str, *, new_file_mode: int
 ) -> None:
+    _atomic_write_bytes(
+        path, content.encode(encoding, errors="strict"), new_file_mode=new_file_mode
+    )
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, new_file_mode: int) -> None:
     temporary_path: Path | None = None
     try:
         mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
@@ -1376,10 +1586,8 @@ def _atomic_write_text(
             new_file_mode if mode is None else mode,
         )
         temporary_path = candidate
-        with open(
-            descriptor, "w", encoding=encoding, errors="strict", newline=""
-        ) as handle:
-            handle.write(content)
+        with open(descriptor, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -1393,19 +1601,84 @@ def _atomic_write_text(
                 temporary_path.unlink(missing_ok=True)
 
 
-def _candidate_encodings(raw: bytes) -> list[str]:
-    candidates = [_encoding_from_bom(raw), "utf-8", "cp1252", "latin-1"]
-    return list(dict.fromkeys(encoding for encoding in candidates if encoding))
+class _TextEncoding(NamedTuple):
+    codec: str
+    errors: str = "strict"
+    bom: bytes = b""
+
+    @property
+    def is_unicode(self) -> bool:
+        return self.codec.startswith("utf-")
+
+    def encode(self, text: str) -> bytes:
+        if not self.bom:
+            return text.encode(self.codec, self.errors)
+        return self.bom + text.encode(_BOM_CODECS[self.bom][1], self.errors)
 
 
-def _encoding_from_bom(raw: bytes) -> str | None:
-    if raw.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
-    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        return "utf-32"
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "utf-16"
-    return None
+_UTF8 = _TextEncoding("utf-8")
+_UTF8_KEEPING_INVALID_BYTES = _TextEncoding("utf-8", "surrogateescape")
+
+
+def _candidate_encodings(raw: bytes, *, lookahead: bytes = b"") -> list[_TextEncoding]:
+    for bom, (codec, _) in _BOM_CODECS.items():
+        if raw.startswith(bom):
+            errors = "surrogateescape" if codec == "utf-8-sig" else "strict"
+            return [_TextEncoding(codec, errors, bom)]
+    if _mostly_utf8(raw, lookahead=lookahead):
+        return [_UTF8_KEEPING_INVALID_BYTES]
+    return [_TextEncoding("cp1252"), _TextEncoding("latin-1")]
+
+
+def _mostly_utf8(raw: bytes, *, lookahead: bytes = b"") -> bool:
+    if raw.isascii():
+        return True
+    decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+    text = decoder.decode(raw, final=not lookahead)
+    pending = decoder.getstate()[0]
+    if pending:
+        text += _resolve_trailing_utf8_bytes(pending, lookahead)
+    escaped = _count_escaped(text)
+    non_ascii = len(text) - len(text.encode("ascii", errors="ignore"))
+    return non_ascii - escaped >= escaped
+
+
+_UTF8_THREE_BYTE_LEAD = 0xE0
+_UTF8_FOUR_BYTE_LEAD = 0xF0
+
+
+def _resolve_trailing_utf8_bytes(pending: bytes, lookahead: bytes) -> str:
+    lead = pending[0]
+    expected = (
+        2 if lead < _UTF8_THREE_BYTE_LEAD else 3 if lead < _UTF8_FOUR_BYTE_LEAD else 4
+    )
+    needed = expected - len(pending)
+    if len(lookahead) >= needed:
+        try:
+            return (pending + lookahead[:needed]).decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    return pending.decode("utf-8", "surrogateescape")
+
+
+def _count_escaped(text: str) -> int:
+    return len(_ESCAPED_BYTE.findall(text))
+
+
+def _shown(text: str) -> str:
+    return _ESCAPED_BYTE.sub("\ufffd", text)
+
+
+def _with_escaped_bytes(passage: str, replacement: str) -> str:
+    escaped = _ESCAPED_BYTE.findall(passage)
+    if not escaped or replacement.count("\ufffd") != len(escaped):
+        return replacement
+    kept = iter(escaped)
+    return re.sub("\ufffd", lambda _match: next(kept), replacement)
+
+
+def _unencodable(error: UnicodeEncodeError) -> str:
+    return error.object[error.start : error.end]
 
 
 # Saved tool results
@@ -1832,20 +2105,29 @@ def capture_login_env(shell: str, env: Mapping[str, str]) -> dict[str, str] | No
     return capture_login_shell(shell, env)[0]
 
 
-def capture_login_shell(
-    shell: str, env: Mapping[str, str]
-) -> tuple[dict[str, str] | None, bytes | None]:
-    """The environment ``shell``'s login profile leaves, and the snapshot of
-    the functions and aliases it defined; ``(None, None)`` if it fails.
-
-    Standard input is a pipe closed at once, not ``/dev/null``, which a
-    command may have deleted. The shell runs in its own process group, killed
-    afterwards with whatever the profile left running in it.
-    """
-    marker = new_login_env_marker()
+def _capture_login_shell_output(
+    command: list[str], env: Mapping[str, str]
+) -> bytes | None:
+    if sys.platform != "win32" and _posix_spawn_usable():
+        try:
+            posix_result = _run_posix_captured(
+                command,
+                env=env,
+                timeout=LOGIN_ENV_TIMEOUT_SECONDS,
+                combine_stderr=True,
+                max_bytes=LOGIN_ENV_MAX_BYTES,
+            )
+        except NotImplementedError:
+            pass
+        except OSError:
+            return None
+        else:
+            if posix_result is None or posix_result[0] != 0:
+                return None
+            return posix_result[1]
     try:
         process = subprocess.Popen(
-            login_env_capture_command(shell, marker),
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1853,7 +2135,7 @@ def capture_login_shell(
             start_new_session=True,
         )
     except OSError:
-        return None, None
+        return None
     try:
         if process.stdin is not None:
             process.stdin.close()
@@ -1865,6 +2147,23 @@ def capture_login_shell(
         if process.stdout is not None:
             process.stdout.close()
     if output is None or process.returncode != 0:
+        return None
+    return output
+
+
+def capture_login_shell(
+    shell: str, env: Mapping[str, str]
+) -> tuple[dict[str, str] | None, bytes | None]:
+    """The environment ``shell``'s login profile leaves, and the snapshot of
+    the functions and aliases it defined; ``(None, None)`` if it fails.
+
+    Standard input is a pipe closed at once, not ``/dev/null``, which a
+    command may have deleted. The shell runs in its own process group, killed
+    afterwards with whatever the profile left running in it.
+    """
+    marker = new_login_env_marker()
+    output = _capture_login_shell_output(login_env_capture_command(shell, marker), env)
+    if output is None:
         return None, None
     captured = parse_login_env_output(output, marker)
     if captured is None:
@@ -2274,20 +2573,15 @@ async def spawn_shell(
             cwd=cwd,
             env=dict(env),
         )
+    if _posix_spawn_usable():
+        try:
+            return await SpawnedProcess.start(
+                with_raised_oom_score(argv), cwd=cwd, env=env
+            )
+        except NotImplementedError as error:
+            _mark_posix_spawn_refused(error)
     stdin = closed_input()
     try:
-        # With fd 0-2 closed, a pipe could land on them, and duplicating a
-        # descriptor onto itself would keep it close-on-exec: subprocess
-        # handles that. The newest pipe above 2 means they are open.
-        if stdin > _STDERR_DESCRIPTOR and _posix_spawn_usable():
-            try:
-                return await SpawnedProcess.start(
-                    with_raised_oom_score(argv), cwd=cwd, env=env, stdin=stdin
-                )
-            except NotImplementedError:
-                # A libc without POSIX_SPAWN_SETSID.
-                global _posix_spawn_refused
-                _posix_spawn_refused = True
         return await asyncio.create_subprocess_exec(
             *with_raised_oom_score(argv),
             stdout=asyncio.subprocess.PIPE,
@@ -2302,7 +2596,36 @@ async def spawn_shell(
 
 
 _STDERR_DESCRIPTOR = 2
+_POSIX_RESTORE_SIGNAL_NAMES: tuple[str, ...] = ("SIGPIPE", "SIGXFSZ")
+_ExecutorConcern = Literal["spawn", "reap", "captured"]
+_refused_lock = threading.Lock()
 _posix_spawn_refused = False
+_posix_spawn_setsid_unavailable = False
+
+
+def posix_spawn_refused() -> bool:
+    return _posix_spawn_refused
+
+
+def _mark_posix_spawn_refused(reason: BaseException | str) -> None:
+    global _posix_spawn_refused
+    should_log = False
+    with _refused_lock:
+        if not _posix_spawn_refused:
+            _posix_spawn_refused = True
+            should_log = True
+    if should_log:
+        _logger.warning(
+            "os.posix_spawn refused (%s); falling back to fork-based subprocess spawning for this process",
+            reason,
+        )
+
+
+def reset_posix_spawn_refused() -> None:
+    global _posix_spawn_refused, _posix_spawn_setsid_unavailable
+    with _refused_lock:
+        _posix_spawn_refused = False
+        _posix_spawn_setsid_unavailable = False
 
 
 def _posix_spawn_usable() -> bool:
@@ -2313,9 +2636,314 @@ def _posix_spawn_usable() -> bool:
     )
 
 
+def _posix_restore_signals() -> list[int]:
+    return [
+        int(sig)
+        for name in _POSIX_RESTORE_SIGNAL_NAMES
+        if (sig := getattr(signal, name, None)) is not None
+    ]
+
+
+class PosixSpawnBackpressureError(RuntimeError):
+    def __init__(self, concern: str, queued: int, max_queue: int) -> None:
+        self.concern = concern
+        self.queued = queued
+        self.max_queue = max_queue
+        super().__init__(
+            f"sandbox_helper {concern} executor queue is full "
+            f"(queued={queued}, max_queue={max_queue})"
+        )
+
+
+class _DaemonThreadPoolExecutor:
+    def __init__(
+        self,
+        max_workers: int,
+        thread_name_prefix: str,
+        *,
+        on_dequeue: Callable[[], None] | None = None,
+    ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be positive")
+        self._queue: queue.SimpleQueue[
+            tuple[concurrent.futures.Future, Callable[..., object], tuple[object, ...]]
+            | None
+        ] = queue.SimpleQueue()
+        self._on_dequeue = on_dequeue
+        self._shutdown_lock = threading.Lock()
+        self._is_shutdown = False
+        self._threads: list[threading.Thread] = []
+        for index in range(max_workers):
+            thread = threading.Thread(
+                target=self._worker, name=f"{thread_name_prefix}_{index}", daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def _worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args = item
+            del item
+            if self._on_dequeue is not None:
+                self._on_dequeue()
+            if not future.set_running_or_notify_cancel():
+                del future, fn, args
+                continue
+            try:
+                result = fn(*args)
+            except BaseException as exc:
+                future.set_exception(exc)
+                del future, fn, args
+            else:
+                future.set_result(result)
+                del future, fn, args, result
+
+    def submit(
+        self, fn: Callable[..., _T], /, *args: object
+    ) -> concurrent.futures.Future[_T]:
+        with self._shutdown_lock:
+            if self._is_shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future: concurrent.futures.Future[_T] = concurrent.futures.Future()
+            self._queue.put((future, fn, args))
+        return future
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        with self._shutdown_lock:
+            if self._is_shutdown:
+                return
+            self._is_shutdown = True
+        for _ in self._threads:
+            self._queue.put(None)
+        if wait:
+            for thread in self._threads:
+                thread.join()
+
+
+def _default_worker_count(cap: int) -> int:
+    cpus = os.cpu_count() or 4
+    return max(1, min(cap, cpus * 2))
+
+
+_QUEUE_CAP_MULTIPLIER = 4
+
+
+def _default_queue_cap(max_workers: int) -> int:
+    return max_workers * _QUEUE_CAP_MULTIPLIER
+
+
+class _TrackedExecutor:
+    def __init__(
+        self,
+        concern: _ExecutorConcern,
+        max_workers: int,
+        *,
+        max_queue: int | None = None,
+    ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be positive")
+        self.concern: _ExecutorConcern = concern
+        self.max_workers = max_workers
+        self.max_queue = (
+            max_queue if max_queue is not None else _default_queue_cap(max_workers)
+        )
+        self._lock = threading.Lock()
+        self._pending = 0
+        self._active = 0
+        self._peak_queued = 0
+        self._rejected = 0
+        self._pool = _DaemonThreadPoolExecutor(
+            max_workers, f"vibe-helper-{concern}", on_dequeue=self._on_dequeue
+        )
+
+    def _on_dequeue(self) -> None:
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
+
+    def submit(
+        self, fn: Callable[..., _T], *args: object
+    ) -> concurrent.futures.Future[_T]:
+        with self._lock:
+            if self._pending >= self.max_queue:
+                self._rejected += 1
+                raise_error: PosixSpawnBackpressureError | None = (
+                    PosixSpawnBackpressureError(
+                        self.concern, self._pending, self.max_queue
+                    )
+                )
+            else:
+                raise_error = None
+                self._pending += 1
+                self._peak_queued = max(self._peak_queued, self._pending)
+        if raise_error is not None:
+            _logger.warning(
+                "sandbox_helper %s executor shed load: queue depth %d >= cap %d",
+                self.concern,
+                raise_error.queued,
+                raise_error.max_queue,
+            )
+            raise raise_error
+
+        def _wrapped() -> _T:
+            with self._lock:
+                self._active += 1
+            try:
+                return fn(*args)
+            finally:
+                with self._lock:
+                    self._active -= 1
+
+        try:
+            return self._pool.submit(_wrapped)
+        except BaseException:
+            with self._lock:
+                self._pending = max(0, self._pending - 1)
+            raise
+
+    def shutdown(self, *, wait: bool = False) -> None:
+        self._pool.shutdown(wait=wait)
+
+
+_executor_lock = threading.Lock()
+_executors: dict[_ExecutorConcern, _TrackedExecutor] = {}
+_EXECUTOR_CAPS: dict[_ExecutorConcern, int] = {"spawn": 16, "reap": 16, "captured": 8}
+_REAP_OVERFLOW_WORKER_CAP = 4
+_REAP_HARD_CAP_SECONDS = 300.0
+_reap_overflow_lock = threading.Lock()
+_reap_overflow: _DaemonThreadPoolExecutor | None = None
+
+
+def _get_executor(concern: _ExecutorConcern) -> _TrackedExecutor:
+    with _executor_lock:
+        executor = _executors.get(concern)
+        if executor is None:
+            executor = _TrackedExecutor(
+                concern, _default_worker_count(_EXECUTOR_CAPS[concern])
+            )
+            _executors[concern] = executor
+        return executor
+
+
+def _get_reap_overflow() -> _DaemonThreadPoolExecutor:
+    global _reap_overflow
+    with _reap_overflow_lock:
+        if _reap_overflow is None:
+            _reap_overflow = _DaemonThreadPoolExecutor(
+                _default_worker_count(_REAP_OVERFLOW_WORKER_CAP),
+                "vibe-helper-reap-overflow",
+            )
+        return _reap_overflow
+
+
+def submit_reap_overflow(  # noqa: UP047 - module must parse under Python 3.9, no PEP 695 syntax
+    fn: Callable[..., _T], *args: object
+) -> concurrent.futures.Future[_T]:
+    reap_overflow = _get_reap_overflow()
+    try:
+        return reap_overflow.submit(fn, *args)
+    except RuntimeError:
+        return _get_reap_overflow().submit(fn, *args)
+
+
+def _submit_to_executor(  # noqa: UP047 - module must parse under Python 3.9, no PEP 695 syntax
+    concern: _ExecutorConcern, fn: Callable[..., _T], *args: object
+) -> concurrent.futures.Future[_T]:
+    executor = _get_executor(concern)
+    try:
+        return executor.submit(fn, *args)
+    except RuntimeError as error:
+        if isinstance(error, PosixSpawnBackpressureError):
+            raise
+        return _get_executor(concern).submit(fn, *args)
+
+
+def reset_executors() -> None:
+    global _executors, _reap_overflow
+    with _executor_lock:
+        previous = _executors
+        _executors = {}
+    for executor in previous.values():
+        executor.shutdown(wait=False)
+    with _reap_overflow_lock:
+        previous_overflow = _reap_overflow
+        _reap_overflow = None
+    if previous_overflow is not None:
+        previous_overflow.shutdown(wait=False)
+
+
+async def _run_reap_in_executor(pid: int) -> None:
+    loop = asyncio.get_running_loop()
+    try:
+        cf_future = _submit_to_executor("reap", _kill_group_and_reap, pid)
+    except PosixSpawnBackpressureError:
+        cf_future = submit_reap_overflow(_kill_group_and_reap, pid)
+    await asyncio.wrap_future(cf_future, loop=loop)
+
+
+async def _run_login_shell_in_executor(
+    shell: str,
+    env: Mapping[str, str],
+    *,
+    session_id: str | None,
+    on_failure: Callable[[str], None] | None,
+) -> LoginShell:
+    loop = asyncio.get_running_loop()
+    cf_future = _submit_to_executor(
+        "captured",
+        functools.partial(
+            login_shell, shell, env, session_id=session_id, on_failure=on_failure
+        ),
+    )
+    return await asyncio.wrap_future(cf_future, loop=loop)
+
+
+async def _run_spawn_cancellable(
+    fn: Callable[..., tuple[int, int, int]],
+    *args: object,
+    on_late_result: Callable[[tuple[int, int, int]], None] | None = None,
+    on_cancelled_queued: Callable[[], None] | None = None,
+) -> tuple[int, int, int]:
+    loop = asyncio.get_running_loop()
+    try:
+        cf_future = _submit_to_executor("spawn", fn, *args)
+    except BaseException:
+        if on_cancelled_queued is not None:
+            on_cancelled_queued()
+        raise
+    aio_future = asyncio.wrap_future(cf_future, loop=loop)
+    try:
+        return await asyncio.shield(aio_future)
+    except BaseException:
+        if cf_future.cancel():
+            if on_cancelled_queued is not None:
+                on_cancelled_queued()
+        elif on_late_result is not None:
+
+            def _handle_late(
+                done: concurrent.futures.Future[tuple[int, int, int]],
+            ) -> None:
+                if done.cancelled():
+                    return
+                try:
+                    value = done.result()
+                except BaseException:
+                    return
+                on_late_result(value)
+
+            cf_future.add_done_callback(_handle_late)
+        raise
+
+
 # sh -c PRELUDE CWD ARGV... runs ARGV in CWD: posix_spawn has no portable way
 # to set the folder.
 _CHDIR_PRELUDE = 'cd -- "$0" && exec "$@"'
+
+
+class _SpawnAbortedError(Exception):
+    pass
 
 
 class SpawnedProcess:
@@ -2334,50 +2962,63 @@ class SpawnedProcess:
         stdout: asyncio.StreamReader,
         stderr: asyncio.StreamReader,
         exited: asyncio.Future[int],
+        *,
+        stdout_transport: asyncio.BaseTransport | None = None,
+        stderr_transport: asyncio.BaseTransport | None = None,
     ) -> None:
         self.pid = pid
         self.stdout = stdout
         self.stderr = stderr
         self._exited = exited
+        self.stdout_transport = stdout_transport
+        self.stderr_transport = stderr_transport
 
     @classmethod
     async def start(
-        cls, argv: Sequence[str], *, cwd: str | Path, env: Mapping[str, str], stdin: int
+        cls,
+        argv: Sequence[str],
+        *,
+        cwd: str | Path,
+        env: Mapping[str, str],
+        stdin: int | None = None,
     ) -> SpawnedProcess:
-        folder = os.path.abspath(cwd)
-        executable = _executable(argv[0], folder, env)
         loop = asyncio.get_running_loop()
-        stdout_read, stdout_write = os.pipe()
-        stderr_read, stderr_write = os.pipe()
+        cancelled = threading.Event()
+        state_lock = threading.Lock()
+        owned_stdin = _dup_fd_above_stdio(os.dup(stdin)) if stdin is not None else None
+
+        def _close_queued_stdin() -> None:
+            if owned_stdin is not None:
+                with contextlib.suppress(OSError):
+                    os.close(owned_stdin)
+
         try:
-            pid = _spawn_shell_prelude(
-                [folder, executable, *argv[1:]],
+            pid, stdout_read, stderr_read = await _run_spawn_cancellable(
+                _spawn_shell_off_loop,
+                argv,
+                cwd,
                 env,
-                [(stdin, 0), (stdout_write, 1), (stderr_write, 2)],
+                owned_stdin,
+                cancelled,
+                state_lock,
+                on_late_result=_cleanup_abandoned_spawn_result,
+                on_cancelled_queued=_close_queued_stdin,
             )
         except BaseException:
-            os.close(stdout_read)
-            os.close(stderr_read)
+            with state_lock:
+                cancelled.set()
             raise
-        finally:
-            os.close(stdout_write)
-            os.close(stderr_write)
-        exited: asyncio.Future[int] = loop.create_future()
-        threading.Thread(
-            target=_reap, args=(pid, loop, exited), name=f"reap-{pid}", daemon=True
-        ).start()
-        readers: list[asyncio.StreamReader] = []
-        try:
-            for descriptor in (stdout_read, stderr_read):
-                readers.append(await _pipe_reader(loop, descriptor))
-        except BaseException:
-            # Cancelled while connecting: nobody could stop the command then.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(pid, signal.SIGKILL)
-            if not readers:
-                os.close(stderr_read)
-            raise
-        return cls(pid, readers[0], readers[1], exited)
+        readers, transports, exited = await _attach_spawned_pipes(
+            loop, pid, stdout_read, stderr_read
+        )
+        return cls(
+            pid,
+            readers[0],
+            readers[1],
+            exited,
+            stdout_transport=transports[0],
+            stderr_transport=transports[1],
+        )
 
     @property
     def returncode(self) -> int | None:
@@ -2391,37 +3032,512 @@ class SpawnedProcess:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(self.pid, signal.SIGTERM)
 
+    def close_output(self) -> None:
+        for transport in (self.stdout_transport, self.stderr_transport):
+            if transport is not None and not transport.is_closing():
+                transport.close()
+
+
+def _resolve_spawn_folder(cwd: str | Path) -> str:
+    raw = str(cwd)
+    if ".." in Path(raw).parts:
+        return os.path.realpath(raw)
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    return os.path.abspath(raw)
+
+
+def _dup_fd_above_stdio(descriptor: int) -> int:
+    if sys.platform == "win32" or descriptor > _STDERR_DESCRIPTOR:
+        return descriptor
+    import fcntl
+
+    try:
+        moved = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, _STDERR_DESCRIPTOR + 1)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    os.close(descriptor)
+    return moved
+
+
+def _pipe_above_stdio() -> tuple[int, int]:
+    read_fd, write_fd = os.pipe()
+    try:
+        read_fd = _dup_fd_above_stdio(read_fd)
+    except BaseException:
+        os.close(write_fd)
+        raise
+    try:
+        write_fd = _dup_fd_above_stdio(write_fd)
+    except BaseException:
+        os.close(read_fd)
+        raise
+    return read_fd, write_fd
+
+
+_stuck_reap_lock = threading.Lock()
+_stuck_reap_count = 0
+
+
+def stuck_reap_count() -> int:
+    with _stuck_reap_lock:
+        return _stuck_reap_count
+
+
+def _waitpid_exitcode(pid: int, *, hard_cap_s: float | None = None) -> int:
+    if sys.platform == "win32":
+        return 0
+    deadline = None if hard_cap_s is None else time.monotonic() + hard_cap_s
+    poll_interval = 0.01
+    while True:
+        try:
+            waited_pid, status = os.waitpid(pid, os.WNOHANG)
+        except InterruptedError:
+            continue
+        except ChildProcessError:
+            return 255
+        if waited_pid == pid:
+            return os.waitstatus_to_exitcode(status)
+        if deadline is not None and time.monotonic() >= deadline:
+            with _stuck_reap_lock:
+                global _stuck_reap_count
+                _stuck_reap_count += 1
+            _logger.error(
+                "sandbox_helper reap of pid %d gave up waiting after %.1fs; the child may be "
+                "stuck in uninterruptible sleep",
+                pid,
+                hard_cap_s,
+            )
+            return 255
+        sleep_for = (
+            poll_interval
+            if deadline is None
+            else min(poll_interval, max(0.0, deadline - time.monotonic()))
+        )
+        time.sleep(sleep_for)
+        poll_interval = min(poll_interval * 2, 1.0)
+
+
+def _kill_group_and_reap(pid: int) -> None:
+    if sys.platform == "win32":
+        return
+    if _kill_spawned_group(pid):
+        _waitpid_exitcode(pid, hard_cap_s=_REAP_HARD_CAP_SECONDS)
+    else:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+def _cleanup_abandoned_spawn_result(spawned: tuple[int, int, int]) -> None:
+    pid, out_fd, err_fd = spawned
+    with contextlib.suppress(OSError):
+        os.close(out_fd)
+    with contextlib.suppress(OSError):
+        os.close(err_fd)
+    try:
+        _submit_to_executor("reap", _kill_group_and_reap, pid)
+    except PosixSpawnBackpressureError:
+        submit_reap_overflow(_kill_group_and_reap, pid)
+
+
+def _invoke_posix_spawn(
+    executable: str,
+    argv: list[str],
+    env: dict[str, str],
+    file_actions: list[tuple[int, ...]],
+    *,
+    setsid: bool,
+) -> int:
+    global _posix_spawn_setsid_unavailable
+    restore = _posix_restore_signals()
+    if setsid and not _posix_spawn_setsid_unavailable:
+        try:
+            return os.posix_spawn(
+                executable,
+                argv,
+                env,
+                file_actions=file_actions,
+                setsid=True,
+                setsigdef=restore,
+                setsigmask=(),
+            )
+        except NotImplementedError as error:
+            if "setsid" in str(error).lower():
+                with _refused_lock:
+                    _posix_spawn_setsid_unavailable = True
+            else:
+                _mark_posix_spawn_refused(error)
+                raise
+    try:
+        if setsid:
+            return os.posix_spawn(
+                executable,
+                argv,
+                env,
+                file_actions=file_actions,
+                setpgroup=0,
+                setsigdef=restore,
+                setsigmask=(),
+            )
+        return os.posix_spawn(
+            executable,
+            argv,
+            env,
+            file_actions=file_actions,
+            setsigdef=restore,
+            setsigmask=(),
+        )
+    except NotImplementedError as error:
+        _mark_posix_spawn_refused(error)
+        raise
+
+
+def _spawn_posix_direct(
+    executable: str,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    streams: Sequence[tuple[int, int]],
+    *,
+    setsid: bool = True,
+) -> int:
+    if sys.platform == "win32":
+        raise NotImplementedError("posix_spawn is unavailable on Windows")
+    for attempt in range(2):
+        close_after = sorted({
+            *{source for source, _ in streams if source > _STDERR_DESCRIPTOR},
+            *_inheritable_descriptors(),
+        })
+        file_actions: list[tuple[int, ...]] = [
+            *((os.POSIX_SPAWN_DUP2, source, target) for source, target in streams),
+            *((os.POSIX_SPAWN_CLOSE, descriptor) for descriptor in close_after),
+        ]
+        try:
+            return _invoke_posix_spawn(
+                executable, list(argv), dict(env), file_actions, setsid=setsid
+            )
+        except OSError as error:
+            if error.errno != errno.EBADF or attempt:
+                raise
+    raise AssertionError("unreachable")
+
 
 def _spawn_shell_prelude(
     arguments: list[str], env: Mapping[str, str], streams: list[tuple[int, int]]
 ) -> int:
-    for attempt in range(2):
-        kept = {source for source, _ in streams}
+    return _spawn_posix_direct(
+        "/bin/sh", ["/bin/sh", "-c", _CHDIR_PRELUDE, *arguments], env, streams
+    )
+
+
+def _spawn_shell_off_loop(
+    argv: Sequence[str],
+    cwd: str | Path,
+    env: Mapping[str, str],
+    owned_stdin: int | None,
+    cancelled: threading.Event,
+    state_lock: threading.Lock,
+) -> tuple[int, int, int]:
+    stdin_fd = owned_stdin
+    try:
+        if cancelled.is_set():
+            raise _SpawnAbortedError
+        folder = _resolve_spawn_folder(cwd)
+        executable = _executable(argv[0], folder, env)
+        if cancelled.is_set():
+            raise _SpawnAbortedError
+        if stdin_fd is None:
+            stdin_fd = _dup_fd_above_stdio(closed_input())
+        stdout_read, stdout_write, stderr_read, stderr_write = _open_stdio_pipes()
         try:
-            return os.posix_spawn(
-                "/bin/sh",
-                ["/bin/sh", "-c", _CHDIR_PRELUDE, *arguments],
-                dict(env),
-                file_actions=[
-                    *(
-                        (os.POSIX_SPAWN_DUP2, source, target)
-                        for source, target in streams
-                    ),
-                    *(
-                        (os.POSIX_SPAWN_CLOSE, descriptor)
-                        for descriptor in _inheritable_descriptors()
-                        if descriptor not in kept
-                    ),
-                ],
-                setsid=True,
-                setsigdef=(signal.SIGPIPE, signal.SIGXFSZ),
+            if cancelled.is_set():
+                raise _SpawnAbortedError
+            pid = _spawn_shell_prelude(
+                [folder, executable, *argv[1:]],
+                env,
+                [(stdin_fd, 0), (stdout_write, 1), (stderr_write, 2)],
             )
-        except OSError as error:
-            # macOS fails the spawn when a descriptor to close was closed
-            # since it was listed: list them again.
-            if error.errno != errno.EBADF or attempt:
-                raise
-    raise AssertionError("unreachable")
+        except BaseException:
+            os.close(stdout_read)
+            os.close(stderr_read)
+            raise
+        finally:
+            os.close(stdout_write)
+            os.close(stderr_write)
+    finally:
+        if stdin_fd is not None:
+            os.close(stdin_fd)
+    with state_lock:
+        if cancelled.is_set():
+            os.close(stdout_read)
+            os.close(stderr_read)
+            _kill_group_and_reap(pid)
+            raise _SpawnAbortedError
+    return pid, stdout_read, stderr_read
+
+
+def _open_stdio_pipes() -> tuple[int, int, int, int]:
+    stdout_read, stdout_write = _pipe_above_stdio()
+    try:
+        stderr_read, stderr_write = _pipe_above_stdio()
+    except BaseException:
+        os.close(stdout_read)
+        os.close(stdout_write)
+        raise
+    return stdout_read, stdout_write, stderr_read, stderr_write
+
+
+def _poll_waitpid_exitcode(pid: int) -> int | None:
+    if sys.platform == "win32":
+        return None
+    try:
+        waited_pid, status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return 255
+    if waited_pid == pid:
+        return os.waitstatus_to_exitcode(status)
+    return None
+
+
+async def _attach_spawned_pipes(
+    loop: asyncio.AbstractEventLoop, pid: int, stdout_read: int, stderr_read: int
+) -> tuple[
+    list[asyncio.StreamReader], list[asyncio.BaseTransport], asyncio.Future[int]
+]:
+    exited: asyncio.Future[int] = loop.create_future()
+    transports: list[asyncio.BaseTransport] = []
+    readers: list[asyncio.StreamReader] = []
+    remaining_fds = [stdout_read, stderr_read]
+    reaper_started = False
+    try:
+        threading.Thread(
+            target=_reap, args=(pid, loop, exited), name=f"reap-{pid}", daemon=True
+        ).start()
+        reaper_started = True
+        while remaining_fds:
+            descriptor = remaining_fds.pop(0)
+            reader, transport = await _pipe_reader(loop, descriptor)
+            transports.append(transport)
+            readers.append(reader)
+    except BaseException:
+        for transport in transports:
+            transport.close()
+        for descriptor in remaining_fds:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+        if not reaper_started:
+            await asyncio.shield(_run_reap_in_executor(pid))
+        elif sys.platform != "win32":
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
+        raise
+    return readers, transports, exited
+
+
+def _child_exited_unreaped(pid: int) -> bool | None:
+    if sys.platform == "win32" or (
+        sys.platform == "darwin" and sys.version_info < (3, 13)
+    ):
+        return None
+    if (
+        hasattr(os, "waitid")
+        and hasattr(os, "P_PID")
+        and hasattr(os, "WEXITED")
+        and hasattr(os, "WNOHANG")
+        and hasattr(os, "WNOWAIT")
+    ):
+        try:
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return True
+        except OSError:
+            return None
+        return info is not None and info.si_pid == pid
+    return None
+
+
+def _resolve_captured_executable(name: str, env: Mapping[str, str]) -> str:
+    if os.sep in name:
+        return name
+    found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(env)))
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", name)
+    return found
+
+
+def _spawn_captured_process(
+    argv: Sequence[str], env: Mapping[str, str], *, combine_stderr: bool
+) -> tuple[int, int, int | None]:
+    executable = _resolve_captured_executable(argv[0], env)
+    stdin_fd = _dup_fd_above_stdio(closed_input())
+    stdout_read = -1
+    stdout_write = -1
+    stderr_read: int | None = None
+    stderr_write: int | None = None
+    try:
+        stdout_read, stdout_write = _pipe_above_stdio()
+        if not combine_stderr:
+            stderr_read, stderr_write = _pipe_above_stdio()
+        streams: list[tuple[int, int]] = [(stdin_fd, 0), (stdout_write, 1)]
+        if combine_stderr:
+            streams.append((stdout_write, 2))
+        else:
+            assert stderr_write is not None
+            streams.append((stderr_write, 2))
+        pid = _spawn_posix_direct(executable, argv, env, streams, setsid=True)
+    except BaseException:
+        if stdout_read >= 0:
+            os.close(stdout_read)
+        if stderr_read is not None:
+            os.close(stderr_read)
+        raise
+    finally:
+        os.close(stdin_fd)
+        if stdout_write >= 0:
+            os.close(stdout_write)
+        if stderr_write is not None:
+            os.close(stderr_write)
+    return pid, stdout_read, stderr_read
+
+
+def _read_pipe_chunk(descriptor: int) -> bytes | None:
+    try:
+        return os.read(descriptor, 65_536)
+    except InterruptedError:
+        return None
+    except OSError:
+        return b""
+
+
+def _probe_child_done(
+    pid: int, reaped_state: list[int | None], *, allow_reap: bool = False
+) -> bool:
+    if reaped_state[0] is not None:
+        return True
+    probed = _child_exited_unreaped(pid)
+    if probed is True:
+        return True
+    if probed is None:
+        if not allow_reap and (
+            sys.platform == "win32"
+            or (sys.platform == "darwin" and sys.version_info < (3, 13))
+        ):
+            return False
+        reaped_state[0] = _poll_waitpid_exitcode(pid)
+        return reaped_state[0] is not None
+    return False
+
+
+class _Poller(Protocol):
+    def register(self, fd: int, eventmask: int = ..., /) -> None: ...
+    def unregister(self, fd: int, /) -> None: ...
+    def poll(self, timeout: float | None = ..., /) -> list[tuple[int, int]]: ...
+
+
+def _open_captured_poller(
+    stdout_read: int, stderr_read: int | None
+) -> tuple[_Poller, set[int]]:
+    if sys.platform == "win32":
+        raise NotImplementedError("poll is unavailable on Windows")
+    poller = select.poll()
+    poll_mask = select.POLLIN | select.POLLHUP | select.POLLERR
+    open_fds = {stdout_read}
+    poller.register(stdout_read, poll_mask)
+    if stderr_read is not None:
+        open_fds.add(stderr_read)
+        poller.register(stderr_read, poll_mask)
+    return poller, open_fds
+
+
+def _drain_captured_output(
+    pid: int,
+    stdout_read: int,
+    stderr_read: int | None,
+    *,
+    timeout: float,
+    max_bytes: int | None,
+    reaped_state: list[int | None],
+) -> tuple[bool, bool, bytes]:
+    if sys.platform == "win32":
+        return False, False, b""
+    poller, open_fds = _open_captured_poller(stdout_read, stderr_read)
+    child_done = False
+    chunks: list[bytes] = []
+    size = 0
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not child_done:
+            child_done = _probe_child_done(pid, reaped_state, allow_reap=not open_fds)
+        if not open_fds:
+            if child_done:
+                return True, False, b"".join(chunks)
+            time.sleep(min(remaining, 0.01))
+            continue
+        try:
+            events = poller.poll(
+                0 if child_done else max(1, int(min(remaining, 0.1) * 1000))
+            )
+        except InterruptedError:
+            continue
+        if not events:
+            if child_done:
+                return True, True, b"".join(chunks)
+            continue
+        for descriptor, _event_mask in events:
+            chunk = _read_pipe_chunk(descriptor)
+            if chunk is None:
+                continue
+            if not chunk:
+                open_fds.discard(descriptor)
+                poller.unregister(descriptor)
+                continue
+            if descriptor == stdout_read:
+                chunks.append(chunk)
+                size += len(chunk)
+                if max_bytes is not None and size > max_bytes:
+                    return False, bool(open_fds), b""
+    return False, bool(open_fds), b""
+
+
+def _run_posix_captured(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float,
+    combine_stderr: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[int, bytes] | None:
+    if sys.platform == "win32":
+        raise NotImplementedError("posix_spawn is unavailable on Windows")
+    spawn_env: Mapping[str, str] = os.environ if env is None else env
+    pid, stdout_read, stderr_read = _spawn_captured_process(
+        argv, spawn_env, combine_stderr=combine_stderr
+    )
+    reaped_state: list[int | None] = [None]
+    completed = False
+    held_pipes = False
+    output = b""
+    try:
+        completed, held_pipes, output = _drain_captured_output(
+            pid,
+            stdout_read,
+            stderr_read,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            reaped_state=reaped_state,
+        )
+    finally:
+        os.close(stdout_read)
+        if stderr_read is not None:
+            os.close(stderr_read)
+        if reaped_state[0] is None or held_pipes:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+        if reaped_state[0] is None:
+            reaped_state[0] = _waitpid_exitcode(pid, hard_cap_s=_REAP_HARD_CAP_SECONDS)
+    if not completed or reaped_state[0] is None:
+        return None
+    return reaped_state[0], output
 
 
 def _executable(name: str, folder: str, env: Mapping[str, str]) -> str:
@@ -2448,13 +3564,30 @@ def _inheritable_descriptors() -> list[int]:
     listing = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     descriptors: list[int] = []
     for entry in os.listdir(listing):
+        if not entry.isdigit():
+            continue
         descriptor = int(entry)
         if descriptor <= _STDERR_DESCRIPTOR:
             continue
-        with contextlib.suppress(OSError):  # the listing's own, now closed
+        with contextlib.suppress(OSError):
             if os.get_inheritable(descriptor):
                 descriptors.append(descriptor)
     return descriptors
+
+
+def _kill_spawned_group(pid: int) -> bool:
+    """Send ``SIGKILL`` to a spawned command's process group.
+
+    Returns ``True`` when the signal was delivered or the group had already
+    exited, and ``False`` when another OS error prevented signalling it.
+    """
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _reap(
@@ -2471,17 +3604,21 @@ def _reap(
 
 async def _pipe_reader(
     loop: asyncio.AbstractEventLoop, descriptor: int
-) -> asyncio.StreamReader:
+) -> tuple[asyncio.StreamReader, asyncio.ReadTransport]:
     reader = asyncio.StreamReader(loop=loop)
     try:
         pipe = os.fdopen(descriptor, "rb", buffering=0)
     except BaseException:
         os.close(descriptor)
         raise
-    await loop.connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader, loop=loop), pipe
-    )
-    return reader
+    try:
+        transport, _ = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader, loop=loop), pipe
+        )
+    except BaseException:
+        pipe.close()
+        raise
+    return reader, transport
 
 
 def closed_input() -> int:
@@ -2586,12 +3723,23 @@ async def collect_bash(
             "timed_out": timed_out,
         }
     finally:
-        await kill(process)
-        for task in (exited, readers):
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+        try:
+            await kill(process)
+            for task in (exited, readers):
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+        finally:
+            if isinstance(process, SpawnedProcess):
+                process.close_output()
+            else:
+                transport: object = getattr(process, "_transport", None)
+                if (
+                    isinstance(transport, asyncio.BaseTransport)
+                    and not transport.is_closing()
+                ):
+                    transport.close()
 
 
 async def run_bash(
@@ -2623,7 +3771,7 @@ async def run_bash(
     resolved = resolve_posix_shell(shell, base)
     warnings: list[str] = []
     if login_env:
-        login = login_shell(
+        login = await _run_login_shell_in_executor(
             resolved, base, session_id=session_id, on_failure=warnings.append
         )
         base = login.env
@@ -2913,7 +4061,7 @@ if sys.platform.startswith("linux"):
         pass
 if hasattr(signal, "pthread_sigmask"):
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
-for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+for name in ("SIGPIPE", "SIGXFSZ"):
     number = getattr(signal, name, None)
     if number is not None:
         signal.signal(number, signal.SIG_DFL)
@@ -3204,18 +4352,36 @@ def _proc_process_table() -> dict[int, tuple[int, int, bool]]:
 
 
 def _ps_process_table() -> dict[int, tuple[int, int, bool]]:
-    try:
-        completed = subprocess.run(
-            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="],
-            input=b"",
-            capture_output=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {}
+    raw_stdout: bytes | None = None
+    if sys.platform != "win32" and _posix_spawn_usable():
+        ps = shutil.which("ps")
+        if ps is not None:
+            try:
+                posix_result = _run_posix_captured(
+                    [ps, "-A", "-o", "pid=,ppid=,pgid=,stat="], timeout=5
+                )
+            except NotImplementedError:
+                pass
+            except OSError:
+                return {}
+            else:
+                if posix_result is None:
+                    return {}
+                raw_stdout = posix_result[1]
+    if raw_stdout is None:
+        try:
+            completed = subprocess.run(
+                ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat="],
+                input=b"",
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        raw_stdout = completed.stdout
     table: dict[int, tuple[int, int, bool]] = {}
-    for line in completed.stdout.decode("ascii", errors="replace").splitlines():
+    for line in raw_stdout.decode("ascii", errors="replace").splitlines():
         fields = line.split()
         if len(fields) < 4:  # noqa: PLR2004
             continue
@@ -3805,35 +4971,110 @@ def _process_server_endpoint(directory: str, session_id: str) -> dict[str, Any]:
         return _start_process_server(directory, session_id)
 
 
+_DETACHED_PROCESS_SERVER_PIDS: set[int] = set()
+_DETACHED_PROCESS_SERVER_LOCK = threading.Lock()
+
+
+def _reap_detached_process_servers() -> None:
+    if sys.platform == "win32":
+        return
+    with _DETACHED_PROCESS_SERVER_LOCK:
+        pending = list(_DETACHED_PROCESS_SERVER_PIDS)
+    reaped: list[int] = []
+    for pid in pending:
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            reaped.append(pid)
+        except OSError:
+            continue
+        else:
+            if waited_pid == pid:
+                reaped.append(pid)
+    if reaped:
+        with _DETACHED_PROCESS_SERVER_LOCK:
+            for pid in reaped:
+                _DETACHED_PROCESS_SERVER_PIDS.discard(pid)
+
+
+def _wait_for_spawned_process_server(
+    directory: str, session_id: str, pid: int
+) -> dict[str, object]:
+    deadline = time.monotonic() + _PROCESS_STARTUP_SECONDS
+    exited = False
+    while time.monotonic() < deadline:
+        endpoint = _read_endpoint(directory)
+        if (
+            endpoint is not None
+            and endpoint.get("pid") == pid
+            and _answers(endpoint, session_id)
+        ):
+            with _DETACHED_PROCESS_SERVER_LOCK:
+                _DETACHED_PROCESS_SERVER_PIDS.add(pid)
+            return endpoint
+        if _poll_waitpid_exitcode(pid) is not None:
+            exited = True
+            break
+        time.sleep(0.02)
+    if not exited:
+        _kill_group_and_reap(pid)
+    raise OSError(f"Background process server did not start: {_log_tail(directory)}")
+
+
 def _start_process_server(directory: str, session_id: str) -> dict[str, Any]:
+    _reap_detached_process_servers()
     token = secrets.token_urlsafe(32)
+    argv = [
+        sys.executable,
+        "-I",
+        os.path.abspath(__file__),
+        PROCESS_SERVER_ARGUMENT,
+        "--session-id",
+        session_id,
+    ]
+    spawn_env = {**os.environ, _PROCESS_TOKEN_ENV: token}
     log = os.open(
         os.path.join(directory, "server.log"),
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
         0o600,
     )
-    stdin = closed_input()
+    stdin = -1
+    spawned_pid: int | None = None
+    process: subprocess.Popen[bytes] | None = None
     try:
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                os.path.abspath(__file__),
-                PROCESS_SERVER_ARGUMENT,
-                "--session-id",
-                session_id,
-            ],
-            cwd=directory,
-            env={**os.environ, _PROCESS_TOKEN_ENV: token},
-            stdin=stdin,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            start_new_session=True,
-        )
+        stdin = closed_input()
+        if sys.platform != "win32" and _posix_spawn_usable():
+            raw_log, log = log, -1
+            log = _dup_fd_above_stdio(raw_log)
+            raw_stdin, stdin = stdin, -1
+            stdin = _dup_fd_above_stdio(raw_stdin)
+            try:
+                spawned_pid = _spawn_shell_prelude(
+                    [_resolve_spawn_folder(directory), *argv],
+                    spawn_env,
+                    [(stdin, 0), (log, 1), (log, 2)],
+                )
+            except NotImplementedError:
+                spawned_pid = None
+        if spawned_pid is None:
+            process = subprocess.Popen(
+                argv,
+                cwd=directory,
+                env=spawn_env,
+                stdin=stdin,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+            )
     finally:
-        os.close(stdin)
-        os.close(log)
+        if stdin >= 0:
+            os.close(stdin)
+        if log >= 0:
+            os.close(log)
+    if spawned_pid is not None:
+        return _wait_for_spawned_process_server(directory, session_id, spawned_pid)
+    assert process is not None
     deadline = time.monotonic() + _PROCESS_STARTUP_SECONDS
     while time.monotonic() < deadline:
         endpoint = _read_endpoint(directory)
@@ -3857,19 +5098,33 @@ def _shut_down_process_server(
 ) -> dict[str, Any]:
     endpoint = _read_endpoint(directory)
     if endpoint is None:
+        _reap_detached_process_servers()
         return _process_success({})
     try:
         response = _send_process_frame(endpoint, frame, timeout)
     except _RefusedAtConnectError:
         with _startup_lock(directory):
             _remove_unowned_endpoint(directory)
+        _reap_detached_process_servers()
         return _process_success({})
     deadline = time.monotonic() + _PROCESS_STARTUP_SECONDS
+    server_pid = endpoint.get("pid")
     while time.monotonic() < deadline:
         current = _read_endpoint(directory)
-        if current is None or current.get("pid") != endpoint.get("pid"):
+        if current is None or current.get("pid") != server_pid:
             break
         time.sleep(0.02)
+    if isinstance(server_pid, int):
+        with _DETACHED_PROCESS_SERVER_LOCK:
+            tracked = server_pid in _DETACHED_PROCESS_SERVER_PIDS
+        if tracked:
+            while time.monotonic() < deadline:
+                if _poll_waitpid_exitcode(server_pid) is not None:
+                    with _DETACHED_PROCESS_SERVER_LOCK:
+                        _DETACHED_PROCESS_SERVER_PIDS.discard(server_pid)
+                    break
+                time.sleep(0.01)
+    _reap_detached_process_servers()
     return response
 
 
@@ -4100,7 +5355,14 @@ def main(argv: Sequence[str]) -> int:
             "ok": True,
             "result": _run_operation(argv[0], request),
         }
-    except (OSError, UnicodeError, ValueError, ShellNotFoundError, TimeoutError) as exc:
+    except (
+        OSError,
+        UnicodeError,
+        ValueError,
+        ShellNotFoundError,
+        TimeoutError,
+        PosixSpawnBackpressureError,
+    ) as exc:
         response = {"ok": False, "error": str(exc)}
     sys.stdout.write(json.dumps(response, ensure_ascii=True))
     sys.stdout.flush()

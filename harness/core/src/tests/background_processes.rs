@@ -185,7 +185,7 @@ fn programmatic_background_process_route_matrix_survives_restore() {
         .collect::<Vec<_>>();
     let checkpoint = session.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
 
     // Assert
@@ -357,7 +357,7 @@ fn background_process_hooks_use_the_canonical_runtime_identity() {
         .to_string();
     let checkpoint = session.checkpoint().expect("hook checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("hook checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("hook checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("hook checkpoint decodes");
     let mut restored =
         HarnessSession::restore(config, decoded, 0).expect("hook checkpoint restores");
     let hook_result = json!({

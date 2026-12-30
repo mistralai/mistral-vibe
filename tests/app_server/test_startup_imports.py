@@ -134,3 +134,78 @@ asyncio.run(first_use())
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.timeout(60)
+def test_acp_entrypoint_and_initialize_defer_heavy_unused_modules(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "vibe"
+    home.mkdir(mode=0o700)
+    script = """
+import atexit, sys
+import vibe.acp.entrypoint as ep
+
+assert "vibe.core.tools.builtins.web_fetch" not in sys.modules
+_DEFERRED = (
+    "bs4",
+    "soupsieve",
+    "markdownify",
+    "vibe.app_server.web_tools._html",
+    "vibe.app_server.web_tools._ssrf",
+    "vibe.app_server._unified_harness_backend_adapter",
+    "vibe.app_server._plugins",
+    "vibe.core.plugins._native",
+    "vibe.core.tools.builtins.windows_shell",
+    "vibe.app_server._local_plugins_controller",
+    "vibe.app_server._local_skills_controller",
+)
+atexit.register(
+    lambda: (loaded := [m for m in _DEFERRED if m in sys.modules])
+    and print(f"EAGER:{loaded}", file=sys.stderr)
+)
+ep.main()
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "VIBE_HOME": str(home),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
+            "VIBE_TEST_DISABLE_KEYRING": "1",
+        },
+        text=True,
+    )
+    assert proc.stdin and proc.stdout and proc.stderr
+    proc.stdin.write(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":'
+        '{"protocolVersion":1,"clientCapabilities":{},'
+        '"clientInfo":{"name":"test","version":"1"}}}\n'
+    )
+    proc.stdin.flush()
+    response = proc.stdout.readline()
+    proc.stdin.close()
+    proc.wait(timeout=30)
+    stderr = proc.stderr.read()
+    assert '"protocolVersion"' in response, (
+        f"unexpected response: {response!r}\n{stderr}"
+    )
+    assert "EAGER:" not in stderr, stderr
+
+
+def test_host_lazy_method_sets_match_controllers() -> None:
+    from vibe.app_server._host import (
+        LOCAL_PLUGIN_METHODS as HOST_PLUGIN_METHODS,
+        LOCAL_SKILL_METHODS as HOST_SKILL_METHODS,
+    )
+    from vibe.app_server._local_plugins_controller import LOCAL_PLUGIN_METHODS
+    from vibe.app_server._local_skills_controller import LOCAL_SKILL_METHODS
+
+    assert HOST_PLUGIN_METHODS == LOCAL_PLUGIN_METHODS
+    assert HOST_SKILL_METHODS == LOCAL_SKILL_METHODS

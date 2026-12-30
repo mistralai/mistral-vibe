@@ -28,7 +28,15 @@ pub(super) fn run_command(
         "/exit" => return true,
         "/login" => super::login::run(app, client),
         "/logout" => super::logout::run(app, client),
-        "/config" => config::open(app, client, config_tx),
+        "/config" => config::open(app, client, config_tx, None),
+        "/sandbox" if app.config_screen.sandbox_available => {
+            config::open(app, client, config_tx, Some("/sandbox"));
+        }
+        "/sandbox" => ui::notice::show_sticky(
+            app,
+            Severity::Warning,
+            "The /sandbox shortcut is disabled for this session.",
+        ),
         "/release-notes" | "/whatsnew" => crate::release_notes::open(app),
         "/voice" => crate::voice_app::open(app),
         "/proxy-setup" => crate::proxy_setup::open(app, client),
@@ -64,6 +72,7 @@ pub(super) fn run_command(
         "/clear" | "/new" | "/clean" => clear_history(app, client, value),
         "/compact" => super::compact::start_compact(app, client, value, false),
         "/copy" => copy_last_agent_message(app),
+        "/export" => super::export::command(app, client, command_args(value)),
         "/find" => crate::transcript_search::command(app, command_args(value)),
         "/raw" => super::raw::command(app, command_args(value)),
         "/paste-image" => paste_image::request(app, true, false),

@@ -395,7 +395,7 @@ async def test_tool_defaults_can_be_written_to_discovered_layer() -> None:
 @pytest.mark.asyncio
 async def test_agent_profile_layer_overrides_runtime_overrides() -> None:
     orchestrator = await build_default_orchestrator({
-        "bypass_tool_permissions": False,
+        "include_commit_signature": False,
         "disabled_tools": ["runtime-disabled"],
     })
 
@@ -412,7 +412,7 @@ async def test_agent_profile_layer_overrides_runtime_overrides() -> None:
 
     result = await orchestrator.set_field(
         "",
-        {"bypass_tool_permissions": True, "disabled_tools": ["agent-disabled"]},
+        {"include_commit_signature": True, "disabled_tools": ["agent-disabled"]},
         reason="agent profile changed",
         target_layer=AgentProfileLayer.NAME,
     )
@@ -420,7 +420,7 @@ async def test_agent_profile_layer_overrides_runtime_overrides() -> None:
     assert result == []
     assert orchestrator.config.enabled_tools == []
     assert "write_file" not in orchestrator.config.tools
-    assert orchestrator.config.bypass_tool_permissions is True
+    assert orchestrator.config.include_commit_signature is True
     assert orchestrator.config.disabled_tools == ["runtime-disabled", "agent-disabled"]
 
 

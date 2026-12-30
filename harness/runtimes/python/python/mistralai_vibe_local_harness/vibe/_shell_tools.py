@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+import functools
 import json
 import logging
 import sys
@@ -22,7 +23,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolSucceededEvent,
     RustToolSuccessResult,
 )
-from mistralai_vibe_local_harness.vibe import _sandbox_helper
+from mistralai_vibe_local_harness.vibe import _posix_spawn, _sandbox_helper
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalRuntimeAdapterConfig,
     ToolOutputDelta,
@@ -228,6 +229,11 @@ async def execute_shell_tool(
         ended = True
         return _succeeded(action, result.model_dump(mode="json"))
     except (OSError, TimeoutError, ValidationError, ValueError) as exc:
+        return _failed(action, str(exc))
+    except (
+        _posix_spawn.PosixSpawnBackpressureError,
+        _sandbox_helper.PosixSpawnBackpressureError,
+    ) as exc:
         return _failed(action, str(exc))
     finally:
         if emitter is not None:
@@ -487,11 +493,14 @@ async def _spawn_bash_command(
         # command gets from its sandbox; a bash call has no variables of its
         # own. The fixed non-interactive settings win over what it sets. The
         # command first sources the functions and aliases the profile defined.
-        login = await asyncio.to_thread(
-            _sandbox_helper.login_shell,
-            argv[0],
-            {**base, **config.env},
-            on_failure=logger.warning,
+        login = await _posix_spawn.run_in_executor(
+            "captured",
+            functools.partial(
+                _sandbox_helper.login_shell,
+                argv[0],
+                {**base, **config.env},
+                on_failure=logger.warning,
+            ),
         )
         env = _sandbox_helper.shell_env(login.env, {}, windows=False)
         argv = [*argv[:-1], login.command(argv[-1])]

@@ -367,6 +367,43 @@ class HarnessSessionDeleteError(HarnessSessionError):
         )
 
 
+class HarnessRewindConflictError(HarnessSessionError):
+    """The conversation changed while it was being rewound, or an earlier
+    rewind to the same user entry already landed.
+    """
+
+    def __init__(self, *, already_rewound_entry_id: str | None = None) -> None:
+        if already_rewound_entry_id is None:
+            super().__init__(
+                "rewind_conflict",
+                "The conversation changed while it was being rewound; try again.",
+            )
+            return
+        super().__init__(
+            "rewind_conflict",
+            "The conversation was already rewound to this message.",
+            details={"reason": "already_rewound", "entry_id": already_rewound_entry_id},
+        )
+
+
+class HarnessSessionClosedDuringCutError(HarnessSessionError):
+    """The Session was deleted or shut down while a rewind or summary cut it.
+
+    Shares ``session_busy`` with ``HarnessSessionBusyError``: the Session is
+    not available to this caller, and a retry finds it gone or reopened.
+    """
+
+    def __init__(
+        self, session_id: str, operation: Literal["rewind", "summarize"]
+    ) -> None:
+        cut = "rewind" if operation == "rewind" else "summary"
+        super().__init__(
+            "session_busy",
+            f"Session was deleted or shut down during the {cut}: {session_id}",
+            details={"reason": "closed_during_cut", "session_id": session_id},
+        )
+
+
 class HarnessSummaryConflictError(HarnessSessionError):
     """The conversation changed while a summary of it was being written."""
 
@@ -395,7 +432,9 @@ __all__ = [
     "HarnessPluginRewriteBusyError",
     "HarnessReplayDivergenceError",
     "HarnessResourceLockError",
+    "HarnessRewindConflictError",
     "HarnessSessionBusyError",
+    "HarnessSessionClosedDuringCutError",
     "HarnessSessionDeleteError",
     "HarnessSessionError",
     "HarnessSessionExistsError",

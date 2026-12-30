@@ -15,10 +15,11 @@ from collections.abc import (
     Sequence,
 )
 import concurrent.futures
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace as dataclass_replace
 from functools import lru_cache, partial, wraps
 import inspect
+from itertools import groupby
 import json
 import logging
 import os
@@ -87,6 +88,7 @@ from mistralai_vibe_local_harness.session_protocol import (
     TitleSource,
     TurnQueue,
 )
+from mistralai_vibe_local_harness.vibe._cancellation import finish_despite_cancellation
 from mistralai_vibe_local_harness.vibe._connector_actions import (
     build_connector_action_executor,
 )
@@ -98,6 +100,7 @@ from mistralai_vibe_local_harness.vibe._connector_models import (
     ConnectorRuntimeEventSink,
     ResolvedConnectorCatalog,
     ResolvedConnectorSelection,
+    identical_connector_values,
 )
 from mistralai_vibe_local_harness.vibe._connector_runtime import (
     ConnectorRuntime,
@@ -114,9 +117,12 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessChildSessionRequiresParentError,
     HarnessForkEntryNotFoundError,
     HarnessInvalidMigrationSourceError,
+    HarnessInvalidSessionStoreError,
     HarnessNotImplementedError,
     HarnessReplayDivergenceError,
+    HarnessRewindConflictError,
     HarnessSessionBusyError,
+    HarnessSessionClosedDuringCutError,
     HarnessSessionDeleteError,
     HarnessSessionError,
     HarnessSessionExistsError,
@@ -222,6 +228,7 @@ from mistralai_vibe_local_harness.vibe._route_profile import default_model_facts
 from mistralai_vibe_local_harness.vibe._runtime import (
     USER_QUESTION_GROUP,
     USER_QUESTION_TOOL,
+    ContextReplacementRefusedError,
     DurableSessionRuntime,
     read_finished_process_output,
 )
@@ -368,6 +375,7 @@ class LegacyImportSource:
     approval_policy: str | None = None
     reasoning_effort: str | None = None
     completion_catalogue: str | None = None
+    refused_image_limit: str | None = None
     error: str | None = None
 
     def pin(self, pin: SessionPin) -> str | None:
@@ -440,6 +448,55 @@ class HarnessSessionListItem:
     active_model: str | None = None
     reasoning_effort: str | None = None
     read_only_reason: ReadOnlyReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ConnectorAuthority:
+    """The connector catalog and selection a Host serves, with their policy
+    digest and the gateway factory that opens them.
+
+    The digest is computed from exactly these inputs, and all four are
+    replaced together, so a reader always finds a digest and a gateway factory
+    that match its catalog.
+    """
+
+    catalog: ResolvedConnectorCatalog
+    selection: ResolvedConnectorSelection
+    gateway_authority_digest: str | None
+    policy_digest: str | None
+    gateway_factory: ConnectorGatewayFactory
+
+    @classmethod
+    def of(
+        cls,
+        catalog: ResolvedConnectorCatalog,
+        selection: ResolvedConnectorSelection,
+        gateway_authority_digest: str | None,
+        gateway_factory: ConnectorGatewayFactory,
+    ) -> _ConnectorAuthority:
+        return cls(
+            catalog,
+            selection,
+            gateway_authority_digest,
+            None
+            if gateway_authority_digest is None
+            else connector_policy_digest_of(
+                catalog, selection, gateway_authority_digest
+            ),
+            gateway_factory,
+        )
+
+    def serves(
+        self,
+        catalog: ResolvedConnectorCatalog,
+        selection: ResolvedConnectorSelection,
+        gateway_authority_digest: str | None,
+    ) -> bool:
+        return (
+            self.gateway_authority_digest == gateway_authority_digest
+            and identical_connector_values(self.selection, selection)
+            and identical_connector_values(self.catalog, catalog)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,6 +629,23 @@ class _LoadedSessionEntry:
     close_requested: bool = False
     state: Literal["open", "evicting", "closing"] = "open"
     closed: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnedCleanupClaim:
+    session_id: str
+    maintenance: asyncio.Event
+    lease: SessionLease
+
+
+@dataclass(frozen=True, slots=True)
+class _PinnedCleanupClaim:
+    session_id: str
+    entry: _LoadedSessionEntry
+
+
+type _CleanupSessionClaim = _OwnedCleanupClaim | _PinnedCleanupClaim
+type _PruneCandidate = tuple[str, str, str, int]
 
 
 @dataclass(slots=True)
@@ -905,6 +979,22 @@ def _interrupted_roots(
     ]
 
 
+def _bind_local_actions(
+    runtime: DurableSessionRuntime,
+    action_adapter: _LocalActionState,
+    publish_event: Callable[[JsonObject], None],
+) -> None:
+    runtime.configure_action_executor(
+        action_adapter.execute, action_adapter.take_approval_record
+    )
+    action_adapter.bind_post_tool_approvals(runtime.approval_for_post_tool)
+    runtime.configure_llm_call_observer(action_adapter.record_llm_iteration)
+    _bind_runtime_reads(action_adapter, runtime)
+    action_adapter.bind_notice_sink(runtime.append_public_history_entries)
+    action_adapter.bind_classification_sink(publish_event)
+    action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+
+
 def _subagents_enabled(config: RustHarnessConfig) -> bool:
     return isinstance(config.settings.tools.subagents, RustEnabledRuntimeToolFeature)
 
@@ -1002,11 +1092,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         # each build a pool and orphan one; an ``asyncio.Lock`` cannot serialise work
         # off the loop thread.
         self._mcp_stdio_pool_lock = threading.Lock()
-        self._connector_catalog: ResolvedConnectorCatalog | None = None
-        self._connector_selection: ResolvedConnectorSelection | None = None
-        self._connector_gateway_factory: ConnectorGatewayFactory | None = None
-        self._connector_gateway_authority_digest: str | None = None
-        self._connector_policy_digest: str | None = None
+        self._connector_authority: _ConnectorAuthority | None = None
+        self._connector_configures_started = 0
+        self._connector_configure_committed = 0
         self._subagent_configuration_value: ResolvedSubagentConfiguration | None = None
         # A cache, with ``_runtime_config_template_value``: read both only through
         # ``_resolved_subagents``, which resolves them once after the runtime,
@@ -1078,12 +1166,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     raise ValueError(
                         "Core and Runtime command environments do not match"
                     )
+            authority = self._connector_authority
             _require_comparable_subagent_connectors(
                 config,
                 adapter_config,
-                self._connector_catalog,
-                self._connector_selection,
-                self._connector_gateway_authority_digest,
+                authority.catalog if authority is not None else None,
+                authority.selection if authority is not None else None,
+                authority.gateway_authority_digest if authority is not None else None,
             )
             if (
                 adapter_config is not None
@@ -1245,10 +1334,17 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
     ) -> None:
         # Each turn boundary resolves the subagents again; digesting a large
         # catalog every time would hold the event loop for tens of milliseconds.
-        policy_digest = (
-            connector_policy_digest_of(catalog, selection, gateway_authority_digest)
-            if gateway_authority_digest is not None
-            else None
+        with self._subagent_configuration_lock:
+            self._connector_configures_started += 1
+            generation = self._connector_configures_started
+            previous = self._connector_authority
+        authority = (
+            dataclass_replace(previous, gateway_factory=gateway_factory)
+            if previous is not None
+            and previous.serves(catalog, selection, gateway_authority_digest)
+            else _ConnectorAuthority.of(
+                catalog, selection, gateway_authority_digest, gateway_factory
+            )
         )
         with self._subagent_configuration_lock:
             _require_comparable_subagent_connectors(
@@ -1258,11 +1354,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 selection,
                 gateway_authority_digest,
             )
-            self._connector_gateway_factory = gateway_factory
-            self._connector_catalog = catalog
-            self._connector_selection = selection
-            self._connector_gateway_authority_digest = gateway_authority_digest
-            self._connector_policy_digest = policy_digest
+            if generation < self._connector_configure_committed:
+                return
+            self._connector_configure_committed = generation
+            self._connector_authority = authority
             self._subagent_configuration_stale = True
 
     @property
@@ -1274,7 +1369,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         writes on this flag, so one session's start cannot clobber the
         catalog another session's deferred resolve already installed.
         """
-        return self._connector_catalog is not None
+        return self._connector_authority is not None
 
     def _resolve_subagents(
         self,
@@ -1304,12 +1399,17 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             return self._subagent_inputs_locked()
 
     def _subagent_inputs_locked(self) -> _SubagentInputs:
+        authority = self._connector_authority
         return _SubagentInputs(
             mcp_catalog=self._mcp_catalog,
-            connector_catalog=self._connector_catalog,
-            connector_selection=self._connector_selection,
-            connector_gateway_authority_digest=self._connector_gateway_authority_digest,
-            connector_policy_digest=self._connector_policy_digest,
+            connector_catalog=authority.catalog if authority is not None else None,
+            connector_selection=authority.selection if authority is not None else None,
+            connector_gateway_authority_digest=(
+                authority.gateway_authority_digest if authority is not None else None
+            ),
+            connector_policy_digest=(
+                authority.policy_digest if authority is not None else None
+            ),
             root_only_tools=_root_only_tool_routes(self._provided_tool_groups),
         )
 
@@ -2189,26 +2289,34 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         A rewind replaces the context the session's background processes are
         tracked in, so running ones either refuse the rewind or are stopped
         first. The model is told about each stopped process whose start the
-        rewound history keeps.
+        rewound history keeps. A turn reserved while the cut is building
+        refuses the rewind as a conflict, as a summary does.
         """
         session, runtime = await self._quiescent_root_session(session_id, "rewound")
-        stopped = await _stop_or_refuse_running_processes(
-            session,
-            "rewind",
-            entry_id,
-            stop=running_processes == "stop",
-            turn_id=turn_id,
-            before_entry_id=before_entry_id,
-        )
-        await self._cut_at_user_entry(
-            session,
-            runtime,
-            entry_id,
-            None,
-            stopped=stopped,
-            turn_id=turn_id,
-            before_entry_id=before_entry_id,
-        )
+        if turn_id is None:
+            _refuse_a_rewind_that_landed(runtime.projection, entry_id)
+        _refuse_a_turn_on_its_way(session, runtime, operation="rewind")
+        async with session.turn_start_boundary():
+            _refuse_a_turn_on_its_way(session, runtime, operation="rewind")
+            if turn_id is None:
+                _refuse_a_rewind_that_landed(runtime.projection, entry_id)
+            stopped = await _stop_or_refuse_running_processes(
+                session,
+                "rewind",
+                entry_id,
+                stop=running_processes == "stop",
+                turn_id=turn_id,
+                before_entry_id=before_entry_id,
+            )
+            await self._cut_at_user_entry(
+                session,
+                runtime,
+                entry_id,
+                None,
+                stopped=stopped,
+                turn_id=turn_id,
+                before_entry_id=before_entry_id,
+            )
         return session
 
     async def check_summarizable(
@@ -2276,11 +2384,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
         ``from_here`` replaces the user entry ``entry_id`` and everything after
         it, keeping the conversation before it; the public history ends with a
-        ``summary`` checkpoint. ``up_to_here`` replaces everything before the
-        entry's turn, keeping the entry and what follows; the public history
-        starts with the checkpoint. ``summary`` is the text the checkpoint
-        shows, ``message`` the user message the model reads in place of the
-        replaced part. Files are left as they are.
+        ``summary`` checkpoint, unless a child result the replacement carries
+        (see below) adds its own entry after it. ``up_to_here`` replaces
+        everything before the entry's turn, keeping the entry and what
+        follows; the public history starts with the checkpoint. ``summary``
+        is the text the checkpoint shows, ``message`` the user message the
+        model reads in place of the replaced part. Files are left as they
+        are.
 
         The summary was written from the conversation ``check_summarizable``
         saw: a pending turn, a turn being started, input that would start
@@ -2294,7 +2404,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         the model is told about each, as after a rewind. Notifications still
         waiting for the next turn are delivered again to the new context,
         starting no turn of their own; a process ending during the summary
-        still wakes an idle agent once the summary is done.
+        still wakes an idle agent once the summary is done. The returned
+        session's projection already holds a carried child result's public
+        entry, so the response this method's caller sends back carries it
+        too; no later read is needed to see it.
         """
         self._guard_open()
         live = self._live_session(
@@ -2375,7 +2488,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 raise
             return discarded
 
-    async def _cut_at_user_entry(  # noqa: PLR0914 - one cohesive cut path
+    async def _cut_at_user_entry(
         self,
         session: UnifiedHarnessSessionBackend,
         runtime: DurableSessionRuntime,
@@ -2480,33 +2593,33 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 "latest_turn": public.latest_turn if kept.keeps_latest_turn else None,
             }
         )
-        checkpoint = _kept_checkpoint(
-            kept.messages, runtime.config
-        ) or _create_checkpoint(
+        checkpoint = await session._run_off_loop(
+            _cut_checkpoint,
             session_id,
+            kept.messages,
             kept.history,
             runtime.config,
-            attachments_root=self._attachments_root(session_id),
-            keep_interop_metadata=True,
+            self._attachments_root(session_id),
+            name=f"cut-checkpoint-{session_id}",
         )
-        # Core's input still waiting for a Turn goes with the replaced context.
-        held = (
-            []
-            if summary is None
-            else _pending_notifications(await runtime.committed_checkpoint(), pending)
-        )
-        await session.drop_workspace_move()
-        # A turn reserved during the awaits above would land in what a summary
-        # replaces: refuse, with nothing awaited before the replacement.
-        if summary is not None and session._has_pending_turns():
-            raise HarnessSummaryConflictError()
-        await runtime.replace_quiescent_context(
-            checkpoint=checkpoint, projection=projection
-        )
-        for notification in held:
-            # Delivered again, not anew: it starts no Turn of its own.
-            await runtime.deliver_notification(notification, caused_by_own_stop=True)
-        await runtime.announce_rewind_stops(announced)
+        _refuse_what_arrived_during_the_cut(session, runtime, operation)
+        with _refused_if_closed_meanwhile(session, operation):
+            try:
+                # Core's input still waiting for a Turn goes with the replaced
+                # context: a summary carries its notifications over.
+                await runtime.replace_quiescent_context(
+                    checkpoint=checkpoint,
+                    projection=projection,
+                    carry=None
+                    if summary is None
+                    else partial(_pending_notifications, announced=pending),
+                )
+            except ContextReplacementRefusedError as refused:
+                raise _cut_conflict(operation) from refused
+            await finish_despite_cancellation(
+                _settle_landed_cut(session, runtime, announced),
+                name=f"cut-settle-{session_id}",
+            )
 
     async def _fork_unsaved_live_session(
         self,
@@ -2740,7 +2853,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             is_log = tail.is_log
             subagents = tail.subagents
         else:
-            stored = await asyncio.to_thread(store.load)
+            try:
+                stored = await asyncio.to_thread(store.load)
+            except HarnessInvalidSessionStoreError:
+                if not await asyncio.to_thread(lambda: store.exists):
+                    self._retire_read_stores((params.session_id,))
+                    raise HarnessSessionNotFoundError(params.session_id) from None
+                raise
             projection = stored.projection_state
             metadata = stored.runtime_state.session_metadata
             is_log = stored.is_log
@@ -4060,7 +4179,32 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         try:
             store = self._store(session_id)
             if not store.exists:
-                raise HarnessSessionNotFoundError(session_id)
+                if not await asyncio.to_thread(store.session_root.exists):
+                    raise HarnessSessionNotFoundError(session_id)
+                remnant = await asyncio.to_thread(store.inspect_remnant)
+                if remnant.has_logs:
+                    raise HarnessStoreRequiresNewerWriterError(session_id)
+                if not remnant.is_local_harness and not leases.children:
+                    raise HarnessSessionNotFoundError(session_id)
+                if remnant.is_subagent:
+                    raise HarnessChildSessionRequiresParentError(session_id, "deleted")
+                # Clean up remnants left by a previously interrupted delete
+                # that unlinked CURRENT before failing mid-rmtree.
+                deleted_children = tuple(
+                    sorted(set(remnant.planned_children) | set(leases.children))
+                )
+                await self._acquire_child_deletion_leases(leases, deleted_children)
+                leases_ready = True
+                if retain_after_failure:
+                    self._tree_deletion_leases[session_id] = leases
+                for child_session_id in deleted_children:
+                    await self._delete_child_session(session_id, child_session_id)
+                await _maintenance_io(store.delete)
+                succeeded = True
+                return HarnessSessionDeleteResult(
+                    root_session_id=session_id,
+                    deleted_session_ids=(*deleted_children, session_id),
+                )
             stored = await asyncio.to_thread(store.load)
             # A newer build's forks may still read this log's pool.
             if stored.is_log or await asyncio.to_thread(
@@ -4080,34 +4224,13 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 raise RuntimeError("root Session did not enter tree deletion")
             else:
                 planned, remaining = (), ()
-            for child_session_id in remaining:
-                if child_session_id in leases.children:
-                    continue
-                child = self._live_session(child_session_id)
-                if child is not None:
-                    await self._close_session(child)
-                lease = await asyncio.to_thread(
-                    SessionLease(self._storage_root, child_session_id).acquire
-                )
-                leases.children[child_session_id] = lease
+            await self._acquire_child_deletion_leases(leases, remaining)
             leases_ready = True
             if retain_after_failure:
                 self._tree_deletion_leases[session_id] = leases
 
             for child_session_id in remaining:
-                child_store = self._store(child_session_id)
-                if child_store.exists:
-                    child_stored = await asyncio.to_thread(child_store.load)
-                    child_identity = child_stored.runtime_state.identity
-                    if not (
-                        isinstance(child_identity, SubagentSessionIdentity)
-                        and child_identity.parent_session_id == session_id
-                    ):
-                        raise HarnessSessionDeleteError(
-                            session_id,
-                            f"Child Session ownership mismatch: {child_session_id}",
-                        )
-                    await asyncio.to_thread(child_store.delete)
+                await self._delete_child_session(session_id, child_session_id)
                 lifecycle = stored.runtime_state.lifecycle
                 if not isinstance(lifecycle, DeletingSessionTree):
                     raise RuntimeError("root Session lost its tree-deletion plan")
@@ -4148,6 +4271,46 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 for child_session_id in reversed(sorted(leases.children)):
                     await asyncio.to_thread(leases.children[child_session_id].release)
                 await asyncio.to_thread(leases.root.release)
+
+    async def _acquire_child_deletion_leases(
+        self, leases: _TreeDeletionLeases, child_session_ids: Sequence[str]
+    ) -> None:
+        for child_session_id in child_session_ids:
+            if child_session_id in leases.children:
+                continue
+            child = self._live_session(child_session_id)
+            if child is not None:
+                await self._close_session(child)
+            lease = await asyncio.to_thread(
+                SessionLease(self._storage_root, child_session_id).acquire
+            )
+            leases.children[child_session_id] = lease
+
+    async def _delete_child_session(
+        self, parent_session_id: str, child_session_id: str
+    ) -> None:
+        child_store = self._store(child_session_id)
+        if child_store.exists:
+            child_stored = await asyncio.to_thread(child_store.load)
+            if child_stored.is_log:
+                raise HarnessStoreRequiresNewerWriterError(parent_session_id)
+            child_identity = child_stored.runtime_state.identity
+            if not (
+                isinstance(child_identity, SubagentSessionIdentity)
+                and child_identity.parent_session_id == parent_session_id
+            ):
+                raise HarnessSessionDeleteError(
+                    parent_session_id,
+                    f"Child Session ownership mismatch: {child_session_id}",
+                )
+            await asyncio.to_thread(child_store.delete)
+        elif await asyncio.to_thread(child_store.session_root.exists):
+            child_remnant = await asyncio.to_thread(child_store.inspect_remnant)
+            if child_remnant.has_logs:
+                raise HarnessStoreRequiresNewerWriterError(parent_session_id)
+            # Clean up remnants left by a previously interrupted child delete,
+            # even if rmtree already removed generations/, journal/, and chunks/.
+            await asyncio.to_thread(child_store.delete)
 
     async def _prepare_live_tree_delete(
         self, session: UnifiedHarnessSessionBackend
@@ -4623,11 +4786,6 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                     if action_adapter is not None
                     else None
                 ),
-                process_note_rider=(
-                    action_adapter._with_approval_note
-                    if action_adapter is not None
-                    else None
-                ),
                 facts=session.facts,
                 turn_start_response=turn_start_response,
             )
@@ -4676,17 +4834,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
 
                 connector_runtime.bind_snapshot_acceptor(accept_connector_snapshot)
             if action_adapter is not None:
-                runtime.configure_action_executor(action_adapter.execute)
-                runtime.configure_llm_call_observer(action_adapter.record_llm_iteration)
-                action_adapter.configure_background_processes(
-                    lambda: runtime.runs_background_processes
-                )
-                action_adapter.configure_program_time_budget(
-                    lambda: runtime.program_time_budget_ms
-                )
-                action_adapter.bind_notice_sink(runtime.append_public_history_entries)
-                action_adapter.bind_classification_sink(publish_event)
-                action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+                _bind_local_actions(runtime, action_adapter, publish_event)
                 if streams_tool_output(metadata.hook_bindings, foreign_ids):
                     action_adapter.bind_tool_output_sink(
                         runtime.append_provisional_tool_output
@@ -4765,6 +4913,9 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if action_adapter is not None:
             action_adapter.bind_approval_requester(session._request_approval)
             action_adapter.bind_retry_sink(session._set_provider_retry)
+            action_adapter.bind_image_limit_refusal_sink(
+                session._report_image_limit_refusal
+            )
         return session
 
     def _import_legacy(
@@ -5226,17 +5377,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         if action_adapter is not None:
             action_adapter.bind_approval_requester(session._request_approval)
             action_adapter.bind_retry_sink(session._set_provider_retry)
-            runtime.configure_action_executor(action_adapter.execute)
-            runtime.configure_llm_call_observer(action_adapter.record_llm_iteration)
-            action_adapter.configure_background_processes(
-                lambda: runtime.runs_background_processes
+            action_adapter.bind_image_limit_refusal_sink(
+                session._report_image_limit_refusal
             )
-            action_adapter.configure_program_time_budget(
-                lambda: runtime.program_time_budget_ms
-            )
-            action_adapter.bind_notice_sink(runtime.append_public_history_entries)
-            action_adapter.bind_classification_sink(publish_event)
-            action_adapter.bind_gate_sink(publish_event, runtime.effect_entry_id)
+            _bind_local_actions(runtime, action_adapter, publish_event)
             if streams_tool_output(
                 stored.runtime_state.session_metadata.hook_bindings, foreign_ids
             ):
@@ -5255,10 +5399,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             and action_adapter is not None
         ):
             runtime.configure_process_runtime(
-                process_manager,
-                adapter_config,
-                action_adapter.gate_process_call,
-                action_adapter._with_approval_note,
+                process_manager, adapter_config, action_adapter.gate_process_call
             )
         if connector_runtime is not None:
             bound_connector_runtime = connector_runtime
@@ -5311,19 +5452,15 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 cached_only=mcp_from_cache and self._mcp_open_from_cache,
             )
             logger.debug("MCP integrations initialized for %s", session.session_id)
-        if (
-            self._connector_catalog is not None
-            and self._connector_selection is not None
-        ):
+        authority = self._connector_authority
+        if authority is not None:
             logger.debug(
                 "Initializing connector integrations for %s (%d connectors)",
                 session.session_id,
-                len(self._connector_catalog.connectors),
+                len(authority.catalog.connectors),
             )
             await session.reconfigure_connectors(
-                self._connector_catalog,
-                self._connector_selection,
-                push_to_core=push_to_core,
+                authority.catalog, authority.selection, push_to_core=push_to_core
             )
             logger.debug(
                 "Connector integrations initialized for %s", session.session_id
@@ -5340,10 +5477,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         """
         if self._mcp_catalog is not None and self._mcp_catalog.servers:
             await session.push_mcp_capabilities()
-        if (
-            self._connector_catalog is not None
-            and self._connector_selection is not None
-        ):
+        if self._connector_authority is not None:
             await session.push_connector_capabilities()
 
     def _subagents_for_session(
@@ -5507,9 +5641,10 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
         """``metadata`` reads the Session's configuration at each call: the
         Session is built after its connector runtime, and can be reconfigured.
         """
-        gateway_factory = self._connector_gateway_factory
-        if gateway_factory is None:
+        authority = self._connector_authority
+        if authority is None:
             return None
+        gateway_factory = authority.gateway_factory
         config = self._resolved_subagents().template
         claimed_groups = frozenset(
             group.name
@@ -5872,13 +6007,8 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             deep=True,
         )
         capabilities = self._capabilities_with_hooks(hook_bindings, config=template)
-        catalog = self._connector_catalog
-        selection = self._connector_selection
-        if (
-            catalog is not None
-            and selection is not None
-            and self._connector_gateway_factory is not None
-        ):
+        authority = self._connector_authority
+        if authority is not None:
             claimed_groups = frozenset(
                 group.name
                 for capability_set in (
@@ -5888,7 +6018,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 for group in capability_set.tool_groups
             )
             connector_snapshot = plan_connector_snapshot(
-                catalog, selection, claimed_groups=claimed_groups
+                authority.catalog, authority.selection, claimed_groups=claimed_groups
             )
             capabilities = _merge_integration_capabilities(
                 capabilities, mcp_snapshot=None, connector_snapshot=connector_snapshot
@@ -6737,7 +6867,7 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 # returned early or raised.
                 self._cleanup_finished_at = time.monotonic()
 
-    async def _cleanup_process_output_once(self) -> None:  # noqa: PLR0912, PLR0914, PLR0915 - one cohesive sweep
+    async def _cleanup_process_output_once(self) -> None:
         # Both read before measuring, so output written during the walk is counted
         # again and the remeasure window starts no later than the walk does.
         written_bytes = written_output_bytes()
@@ -6753,18 +6883,21 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
             storage_root, written_bytes, now
         ):
             return
-        # Other clients show every Session the sweep leases as open elsewhere.
+        # Hold the global sweep lease across the pass to serialize concurrent
+        # sweeps and coordinate with _acquire_session_lease, while leasing at
+        # most one Session at a time so open file descriptors stay O(1).
         cleanup_lease = SessionLease(self._storage_root, "process-output-cleanup")
-        owned: list[tuple[str, asyncio.Event, SessionLease]] = []
-        pinned: list[tuple[str, _LoadedSessionEntry]] = []
         try:
             await _maintenance_io(cleanup_lease.acquire)
         except HarnessSessionBusyError:
             return
         except BaseException:
-            await asyncio.to_thread(cleanup_lease.release)
+            await finish_despite_cancellation(
+                asyncio.to_thread(cleanup_lease.release),
+                name="release-process-output-cleanup-lease",
+            )
             raise
-        candidates: list[tuple[str, str, ProcessOutputStore, int]] = []
+        candidates: list[_PruneCandidate] = []
         total = 0
         removed = 0
         try:
@@ -6776,130 +6909,42 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 _stored_sessions_with_process_output, unified_root, session_ids
             )
             for session_id in session_ids:
-                async with self._registry_lock:
-                    entry = self._sessions.get(session_id)
-                    if entry is not None:
-                        if entry.state != "open":
-                            continue
-                        entry.maintenance_pins += 1
-                        pinned.append((session_id, entry))
-                        maintenance = None
-                    elif (
-                        session_id in self._loading_sessions
-                        or session_id in self._maintenance_sessions
-                    ):
+                if session_id not in with_process_output:
+                    # No output to reclaim, and every repair this branch would
+                    # make is redone by the Runtime when the Session is next
+                    # opened (_orphan_process, _record_recovered_start), so
+                    # skipping defers rather than loses.
+                    continue
+                async with self._session_cleanup_claim(session_id) as claim:
+                    if claim is None:
                         continue
-                    else:
-                        maintenance = asyncio.Event()
-                        self._maintenance_sessions[session_id] = maintenance
-                store = self._store(session_id)
-                if maintenance is not None:
-                    lease = SessionLease(self._storage_root, session_id)
-                    owned.append((session_id, maintenance, lease))
-                    if session_id not in with_process_output:
-                        # No output to reclaim, and every repair this branch would
-                        # make is redone by the Runtime when the Session is next
-                        # opened (_orphan_process, _record_recovered_start), so
-                        # skipping defers rather than loses. Registered in `owned`
-                        # first so the shielded release still frees the claim if we
-                        # are cancelled; releasing an unacquired lease is a no-op.
-                        continue
-                    try:
-                        await _maintenance_io(lease.acquire)
-                    except HarnessSessionBusyError:
-                        owned.pop()
-                        await self._release_maintenance(session_id, maintenance)
-                        continue
-                    try:
-                        stored = await _maintenance_io(store.load)
-                        process_ids = {
-                            process.process_id
-                            for process in stored.runtime_state.processes
-                        }
-                        protected_process_ids = process_ids | {
-                            prepared.process_id
-                            for action in stored.runtime_state.actions
-                            if action.state in {"pending", "running"}
-                            and (prepared := action.prepared_process_start) is not None
-                        }
-                        stale_process_ids = {
-                            process.process_id
-                            for process in stored.runtime_state.processes
-                            if process.status == "running"
-                        }
-                        stale_process_ids.update(protected_process_ids - process_ids)
-                        for process_id in stale_process_ids:
-                            await _maintenance_io(
-                                ProcessOutputStore.ensure_unavailable,
-                                store.session_root,
-                                process_id,
-                            )
-                        reconciled = await _maintenance_io(
-                            store.reconcile_orphaned_processes
-                        )
-                        for _process in reconciled:
-                            logging.getLogger("vibe.unified_harness.processes").warning(
-                                "background_process.orphaned"
-                            )
-                        stored = await _maintenance_io(store.load)
-                    except Exception:
-                        continue
-                else:
-                    try:
-                        stored = await _maintenance_io(store.load)
-                    except Exception:
-                        continue
-                    protected_process_ids = {
-                        process.process_id for process in stored.runtime_state.processes
-                    }
-                    protected_process_ids.update(
-                        prepared.process_id
-                        for action in stored.runtime_state.actions
-                        if action.state in {"pending", "running"}
-                        and (prepared := action.prepared_process_start) is not None
-                    )
-                removed += await _maintenance_io(
-                    ProcessOutputStore.discard_unreferenced,
-                    store.session_root,
-                    protected_process_ids,
-                )
-                for process in stored.runtime_state.processes:
-                    if process.status == "running":
-                        continue
-                    try:
-                        output = await _maintenance_io(
-                            ProcessOutputStore.recover,
-                            store.session_root,
-                            process.process_id,
-                        )
-                        removed += await _maintenance_io(output.discard_quarantines)
-                        size = await _maintenance_io(output.stored_bytes)
-                    except (OSError, ValueError):
-                        continue
-                    total += size
-                    candidates.append((
-                        process.finished_at or process.created_at,
-                        process.process_id,
-                        output,
-                        size,
-                    ))
+                    (
+                        session_bytes,
+                        removed_now,
+                        session_candidates,
+                    ) = await self._scan_session_process_output(session_id, claim)
+                    total += session_bytes
+                    removed += removed_now
+                    candidates.extend(session_candidates)
             prune_to = _process_output_prune_to()
-            for _finished_at, _process_id, output, size in sorted(candidates):
-                if total <= prune_to:
-                    break
-                removed_now = await _maintenance_io(output.prune)
-                removed += removed_now
-                total -= min(size, removed_now)
+            if total > prune_to:
+                for session_id, group in groupby(
+                    sorted(candidates), key=lambda candidate: candidate[2]
+                ):
+                    if total <= prune_to:
+                        break
+                    async with self._session_cleanup_claim(session_id) as claim:
+                        if claim is None:
+                            continue
+                        total, removed_now = await self._prune_session_process_output(
+                            session_id, group, total, prune_to
+                        )
+                        removed += removed_now
         finally:
-            release = asyncio.create_task(
-                self._release_cleanup_ownership(owned, pinned, cleanup_lease)
+            await finish_despite_cancellation(
+                asyncio.to_thread(cleanup_lease.release),
+                name="release-process-output-cleanup-lease",
             )
-            try:
-                await asyncio.shield(release)
-            except asyncio.CancelledError:
-                with suppress(Exception):
-                    await release
-                raise
         with _PROCESS_OUTPUT_LOCK:
             _store_measurement(
                 _ProcessOutputMeasurement(
@@ -6914,39 +6959,209 @@ class UnifiedHarnessSessionBackendHost:  # noqa: PLR0904 - implements the app-se
                 "background_process.output_pruned"
             )
 
-    async def _release_cleanup_ownership(
-        self,
-        owned: builtins.list[tuple[str, asyncio.Event, SessionLease]],
-        pinned: builtins.list[tuple[str, _LoadedSessionEntry]],
-        cleanup_lease: SessionLease,
-    ) -> None:
-        errors: list[BaseException] = []
-        for session_id, maintenance, lease in owned:
-            try:
-                # Skipped Sessions park an unacquired lease here; releasing it is a
-                # no-op, so do not pay a thread hop per stored Session for it.
-                if lease.held:
-                    await asyncio.to_thread(lease.release)
-            except BaseException as exc:
-                errors.append(exc)
-            finally:
-                await self._release_maintenance(session_id, maintenance)
-        async with self._registry_lock:
-            for session_id, entry in pinned:
-                if self._sessions.get(session_id) is entry:
-                    entry.maintenance_pins -= 1
+    @asynccontextmanager
+    async def _session_cleanup_claim(
+        self, session_id: str
+    ) -> AsyncIterator[_CleanupSessionClaim | None]:
+        claim = await self._claim_session_for_cleanup(session_id)
+        if claim is None:
+            yield None
+            return
         try:
-            await asyncio.to_thread(cleanup_lease.release)
-        except BaseException as exc:
-            errors.append(exc)
-        for session_id, _entry in pinned:
-            await self._evict_if_idle(session_id, propagate=False)
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise BaseExceptionGroup(
-                "Failed to release process output cleanup ownership", errors
+            yield claim
+        finally:
+            await finish_despite_cancellation(
+                self._release_cleanup_claim(claim),
+                name="release-process-output-cleanup-claim",
             )
+
+    async def _claim_session_for_cleanup(
+        self, session_id: str
+    ) -> _CleanupSessionClaim | None:
+        async with self._registry_lock:
+            entry = self._sessions.get(session_id)
+            if entry is not None:
+                if entry.state != "open":
+                    return None
+                entry.maintenance_pins += 1
+                return _PinnedCleanupClaim(session_id=session_id, entry=entry)
+            if (
+                session_id in self._loading_sessions
+                or session_id in self._maintenance_sessions
+            ):
+                return None
+            maintenance = asyncio.Event()
+            self._maintenance_sessions[session_id] = maintenance
+        lease = SessionLease(self._storage_root, session_id)
+        try:
+            await _maintenance_io(lease.acquire)
+        except HarnessSessionBusyError:
+            await finish_despite_cancellation(
+                self._release_maintenance(session_id, maintenance),
+                name="release-process-output-cleanup-maintenance",
+            )
+            return None
+        except BaseException:
+            await finish_despite_cancellation(
+                self._release_cleanup_claim(
+                    _OwnedCleanupClaim(
+                        session_id=session_id, maintenance=maintenance, lease=lease
+                    )
+                ),
+                name="release-process-output-cleanup-claim",
+            )
+            raise
+        return _OwnedCleanupClaim(
+            session_id=session_id, maintenance=maintenance, lease=lease
+        )
+
+    async def _release_cleanup_claim(self, claim: _CleanupSessionClaim) -> None:
+        match claim:
+            case _OwnedCleanupClaim(
+                session_id=session_id, maintenance=maintenance, lease=lease
+            ):
+                try:
+                    if lease.held:
+                        await asyncio.to_thread(lease.release)
+                finally:
+                    await self._release_maintenance(session_id, maintenance)
+            case _PinnedCleanupClaim(session_id=session_id, entry=entry):
+                async with self._registry_lock:
+                    if self._sessions.get(session_id) is entry:
+                        entry.maintenance_pins -= 1
+                await self._evict_if_idle(session_id, propagate=False)
+            case _:
+                assert_never(claim)
+
+    async def _scan_session_process_output(
+        self, session_id: str, claim: _CleanupSessionClaim
+    ) -> tuple[int, int, builtins.list[_PruneCandidate]]:
+        store = self._store(session_id)
+        if isinstance(claim, _OwnedCleanupClaim):
+            try:
+                stored = await _maintenance_io(store.load)
+                process_ids = {
+                    process.process_id for process in stored.runtime_state.processes
+                }
+                protected_process_ids = process_ids | {
+                    prepared.process_id
+                    for action in stored.runtime_state.actions
+                    if action.state in {"pending", "running"}
+                    and (prepared := action.prepared_process_start) is not None
+                }
+                stale_process_ids = {
+                    process.process_id
+                    for process in stored.runtime_state.processes
+                    if process.status == "running"
+                }
+                stale_process_ids.update(protected_process_ids - process_ids)
+                for process_id in stale_process_ids:
+                    await _maintenance_io(
+                        ProcessOutputStore.ensure_unavailable,
+                        store.session_root,
+                        process_id,
+                    )
+                reconciled = await _maintenance_io(store.reconcile_orphaned_processes)
+                for _process in reconciled:
+                    logging.getLogger("vibe.unified_harness.processes").warning(
+                        "background_process.orphaned"
+                    )
+                stored = await _maintenance_io(store.load)
+            except Exception:
+                return 0, 0, []
+        else:
+            try:
+                stored = await _maintenance_io(store.load)
+            except Exception:
+                return 0, 0, []
+            protected_process_ids = {
+                process.process_id for process in stored.runtime_state.processes
+            }
+            protected_process_ids.update(
+                prepared.process_id
+                for action in stored.runtime_state.actions
+                if action.state in {"pending", "running"}
+                and (prepared := action.prepared_process_start) is not None
+            )
+        # Only remove an empty processes/ root under an exclusive unloaded-Session
+        # lease; a pinned loaded Session can still start new processes concurrently.
+        removed = await _maintenance_io(
+            ProcessOutputStore.discard_unreferenced,
+            store.session_root,
+            protected_process_ids,
+            remove_empty_root=isinstance(claim, _OwnedCleanupClaim),
+        )
+        session_bytes = 0
+        candidates: list[_PruneCandidate] = []
+        for process in stored.runtime_state.processes:
+            if process.status == "running":
+                continue
+            try:
+                output = await _maintenance_io(
+                    ProcessOutputStore.recover, store.session_root, process.process_id
+                )
+                removed += await _maintenance_io(output.discard_quarantines)
+                size = await _maintenance_io(output.stored_bytes)
+            except (OSError, ValueError):
+                continue
+            session_bytes += size
+            output_state = output.state
+            if size > 0 and output_state.finalized and output_state.output_available:
+                candidates.append((
+                    process.finished_at or process.created_at,
+                    process.process_id,
+                    session_id,
+                    size,
+                ))
+        return session_bytes, removed, candidates
+
+    async def _prune_session_process_output(
+        self,
+        session_id: str,
+        group: Iterable[_PruneCandidate],
+        total: int,
+        prune_to: float,
+    ) -> tuple[int, int]:
+        store = self._store(session_id)
+        try:
+            stored = await _maintenance_io(store.load)
+        except (HarnessInvalidSessionStoreError, OSError):
+            try:
+                exists = await _maintenance_io(lambda: store.exists)
+            except (HarnessInvalidSessionStoreError, OSError):
+                exists = True
+            if not exists:
+                for _finished_at, _process_id, _sid, recorded_size in group:
+                    total -= min(total, recorded_size)
+            return total, 0
+        processes_by_id = {
+            process.process_id: process for process in stored.runtime_state.processes
+        }
+        removed = 0
+        for _finished_at, process_id, _sid, recorded_size in group:
+            if total <= prune_to:
+                break
+            process = processes_by_id.get(process_id)
+            if process is None:
+                total -= min(total, recorded_size)
+                continue
+            if process.status == "running":
+                continue
+            try:
+                output = await _maintenance_io(
+                    ProcessOutputStore.recover, store.session_root, process_id
+                )
+            except FileNotFoundError:
+                total -= min(total, recorded_size)
+                continue
+            except (OSError, ValueError):
+                continue
+            before = await _maintenance_io(output.stored_bytes)
+            removed_now = await _maintenance_io(output.prune)
+            removed += removed_now
+            remaining = max(0, before - removed_now)
+            total -= min(total, max(0, recorded_size - remaining))
+        return total, removed
 
     async def _release_maintenance(
         self, session_id: str, maintenance: asyncio.Event
@@ -7016,10 +7231,10 @@ def _orphan_stored_processes(
     return _stored_process(store.load(), process_id)
 
 
-async def _maintenance_io[ResultT](
-    call: Callable[..., ResultT], *args: object
+async def _maintenance_io[**P, ResultT](
+    call: Callable[P, ResultT], *args: P.args, **kwargs: P.kwargs
 ) -> ResultT:
-    task = asyncio.create_task(asyncio.to_thread(call, *args))
+    task = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -7339,11 +7554,15 @@ def _refuse_empty_summary(
         )
 
 
+def _rewind_checkpoint_id(entry_id: str) -> str:
+    return f"checkpoint-rewind-{entry_id}"
+
+
 def _rewind_checkpoint_entry(session_id: str, entry_id: str, now: int) -> JsonObject:
     """The checkpoint ending a history rewound before the user entry ``entry_id``."""
     return {
         **_checkpoint_base(session_id, now),
-        "id": f"checkpoint-rewind-{entry_id}",
+        "id": _rewind_checkpoint_id(entry_id),
         "kind": "rewind",
         "message": "Conversation rewound",
         "details": {"entryId": entry_id, "restoreFiles": False, "inplace": True},
@@ -7541,6 +7760,31 @@ def _interop_user(message: JsonObject) -> InteropUserMessageV1:
 _SEEDABLE_MESSAGE_KEYS = frozenset({"message", "source", "turn_index", "turn_id"})
 
 
+def _cut_checkpoint(
+    session_id: str,
+    messages: list[JsonValue],
+    history: list[InteropHistoryMessageV1],
+    config: RustHarnessConfig,
+    attachments_root: Path | None,
+) -> dict[str, JsonValue]:
+    """The checkpoint a rewind or summary cut keeps.
+
+    ``_kept_checkpoint`` when the kept messages reuse as a seed, else
+    ``_create_checkpoint`` rebuilt from the kept history. Combined into one
+    function so a caller moving the cut off the event loop pays one thread
+    hop, not two: both still canonically encode the whole kept conversation,
+    which is most of what either costs.
+    """
+    return _kept_checkpoint(messages, config) or _create_checkpoint(
+        session_id,
+        history,
+        config,
+        attachments_root=attachments_root,
+        keep_interop_metadata=True,
+        create_session_root=False,
+    )
+
+
 def _kept_checkpoint(
     messages: list[JsonValue], config: RustHarnessConfig
 ) -> dict[str, JsonValue] | None:
@@ -7581,6 +7825,7 @@ def _create_checkpoint(
     *,
     attachments_root: Path | None = None,
     keep_interop_metadata: bool = False,
+    create_session_root: bool = True,
 ) -> dict[str, JsonValue]:
     """Build a Core around a transcript it did not record itself.
 
@@ -7608,6 +7853,7 @@ def _create_checkpoint(
                         part.content,
                         attachments_root=attachments_root,
                         keep_interop_metadata=keep_interop_metadata,
+                        create_session_root=create_session_root,
                     )
                     if isinstance(part, InteropAssistantContentPartV1)
                     else (
@@ -7624,6 +7870,7 @@ def _create_checkpoint(
                     part,
                     attachments_root=attachments_root,
                     keep_interop_metadata=keep_interop_metadata,
+                    create_session_root=create_session_root,
                 )
                 for part in message.content
             ]
@@ -7641,7 +7888,11 @@ def _create_checkpoint(
 
 
 def _core_content_block(
-    block: object, *, attachments_root: Path | None, keep_interop_metadata: bool
+    block: object,
+    *,
+    attachments_root: Path | None,
+    keep_interop_metadata: bool,
+    create_session_root: bool = True,
 ) -> dict[str, JsonValue]:
     """The Core block for a transferred one.
 
@@ -7669,6 +7920,7 @@ def _core_content_block(
                     block.data,
                     mime_type=block.mime_type,
                     attachments_root=attachments_root,
+                    create_session_root=create_session_root,
                 ),
                 mime_type=block.mime_type,
                 annotations=block.annotations,
@@ -7692,6 +7944,7 @@ def _core_content_block(
                             resource.blob,
                             mime_type=mime_type,
                             attachments_root=attachments_root,
+                            create_session_root=create_session_root,
                         )
                     }
                 )
@@ -7819,35 +8072,139 @@ def _refuse_unsettled_besides_processes(
 
 
 def _refuse_a_turn_on_its_way(
-    session: UnifiedHarnessSessionBackend, runtime: DurableSessionRuntime
+    session: UnifiedHarnessSessionBackend,
+    runtime: DurableSessionRuntime,
+    *,
+    operation: Literal["rewind", "summarize"] = "summarize",
 ) -> None:
-    """Refuse a summary a Turn would land in: one being started, or input Core
-    holds that would start one.
+    """Refuse a rewind or summary a Turn would land in: one being started,
+    reserved, scheduled, or input Core holds that would start one.
     """
-    if session._turn_start_under_way() or runtime.waits_with_input:
-        raise HarnessSummaryConflictError()
+    if (
+        session._turn_start_under_way()
+        or runtime.waits_with_input
+        or session._has_pending_turns()
+        or session._reserved_turn_id is not None
+    ):
+        raise _cut_conflict(operation)
+
+
+def _refuse_what_arrived_during_the_cut(
+    session: UnifiedHarnessSessionBackend,
+    runtime: DurableSessionRuntime,
+    operation: Literal["rewind", "summarize"],
+) -> None:
+    """Refuse a rewind or summary whose cut the Session moved on from.
+
+    The cut ran off the event loop with the turn-start boundary held, so a
+    Turn start waiting on that boundary lands after the cut and is no
+    conflict. A Turn reserved or scheduled, or a Session closed meanwhile,
+    refuses either cut. Input Core now holds that would start a Turn, such as
+    a child's result, refuses a rewind, which drops Core's pending input; a
+    summary carries it over, and it wakes the agent once the summary is done.
+    """
+    if session._closed:
+        raise HarnessSessionClosedDuringCutError(session.session_id, operation)
+    if (
+        (operation == "rewind" and runtime.waits_with_input)
+        or session._has_pending_turns()
+        or session._reserved_turn_id is not None
+    ):
+        raise _cut_conflict(operation)
+
+
+async def _settle_landed_cut(
+    session: UnifiedHarnessSessionBackend,
+    runtime: DurableSessionRuntime,
+    announced: Sequence[ManagedProcessV1],
+) -> None:
+    """Finish a cut whose context replacement landed.
+
+    The staged workspace move is dropped whatever else fails: it would land
+    on a transcript that no longer asked for it.
+    """
+    try:
+        await runtime.announce_rewind_stops(announced)
+    finally:
+        await session.drop_workspace_move()
+
+
+@contextmanager
+def _refused_if_closed_meanwhile(
+    session: UnifiedHarnessSessionBackend, operation: Literal["rewind", "summarize"]
+) -> Iterator[None]:
+    """Report the Runtime's refusal to work once closed as the Session having
+    been deleted or shut down during the cut, not as an internal error. The
+    Runtime raises ``RuntimeError`` once closed; its closed Core raises
+    ``ValueError``.
+    """
+    try:
+        yield
+    except HarnessSessionError:
+        raise
+    except (RuntimeError, ValueError) as failed:
+        if session._closed:
+            raise HarnessSessionClosedDuringCutError(
+                session.session_id, operation
+            ) from failed
+        raise
+
+
+def _refuse_a_rewind_that_landed(public: PublicSessionState, entry_id: str) -> None:
+    """Refuse, as a conflict, a rewind to the user entry the last rewind cut.
+
+    The history then ends with that rewind's checkpoint, and the entry is
+    gone: a client retrying a rewind whose reply it lost learns it landed,
+    rather than that it named an entry the Session never held. Once any
+    public entry follows that checkpoint, such as a later Turn's or a child
+    result's, a retry is not recognized and is refused as naming an entry
+    the history no longer holds.
+    """
+    if _last_entry_id(public) == _rewind_checkpoint_id(entry_id):
+        raise HarnessRewindConflictError(already_rewound_entry_id=entry_id)
+
+
+def _cut_conflict(
+    operation: Literal["rewind", "summarize"],
+) -> HarnessRewindConflictError | HarnessSummaryConflictError:
+    if operation == "rewind":
+        return HarnessRewindConflictError()
+    return HarnessSummaryConflictError()
 
 
 def _pending_notifications(
-    checkpoint: Mapping[str, JsonValue], announced: Sequence[ManagedProcessV1]
-) -> list[RustHarnessNotification]:
-    """The notifications Core holds for its next Turn, but those about the
-    processes ``announced`` anew.
+    checkpoint: Mapping[str, JsonValue], *, announced: Sequence[ManagedProcessV1]
+) -> list[JsonValue]:
+    """The notifications Core holds for its next Turn, as saved, but those
+    about the processes ``announced`` anew.
+
+    A checkpoint an earlier build wrote may hold them as ``pending`` or
+    ``ready`` entries of ``notifications`` instead of ``pending_input``.
     """
     announced_ids = {process.process_id for process in announced}
-    pending = checkpoint.get("pending_input")
-    notifications: list[RustHarnessNotification] = []
-    for item in pending if isinstance(pending, list) else ():
-        if not isinstance(item, dict) or item.get("type") != "notification":
-            continue
-        notification = RustHarnessNotification.model_validate(item["notification"])
+    notifications: list[JsonValue] = []
+    for saved in _saved_pending_notifications(checkpoint):
+        notification = RustHarnessNotification.model_validate(saved)
         if (
             isinstance(notification.source, RustBackgroundProcessNotificationSource)
             and notification.source.process_id in announced_ids
         ):
             continue
-        notifications.append(notification)
+        notifications.append(saved)
     return notifications
+
+
+def _saved_pending_notifications(
+    checkpoint: Mapping[str, JsonValue],
+) -> Iterator[JsonValue]:
+    for key, kinds in (
+        ("notifications", ("pending", "ready")),
+        ("pending_input", ("notification",)),
+    ):
+        entries = checkpoint.get(key)
+        for entry in entries if isinstance(entries, list) else ():
+            if isinstance(entry, dict) and entry.get("type") in kinds:
+                yield entry["notification"]
 
 
 def _refuse_what_stopping_would_not_lift(
@@ -8233,6 +8590,20 @@ def _executor_for_group(
     return executor
 
 
+def _bind_runtime_reads(
+    action_adapter: _LocalActionState, runtime: DurableSessionRuntime
+) -> None:
+    """Let the executor read, at each call, what the Core configuration the Session
+    runs now allows: background processes, the program time budget and the image
+    limit, which a reconfigure may change.
+    """
+    action_adapter.configure_background_processes(
+        lambda: runtime.runs_background_processes
+    )
+    action_adapter.configure_program_time_budget(lambda: runtime.program_time_budget_ms)
+    action_adapter.configure_image_limit(runtime.image_limit)
+
+
 def _core_config(session_id: str) -> RustHarnessConfig:
     return RustHarnessConfig(
         task_id=session_id,
@@ -8499,11 +8870,11 @@ def _saved_client_tool_groups(
         return ()
     # Imported here: a process the Session API does not serve never loads it.
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-        AgentConfig,
+        AgentHarnessState,
     )
 
     try:
-        tools = AgentConfig.model_validate(facts.agent_config).tools
+        tools = AgentHarnessState.model_validate(facts.agent_config).tools
         return tuple(tool_groups_from_definitions(tools))
     except ValueError as unreadable:
         logger.warning(

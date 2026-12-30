@@ -6,7 +6,7 @@ on the production multiplexed entry point.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -146,8 +146,8 @@ async def _serve(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Multiplex]:
     monkeypatch.setattr(
         StdioJsonRpcTransport, "from_standard_streams", lambda: transport
     )
-    client = _Multiplex(peer)
     serving = asyncio.create_task(serve_stdio(multiplex=True))
+    client = _Multiplex(peer, serving)
     try:
         yield client
     finally:
@@ -249,10 +249,10 @@ def _changes(desktop: _Multiplex, channel: str) -> int:
     return desktop.methods(channel).count(_CHANGED)
 
 
-async def _until(done: Callable[[], bool]) -> None:
-    async with asyncio.timeout(5):
-        while not done():
-            await asyncio.sleep(0.02)
+async def _wait_changes(desktop: _Multiplex, channel: str, count: int) -> None:
+    await desktop.wait_for_frames(
+        channel, f"{count} state changes", lambda: _changes(desktop, channel) >= count
+    )
 
 
 @pytest.mark.asyncio
@@ -415,12 +415,14 @@ async def test_an_ask_answered_in_its_pane_is_no_longer_open(
         },
     )
     await desktop.wait_for_method("1", "turn/completed")
-    await _until(
+    await desktop.wait_for_frames(
+        "1",
+        "settled change",
         lambda: any(
             frame["params"].get("settledChanged") is True
             for frame in desktop.received.get("1", [])
             if isinstance(frame, dict) and frame.get("method") == _CHANGED
-        )
+        ),
     )
 
     # Do
@@ -485,14 +487,14 @@ async def test_a_change_is_told_only_to_the_clients_that_listen(
 
     # Do
     session_id, call = await _blocked(desktop, "1", "run it")
-    await _until(lambda: _changes(desktop, "3") >= 1)
+    await _wait_changes(desktop, "3", 1)
     await _until_listed(desktop, "3")
     opened = _changes(desktop, "3")
     await _answer(desktop, "3", session_id, _callback_id(call), "approval", _APPROVE)
     await desktop.wait_for_method("1", "turn/completed")
 
     # Assert
-    await _until(lambda: _changes(desktop, "3") > opened)
+    await _wait_changes(desktop, "3", opened + 1)
     assert _changes(desktop, "4") == 0
     assert _changes(desktop, "1") == 0
 
@@ -517,7 +519,7 @@ async def test_an_ask_that_follows_another_tells_a_change(desktop: _Multiplex) -
     second = await _next_call(desktop, "1", after=first)
 
     # Assert
-    await _until(lambda: _changes(desktop, "3") > before)
+    await _wait_changes(desktop, "3", before + 1)
     assert [e["callback"]["callbackId"] for e in await _read(desktop, "3")] == [
         _callback_id(second)
     ]
@@ -526,19 +528,18 @@ async def test_an_ask_that_follows_another_tells_a_change(desktop: _Multiplex) -
 async def _next_call(
     desktop: _Multiplex, channel: str, *, after: dict[str, Any]
 ) -> dict[str, Any]:
-    async with asyncio.timeout(5):
-        while True:
-            calls = [
-                frame
-                for frame in desktop.received.get(channel, [])
-                if isinstance(frame, dict)
-                and frame.get("method") == "callback/call"
-                and _callback_id(frame) != _callback_id(after)
-            ]
-            if calls:
-                await desktop.accept(channel, calls[0])
-                return calls[0]
-            await asyncio.sleep(0.02)
+    call = await desktop.wait_for(
+        channel,
+        "callback/call after the first",
+        lambda frame: (
+            isinstance(frame, dict)
+            and frame.get("method") == "callback/call"
+            and _callback_id(frame) != _callback_id(after)
+        ),
+    )
+    assert call is not None
+    await desktop.accept(channel, call)
+    return call
 
 
 @pytest.mark.asyncio
@@ -563,7 +564,7 @@ async def test_a_message_alone_tells_no_change(desktop: _Multiplex) -> None:
         {"sessionId": session_id, "message": [{"type": "text", "text": "say hi"}]},
     )
     await desktop.wait_for_method("1", "turn/completed")
-    await _until(lambda: _changes(desktop, "3") >= before + 2)
+    await _wait_changes(desktop, "3", before + 2)
     await asyncio.sleep(0.2)
 
     # Assert
@@ -664,13 +665,13 @@ async def test_an_ask_opening_in_a_parked_session_tells_its_owner(
     await _answer(desktop, "2", session_id, _callback_id(first), "approval", _APPROVE)
 
     # Assert
-    await _until(lambda: _changes(desktop, "2") > before)
-    async with asyncio.timeout(5):
-        while [e["callback"]["callbackId"] for e in await _read(desktop, "2")] in (
-            [],
-            [_callback_id(first)],
-        ):
-            await asyncio.sleep(0.05)
+    await _wait_changes(desktop, "2", before + 1)
+
+    async def past_the_first() -> bool:
+        listed = [e["callback"]["callbackId"] for e in await _read(desktop, "2")]
+        return listed not in ([], [_callback_id(first)])
+
+    await desktop.poll(past_the_first, "next callback")
 
 
 @pytest.mark.asyncio
@@ -710,7 +711,7 @@ async def test_a_change_while_a_closing_channel_parks_its_session_is_told(
     await desktop.wait_for("1", "close", lambda frame: frame is None)
 
     # Assert
-    await _until(lambda: _changes(desktop, "2") > before)
+    await _wait_changes(desktop, "2", before + 1)
 
 
 @pytest.mark.asyncio
@@ -754,13 +755,14 @@ async def test_a_turn_that_ends_while_its_channel_closes_is_told(
     await desktop.wait_for("1", "close", lambda frame: frame is None)
 
     # Assert
-    await _until(lambda: _changes(desktop, "2") > before)
+    await _wait_changes(desktop, "2", before + 1)
 
 
 async def _until_empty(desktop: _Multiplex, channel: str) -> None:
-    async with asyncio.timeout(5):
-        while await _read(desktop, channel):
-            await asyncio.sleep(0.05)
+    async def empty() -> bool:
+        return not await _read(desktop, channel)
+
+    await desktop.poll(empty, "empty list")
 
 
 @pytest.mark.asyncio
@@ -834,11 +836,11 @@ async def test_an_ask_answered_from_another_process_says_the_history_changed(
                 and frame["params"].get("settledChanged") is True
             ]
 
-        await _until(
-            lambda: (
-                len(settled_notices(desktop, "3")) == 1
-                and len(settled_notices(other, "1")) == 1
-            )
+        await desktop.wait_for_frames(
+            "3", "local settled change", lambda: bool(settled_notices(desktop, "3"))
+        )
+        await other.wait_for_frames(
+            "1", "peer settled change", lambda: bool(settled_notices(other, "1"))
         )
         assert settled_notices(desktop, "3") == [
             {"sessionId": session_id, "settledChanged": True}
@@ -878,14 +880,19 @@ async def test_an_ask_of_another_process_tells_its_changes_to_this_one(
         )
 
         # Assert
-        await _until(lambda: _changes(other, "1") > before)
+        await _wait_changes(other, "1", before + 1)
 
 
 async def _read_until_listed(desktop: _Multiplex, channel: str) -> list[dict[str, Any]]:
     # The second process registers with its peers as it starts serving.
-    async with asyncio.timeout(5):
-        while not (entries := await _read(desktop, channel)):
-            await asyncio.sleep(0.05)
+    entries: list[dict[str, Any]] = []
+
+    async def listed() -> bool:
+        nonlocal entries
+        entries = await _read(desktop, channel)
+        return bool(entries)
+
+    await desktop.poll(listed, "listed callback")
     return entries
 
 
@@ -937,7 +944,7 @@ async def test_a_change_is_told_only_to_its_owner(desktop: _Multiplex) -> None:
 
     # Do
     await _blocked(desktop, "1", "run it")
-    await _until(lambda: _changes(desktop, "3") >= 1)
+    await _wait_changes(desktop, "3", 1)
     bobs_list = await _read(desktop, "4")
 
     # Assert
@@ -1041,7 +1048,7 @@ async def test_after_an_account_switch_a_change_is_told_to_the_owner_only(
 
     # Assert
     assert "error" in refused
-    await _until(lambda: _changes(desktop, "3") > alice)
+    await _wait_changes(desktop, "3", alice + 1)
     await asyncio.sleep(0.3)
     assert _changes(desktop, "4") == bob
 
@@ -1075,11 +1082,15 @@ async def test_after_an_account_switch_a_reopened_session_is_told_to_its_new_own
     await desktop.close_channel("1")
     await desktop.wait_for("1", "close", lambda frame: frame is None)
     # The closed channel's session is let go shortly after.
-    async with asyncio.timeout(5):
-        while "error" in await desktop.call(
-            "2", "session/resume", {"sessionId": session_id}
-        ):
-            await asyncio.sleep(0.1)
+
+    async def resumed() -> bool:
+        answer = await desktop.call("2", "session/resume", {"sessionId": session_id})
+        if "error" not in answer:
+            return True
+        assert answer["error"]["code"] == "conflict", answer
+        return False
+
+    await desktop.poll(resumed, "session resume")
     alice, bob = _changes(desktop, "3"), _changes(desktop, "4")
 
     # Do
@@ -1092,7 +1103,7 @@ async def test_after_an_account_switch_a_reopened_session_is_told_to_its_new_own
     await desktop.accept("2", call)
 
     # Assert
-    await _until(lambda: _changes(desktop, "4") > bob)
+    await _wait_changes(desktop, "4", bob + 1)
     await asyncio.sleep(0.3)
     assert _changes(desktop, "3") == alice
 
@@ -1134,13 +1145,11 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_answer(
         )
 
         # Assert
-        await _until(lambda: _changes(reopened, "3") > before)
+        await _wait_changes(reopened, "3", before + 1)
 
 
 async def _until_listed(desktop: _Multiplex, channel: str) -> None:
-    async with asyncio.timeout(5):
-        while not await _read(desktop, channel):
-            await asyncio.sleep(0.05)
+    await _read_until_listed(desktop, channel)
 
 
 @pytest.mark.asyncio
@@ -1206,7 +1215,7 @@ async def test_an_ask_open_before_its_session_reopens_tells_its_end_on_interrupt
         )
 
         # Assert
-        await _until(lambda: _changes(reopened, "3") > before)
+        await _wait_changes(reopened, "3", before + 1)
         assert await _read(reopened, "3") == []
 
 
@@ -1381,7 +1390,7 @@ async def test_session_states_subscribe_toggles_listening_on_a_live_channel(
     assert len(list(config_dir.rglob("app-servers/*.states"))) == 1
 
     session_id, call = await _blocked(desktop, "1", "run it")
-    await _until(lambda: _changes(desktop, "3") >= 1)
+    await _wait_changes(desktop, "3", 1)
     after_open = _changes(desktop, "3")
 
     # Unsubscribe on the live channel
@@ -1513,9 +1522,10 @@ async def test_settled_asks_capture_inbox_pane_cancel_and_interrupt_with_paginat
         read = await _read_settled(desktop, "5", limit=10)
         return read["entries"]
 
-    async with asyncio.timeout(5):
-        while len(await _all_four()) < 4:
-            await asyncio.sleep(0.02)
+    async def four() -> bool:
+        return len(await _all_four()) >= 4
+
+    await desktop.poll(four, "four settled callbacks")
 
     # Paginate 2 at a time, newest closedAt first.
     page1 = await _read_settled(desktop, "5", limit=2)
@@ -1625,13 +1635,16 @@ async def test_settled_asks_are_shared_across_live_peers_and_skip_hosted_session
         ] is True
         await desktop.wait_for_method("2", "turn/completed")
 
-        async with asyncio.timeout(5):
-            while True:
-                settled = await _read_settled(peer_b, "1", limit=10)
-                ids = {entry["callback"]["callbackId"] for entry in settled["entries"]}
-                if {cb1, cb2}.issubset(ids):
-                    break
-                await asyncio.sleep(0.02)
+        settled: dict[str, Any] = {}
+        ids: set[str] = set()
+
+        async def both_settled() -> bool:
+            nonlocal settled, ids
+            settled = await _read_settled(peer_b, "1", limit=10)
+            ids = {entry["callback"]["callbackId"] for entry in settled["entries"]}
+            return {cb1, cb2}.issubset(ids)
+
+        await peer_b.poll(both_settled, "both settled callbacks")
 
         assert ids == {cb1, cb2}
         assert settled["unanswered"] == []
@@ -1667,39 +1680,35 @@ async def test_settled_asks_hide_archived_sessions_and_forget_deleted_sessions(
 
     await desktop.request("2", "session/states/subscribe", {"enabled": True})
 
-    async def _wait_states_changed_for(session_id: str) -> None:
-        deadline = asyncio.get_running_loop().time() + 5.0
-        while asyncio.get_running_loop().time() < deadline:
-            remaining = max(0.05, deadline - asyncio.get_running_loop().time())
-            note = await asyncio.wait_for(
-                desktop.wait_for_method("2", "session/states/changed"),
-                timeout=remaining,
-            )
-            params = note.get("params") or {}
-            if params.get("sessionId") == session_id:
-                return
-        raise AssertionError(
-            f"Expected session/states/changed notification naming {session_id}"
+    async def mutate(method: str, params: dict[str, Any]) -> None:
+        before = len(desktop.received["2"])
+        await desktop.request("1", method, params)
+        await desktop.wait_for_frames(
+            "2",
+            f"change after {method}",
+            lambda: any(
+                frame is not None
+                and frame.get("method") == _CHANGED
+                and frame["params"].get("sessionId") == s1
+                for frame in desktop.received["2"][before:]
+            ),
         )
 
     # Archiving s1 hides its settled ask and notifies subscribers; unarchiving brings it back.
-    await desktop.request("1", "session/archive", {"sessionId": s1, "archived": True})
-    await _wait_states_changed_for(s1)
+    await mutate("session/archive", {"sessionId": s1, "archived": True})
     after_archive = await _read_settled(desktop, "1", limit=10)
     assert [entry["callback"]["callbackId"] for entry in after_archive["entries"]] == [
         cb2
     ]
 
-    await desktop.request("1", "session/archive", {"sessionId": s1, "archived": False})
-    await _wait_states_changed_for(s1)
+    await mutate("session/archive", {"sessionId": s1, "archived": False})
     after_unarchive = await _read_settled(desktop, "1", limit=10)
     assert {
         entry["callback"]["callbackId"] for entry in after_unarchive["entries"]
     } == {cb1, cb2}
 
     # Deleting s1 scrubs its settled ask from the store on disk and notifies subscribers.
-    await desktop.request("1", "session/delete", {"sessionId": s1})
-    await _wait_states_changed_for(s1)
+    await mutate("session/delete", {"sessionId": s1})
     after_delete = await _read_settled(desktop, "1", limit=10)
     assert [entry["callback"]["callbackId"] for entry in after_delete["entries"]] == [
         cb2
@@ -1753,7 +1762,9 @@ async def test_a_change_that_moves_the_settled_history_says_so(
         )
     )["answered"] is True
     await desktop.wait_for_method("1", "turn/completed")
-    await _until(lambda: len(settled_notices()) == 1)
+    await desktop.wait_for_frames(
+        "3", "settled answer", lambda: bool(settled_notices())
+    )
     await asyncio.sleep(0.2)
     assert settled_notices() == [{"sessionId": session_id, "settledChanged": True}]
 
@@ -1761,15 +1772,23 @@ async def test_a_change_that_moves_the_settled_history_says_so(
         {"sessionId": session_id, "archived": True},
         {"sessionId": session_id, "archived": False},
     ):
+        before = len(settled_notices())
         await desktop.request("1", "session/archive", params)
-        await _until(lambda: len(settled_notices()) >= 2)
+        await desktop.wait_for_frames(
+            "3",
+            "settled archive change",
+            lambda before=before: len(settled_notices()) > before,
+        )
         assert settled_notices()[-1] == {
             "sessionId": session_id,
             "settledChanged": True,
         }
 
+    before = len(settled_notices())
     await desktop.request("1", "session/delete", {"sessionId": session_id})
-    await _until(lambda: len(settled_notices()) >= 3)
+    await desktop.wait_for_frames(
+        "3", "settled deletion", lambda: len(settled_notices()) > before
+    )
     assert settled_notices()[-1] == {"sessionId": session_id, "settledChanged": True}
 
 
@@ -1845,7 +1864,7 @@ async def test_timed_out_approval_is_recorded_as_expired_in_settled_history(
         callback_id = _callback_id(call)
 
         await desktop.wait_for_method("1", "turn/completed")
-        await _until(lambda: _changes(desktop, "2") > 0)
+        await _wait_changes(desktop, "2", 1)
 
         assert await _read(desktop, "2") == []
         settled = await _read_settled(desktop, "2", limit=10)

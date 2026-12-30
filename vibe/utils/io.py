@@ -71,6 +71,11 @@ def _encodings_from_bom(raw: bytes) -> str | None:
     return None
 
 
+def has_bom(raw: bytes) -> bool:
+    """Whether ``raw`` starts with a UTF-8, UTF-16 or UTF-32 byte-order mark."""
+    return _encodings_from_bom(raw) is not None
+
+
 def decode_bom_or_utf8(raw: bytes) -> str:
     """Decode UTF-8 text, accepting a UTF-8, UTF-16 or UTF-32 byte-order mark.
 
@@ -386,11 +391,23 @@ def _discard(tmp: Path) -> None:
         tmp.unlink()
 
 
-def _write_temp(tmp: Path, data: bytes, *, mode: int | None = None) -> None:
+def _write_temp(
+    tmp: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    create: Callable[[Path], None] | None = None,
+) -> None:
     opener = None if mode is None else (lambda path, flags: os.open(path, flags, mode))
     try:
+        if create is not None:
+            create(tmp)
         # Not mkstemp: when mode is None, 0o600 would hide a new file from other users.
-        with open(tmp, "xb", opener=opener) as handle:
+        with (
+            open(tmp, "xb", opener=opener)
+            if create is None
+            else open(tmp, "r+b") as handle
+        ):
             if mode is not None and hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), mode)
             handle.write(data)
@@ -412,9 +429,19 @@ def _commit_temp(tmp: Path, path: Path, *, mode: int | None = None) -> None:
         raise
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int | None = None,
+    create: Callable[[Path], None] | None = None,
+) -> None:
+    """Replace ``path`` with ``data`` whole. ``create``, when given, makes the
+    empty temporary file before anything is written to it, such as with an
+    owner-only DACL on Windows, which the rename keeps.
+    """
     tmp = _temp_path(path)
-    _write_temp(tmp, data, mode=mode)
+    _write_temp(tmp, data, mode=mode, create=create)
     _commit_temp(tmp, path, mode=mode)
 
 

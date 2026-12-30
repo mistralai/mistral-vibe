@@ -1,10 +1,10 @@
-//! Startup first-frame cache file load and store contracts.
+//! Startup settings cache file load and store contracts.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use vibe_rs::utils::startup_cache::{StartupConfig, MAX_AGE_SECONDS};
+use vibe_rs::utils::startup_cache::StartupConfig;
 
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -118,23 +118,23 @@ fn the_cached_mouse_capture_setting_is_loaded_for_terminal_init() {
 }
 
 #[test]
-fn a_fresh_cache_file_is_loaded() {
-    with_isolated_home("load-fresh", |_home| {
-        let config = fresh_config();
-        assert!(config.update_cache().unwrap());
+fn the_settings_are_loaded_and_the_runtime_values_start_as_placeholders() {
+    with_isolated_home("load-settings", |_home| {
+        assert!(fresh_config().update_cache().unwrap());
 
         let loaded = StartupConfig::load().unwrap();
-        assert_eq!(loaded, config);
-        assert!(loaded.is_fresh(CLIENT_VERSION, loaded.cached_at));
+        assert_eq!(loaded.theme, "ansi-dark");
+        assert_eq!(loaded.active_model, "");
+        assert_eq!(loaded.default_agent, "default");
+        assert_eq!(loaded.agents.len(), 1);
     });
 }
 
 #[test]
-fn a_schema_7_cache_file_without_a_stamp_is_rejected() {
+fn a_cache_file_of_another_schema_is_rejected() {
     with_isolated_home("schema-7", |home| {
         let mut legacy = serde_json::to_value(fresh_config()).unwrap();
         legacy["schemaVersion"] = json!(7);
-        legacy.as_object_mut().unwrap().remove("cachedAt");
         std::fs::write(cache_path(home), serde_json::to_vec(&legacy).unwrap())
             .expect("write legacy cache");
 
@@ -143,14 +143,24 @@ fn a_schema_7_cache_file_without_a_stamp_is_rejected() {
 }
 
 #[test]
-fn a_stale_cache_file_is_rejected() {
-    with_isolated_home("stale", |home| {
-        let mut stale = fresh_config();
-        stale.cached_at -= MAX_AGE_SECONDS + 1;
-        std::fs::write(cache_path(home), serde_json::to_vec_pretty(&stale).unwrap())
-            .expect("write stale cache");
+fn a_cache_file_without_a_schema_is_rejected() {
+    with_isolated_home("no-schema", |home| {
+        std::fs::write(cache_path(home), b"{\"theme\": \"ansi-light\"}").expect("write cache");
 
         assert!(StartupConfig::load().is_none());
+    });
+}
+
+#[test]
+fn an_old_cache_file_from_another_release_is_loaded() {
+    with_isolated_home("old-release", |home| {
+        let mut old = serde_json::to_value(fresh_config()).unwrap();
+        old["serverVersion"] = json!("1.0.0");
+        old["cachedAt"] = json!(0);
+        std::fs::write(cache_path(home), serde_json::to_vec(&old).unwrap())
+            .expect("write old cache");
+
+        assert_eq!(StartupConfig::load().unwrap().theme, "ansi-dark");
     });
 }
 
@@ -162,6 +172,8 @@ fn an_oversized_cache_file_is_ignored() {
         std::fs::write(cache_path(home), body).expect("write oversized cache");
 
         assert!(StartupConfig::load().is_none());
+        assert!(fresh_config().update_cache().unwrap());
+        assert!(StartupConfig::load().is_some());
     });
 }
 
@@ -175,46 +187,26 @@ fn update_cache_skips_the_write_when_the_cache_is_unchanged() {
 }
 
 #[test]
-fn update_cache_skips_the_write_when_only_the_stamp_changed() {
-    with_isolated_home("skip-stamp-rewrite", |home| {
-        let config = fresh_config();
-        assert!(config.update_cache().unwrap());
+fn update_cache_skips_the_write_when_only_runtime_values_changed() {
+    with_isolated_home("skip-runtime-rewrite", |_home| {
+        assert!(fresh_config().update_cache().unwrap());
 
-        let mut newer = config.clone();
-        newer.cached_at += 1;
-        assert!(!newer.update_cache().unwrap());
-        let on_disk: StartupConfig =
-            serde_json::from_slice(&std::fs::read(cache_path(home)).unwrap()).unwrap();
-        assert_eq!(on_disk.cached_at, config.cached_at);
+        let mut other_model = fresh_config();
+        other_model.active_model = "Large[high]".into();
+        other_model.context_window = 1000;
+        assert!(!other_model.update_cache().unwrap());
     });
 }
 
 #[test]
-fn update_cache_rewrites_when_the_payload_changed() {
-    with_isolated_home("rewrite-payload", |home| {
-        let config = fresh_config();
-        assert!(config.update_cache().unwrap());
+fn update_cache_rewrites_when_a_setting_changed() {
+    with_isolated_home("rewrite-setting", |_home| {
+        assert!(fresh_config().update_cache().unwrap());
 
-        let mut changed = config.clone();
+        let mut changed = fresh_config();
         changed.theme = "ansi-light".into();
-        changed.cached_at += 1;
         assert!(changed.update_cache().unwrap());
-        let on_disk: StartupConfig =
-            serde_json::from_slice(&std::fs::read(cache_path(home)).unwrap()).unwrap();
-        assert_eq!(on_disk, changed);
-    });
-}
-
-#[test]
-fn update_cache_rewrites_a_stale_disk_copy() {
-    with_isolated_home("rewrite-stale", |_home| {
-        let mut stale = fresh_config();
-        stale.cached_at -= MAX_AGE_SECONDS + 1;
-        assert!(stale.update_cache().unwrap());
-
-        let fresh = fresh_config();
-        assert!(fresh.update_cache().unwrap());
-        assert_eq!(StartupConfig::load().unwrap(), fresh);
+        assert_eq!(StartupConfig::load().unwrap().theme, "ansi-light");
     });
 }
 

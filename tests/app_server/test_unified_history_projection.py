@@ -20,8 +20,12 @@ from vibe.app_server._unified_history_projection import (
     validate_callback_entry,
 )
 from vibe.app_server.models import (
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
     CompletedEffectState,
     FailedEffectState,
+    GrantScope,
+    GrantScopeKind,
     PublicCallbackEntry,
     PublicEffectEntry,
     PublicHistoryEntry,
@@ -29,6 +33,8 @@ from vibe.app_server.models import (
     UnreadableEntryNoticeDetail,
     validate_history_entry,
 )
+from vibe.permissions import PathGrantScope, PermissionScope, RequiredPermission
+from vibe.utils.tool_presentation import ToolEffectKind
 
 OUTPUT = "first line\nsecond line"
 
@@ -232,6 +238,109 @@ def test_a_callback_whose_request_cannot_be_read_is_left_out(
     assert readable is not None
     assert readable.callback_id == "user-input-1"
     assert unreadable is None
+
+
+def _shell_approval(
+    command: str,
+    *,
+    tool_name: str = "file_system.bash",
+    gate: str | None = None,
+    required_permissions: list[RequiredPermission] | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "callback",
+        "id": "approval-1",
+        "callbackId": "approval-1",
+        "sessionId": "session-1",
+        "turnId": "turn-1",
+        "createdAt": 1,
+        "updatedAt": 1,
+        "generationStatus": "in_progress",
+        "relatedEntryId": "effect-1",
+        "title": f"Approve {tool_name}",
+        "detail": {
+            "kind": "approval",
+            "effect": {
+                "kind": "tool",
+                "toolName": tool_name,
+                "input": {"command": command},
+                "display": {"summary": tool_name, "statusText": f"Running {tool_name}"},
+            },
+            "requiredPermissions": [
+                permission.model_dump(mode="json", by_alias=True)
+                for permission in required_permissions or []
+            ],
+            "choices": ["approve", "approve_for_session", "deny"],
+            "gate": gate,
+            "relatedEntryId": "effect-1",
+        },
+        "state": {"status": "open"},
+    }
+
+
+@pytest.mark.parametrize(
+    "read", [validate_callback_entry, lambda raw: project_callback_entry(raw, [])]
+)
+def test_a_shell_approval_shows_the_command_that_will_run(
+    read: Callable[[object], PublicCallbackEntry | None],
+) -> None:
+    command = "rg -n --hidden TODO tests docs"
+
+    callback = read(_shell_approval(command))
+
+    assert callback is not None
+    assert isinstance(callback.detail, ApprovalCallbackDetail)
+    assert callback.detail.effect.display.summary == f"bash: {command}"
+    assert callback.detail.effect.display.message == command
+
+
+def test_a_reattached_bare_bash_approval_keeps_its_tool_grant_subject() -> None:
+    command = "rg -n --hidden TODO tests docs"
+
+    callback = validate_callback_entry(_shell_approval(command, tool_name="bash"))
+
+    assert callback is not None
+    assert isinstance(callback.detail, ApprovalCallbackDetail)
+    assert callback.detail.effect.display.summary == f"bash: {command}"
+    assert callback.detail.grant_scopes == {
+        ApprovalDecisionType.APPROVE_FOR_SESSION: [
+            GrantScope(kind=GrantScopeKind.TOOL, subject="bash")
+        ]
+    }
+
+
+def test_a_grep_approval_keeps_its_search_grant_scopes() -> None:
+    path = "/srv/data/notes.txt"
+    permission = RequiredPermission(
+        scope=PermissionScope.OUTSIDE_DIRECTORY,
+        invocation_pattern=path,
+        session_pattern=path,
+        label=path,
+        reads_only=True,
+    )
+
+    callback = project_callback_entry(
+        _shell_approval(
+            f"grep -rn TODO {path}", gate="classify", required_permissions=[permission]
+        ),
+        [],
+    )
+
+    assert callback is not None
+    assert isinstance(callback.detail, ApprovalCallbackDetail)
+    assert callback.detail.effect.tool_name == "grep"
+    assert callback.detail.effect.kind is ToolEffectKind.FILE_SEARCH
+    assert callback.detail.choices == [
+        ApprovalDecisionType.APPROVE,
+        ApprovalDecisionType.APPROVE_FOR_SESSION,
+        ApprovalDecisionType.DENY,
+    ]
+    assert callback.detail.path_scope_choices == [PathGrantScope.EXACT]
+    assert callback.detail.grant_scopes == {
+        ApprovalDecisionType.APPROVE_FOR_SESSION: [
+            GrantScope(kind=GrantScopeKind.PATH, subject=path)
+        ]
+    }
 
 
 @pytest.mark.parametrize("generation", ["in_progress", "completed"])

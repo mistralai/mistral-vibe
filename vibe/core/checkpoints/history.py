@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from difflib import SequenceMatcher
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from vibe.core.checkpoints._events import _Decide, _Edit, _Event, _rid_key, _TurnMark
 from vibe.core.checkpoints.models import (
@@ -11,6 +11,7 @@ from vibe.core.checkpoints.models import (
     FileState,
     HunkAnchor,
     HunkSide,
+    ManualEdit,
     OpaqueChange,
     OpaqueReason,
     Owner,
@@ -18,7 +19,7 @@ from vibe.core.checkpoints.models import (
     RegionId,
     TurnRegion,
 )
-from vibe.utils.io import decode_safe, encode_safe
+from vibe.utils.io import decode_safe, encode_safe, has_bom
 
 # -- Text / line helpers ------------------------------------------------------
 
@@ -67,6 +68,8 @@ def _regions(base_lines: list[str], cur_lines: list[str]) -> Iterator[Region]:
 
 
 def _base_to_result(base: list[str], result: list[str]) -> list[int]:
+    if base == result:
+        return list(range(len(base) + 1))
     mapping = [0] * (len(base) + 1)
     for tag, i1, i2, j1, j2 in SequenceMatcher(
         a=base, b=result, autojunk=False
@@ -156,22 +159,184 @@ def _opaque_reason(before: FileState, after: FileState) -> OpaqueReason:
 # -- Edit helpers over the event types ----------------------------------------
 
 
-def _is_opaque(edit: _Edit) -> bool:
-    lb = _decode_lines(edit.before)
-    la = _decode_lines(edit.after)
-    if lb is None or la is None or edit.after.data is None:
+def _is_opaque_change(before: FileState, after: FileState) -> bool:
+    lb = _decode_lines(before)
+    la = _decode_lines(after)
+    if lb is None or la is None or after.data is None:
         return True
     # An existence toggle with no textual difference (e.g. creating an empty
     # file) has no line hunk to review, so treat it as a whole-file change.
-    return edit.before.exists != edit.after.exists and lb == la
+    return before.exists != after.exists and lb == la
 
 
-def _compute_changes(edit: _Edit) -> list[tuple[int, Region | OpaqueChange]]:
+def _is_opaque(edit: _Edit) -> bool:
+    changes = edit.changes
+    if changes is not None:
+        return len(changes) == 1 and isinstance(changes[0][1], OpaqueChange)
+    return _is_opaque_change(edit.before, edit.after)
+
+
+def _compute_changes(edit: _Edit) -> tuple[tuple[int, Region | OpaqueChange], ...]:
     """The hunks of one edit: line hunks for text, or one whole-file unit if opaque."""
-    if _is_opaque(edit):
+    if _is_opaque_change(edit.before, edit.after):
         reason = _opaque_reason(edit.before, edit.after)
-        return [(0, OpaqueChange(reason, edit.before, edit.after))]
-    return list(enumerate(_regions(_lines(edit.before), _lines(edit.after))))
+        return ((0, OpaqueChange(reason, edit.before, edit.after)),)
+    return tuple(enumerate(_regions(_lines(edit.before), _lines(edit.after))))
+
+
+def _changes_of(edit: _Edit) -> tuple[tuple[int, Region | OpaqueChange], ...]:
+    cached = edit.changes
+    if cached is None:
+        cached = _compute_changes(edit)
+        edit.changes = cached
+    return cached
+
+
+def _utf8_newline_style(state: FileState) -> str | None:
+    """Return ``"lf"``, ``"crlf"``, or ``"none"`` for plain BOM-free UTF-8 text
+    (or an absent file), and ``None`` for binary, non-UTF-8, BOM, or mixed/CR
+    line endings.
+    """
+    data = state.data
+    if data is None:
+        return "none"
+    if state.is_binary or has_bom(data):
+        return None
+    if not data.isascii():
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if b"\r" not in data:
+        return "lf" if b"\n" in data else "none"
+    cr = data.count(b"\r")
+    lf = data.count(b"\n")
+    return "crlf" if cr == lf == data.count(b"\r\n") else None
+
+
+def _is_uniform_utf8_chain(edits: list[_Edit]) -> bool:
+    """Whether replaying every edit in ``edits`` reproduces ``edits[-1].after``
+    verbatim: contiguous ``before == prev.after`` and one bijective UTF-8
+    newline style across all present states (memoized on ``_Edit.chain_style``).
+    """
+    if (last_cached := edits[-1].chain_style) is not None:
+        return last_cached is not False
+
+    start = len(edits) - 1
+    while start > 0 and edits[start - 1].chain_style is None:
+        start -= 1
+
+    style: str | Literal[False]
+    if start == 0:
+        first_style = _utf8_newline_style(edits[0].before)
+        style = False if first_style is None else first_style
+        prev_after = edits[0].before
+    else:
+        prev_style = edits[start - 1].chain_style
+        assert prev_style is not None
+        style = prev_style
+        prev_after = edits[start - 1].after
+
+    for edit in edits[start:]:
+        if style is False or edit.before != prev_after:
+            style = False
+        else:
+            after_style = _utf8_newline_style(edit.after)
+            if after_style is None or (
+                after_style != "none" and style not in {"none", after_style}
+            ):
+                style = False
+            elif after_style != "none":
+                style = after_style
+        edit.chain_style = style
+        prev_after = edit.after
+    return style is not False
+
+
+def _apply_decision(explicit: dict[RegionId, Decision], event: _Decide) -> bool:
+    if explicit.get(event.hunk) is Decision.REVERT:
+        return False
+    explicit[event.hunk] = Decision.KEEP if event.keep else Decision.REVERT
+    return True
+
+
+def _attribute_text_deps(
+    changes: tuple[tuple[int, Region | OpaqueChange], ...],
+    prov: Sequence[RegionId | None],
+    barriers: set[RegionId],
+) -> dict[int, tuple[RegionId, ...]]:
+    deps: dict[int, tuple[RegionId, ...]] = {}
+    for ordinal, change in changes:
+        if not isinstance(change, Region):
+            continue
+        i = change.baseline_start
+        j = i + len(change.baseline_lines)
+        if j > i:
+            ids = {
+                prov[k] for k in range(i, j) if k < len(prov) and prov[k] is not None
+            }
+        else:
+            anchor = i - 1 if i > 0 else 0
+            ids = (
+                {prov[anchor]}
+                if 0 <= anchor < len(prov) and prov[anchor] is not None
+                else set()
+            )
+        ids.update(barriers)
+        deps[ordinal] = tuple(sorted((r for r in ids if r is not None), key=_rid_key))
+    return deps
+
+
+def _record_edit_applied(
+    edit: _Edit,
+    explicit: dict[RegionId, Decision],
+    reverted: set[RegionId],
+    applied: set[RegionId],
+    barriers: set[RegionId],
+) -> list[tuple[RegionId, Region | OpaqueChange]]:
+    assert edit.deps is not None
+    event_applied: list[tuple[RegionId, Region | OpaqueChange]] = []
+    opaque = _is_opaque(edit)
+    for ordinal, change in _changes_of(edit):
+        rid = RegionId(edit.seq, ordinal)
+        deps = edit.deps.get(ordinal, ())
+        if explicit.get(rid) is Decision.REVERT or any(d in reverted for d in deps):
+            reverted.add(rid)
+        elif all(d in applied for d in deps):
+            applied.add(rid)
+            event_applied.append((rid, change))
+            if opaque:
+                barriers.add(rid)
+    return event_applied
+
+
+def _advance_prov(
+    result: list[str],
+    prov: list[RegionId | None],
+    edit: _Edit,
+    here: list[tuple[RegionId, Region | OpaqueChange]],
+) -> tuple[list[str], list[RegionId | None]]:
+    if _is_opaque(edit):
+        next_result = _lines(edit.after)
+        return next_result, [RegionId(edit.seq, 0)] * len(next_result)
+    _splice_with_prov(
+        result,
+        prov,
+        _lines(edit.before),
+        [(rid, c) for rid, c in here if isinstance(c, Region)],
+    )
+    return result, prov
+
+
+def _recompute_applied(
+    edits: list[_Edit], explicit: dict[RegionId, Decision]
+) -> tuple[set[RegionId], set[RegionId], set[RegionId]]:
+    reverted: set[RegionId] = set()
+    applied: set[RegionId] = set()
+    barriers: set[RegionId] = set()
+    for edit in edits:
+        _record_edit_applied(edit, explicit, reverted, applied, barriers)
+    return reverted, applied, barriers
 
 
 def _convention(edits: list[_Edit]) -> _Convention | None:
@@ -197,28 +362,100 @@ class History:
 
     Turns a log of turns, manual edits and decisions into file states, per-hunk
     views, hunk anchors, restore plans and log summaries. It never mutates the log
-    and is agnostic to how the result is produced or consumed. The Checkpointer
-    hands one out through ``view(current)``.
+    structure (the only writes are each edit's own lazy memos ``_Edit.changes``,
+    ``_Edit.deps`` and ``_Edit.chain_style``) and is agnostic to how the result
+    is produced or consumed. The Checkpointer hands one out through
+    ``view(current)``.
     """
 
-    __slots__ = ("_changes_cache", "_edits_cache", "_effective_cache", "_events")
+    __slots__ = ("_edits_cache", "_effective_cache", "_events")
 
     def __init__(self, events: list[_Event]) -> None:
         # Copy so the memo caches can assume a frozen event list, even if the
         # caller keeps mutating the list it was handed (the Checkpointer does).
         self._events = list(events)
         self._edits_cache: dict[str, list[_Edit]] = {}
-        self._changes_cache: dict[int, list[tuple[int, Region | OpaqueChange]]] = {}
         self._effective_cache: dict[str, dict[RegionId, Decision]] = {}
 
-    def _changes_of(self, edit: _Edit) -> list[tuple[int, Region | OpaqueChange]]:
-        cached = self._changes_cache.get(edit.seq)
-        if cached is None:
-            cached = _compute_changes(edit)
-            self._changes_cache[edit.seq] = cached
-        return cached
+    def _changes_of(self, edit: _Edit) -> tuple[tuple[int, Region | OpaqueChange], ...]:
+        return _changes_of(edit)
+
+    def _deps_of(self, path: str, edit: _Edit) -> dict[int, tuple[RegionId, ...]]:
+        if edit.deps is None:
+            self._ensure_deps(path)
+        assert edit.deps is not None
+        return edit.deps
+
+    def _ensure_deps(self, path: str) -> None:
+        edits = self._edits_for(path)
+        target_edit = next((e for e in reversed(edits) if e.deps is None), None)
+        if target_edit is None:
+            return
+
+        seen_edits: list[_Edit] = []
+        explicit: dict[RegionId, Decision] = {}
+        reverted: set[RegionId] = set()
+        applied: set[RegionId] = set()
+        barriers: set[RegionId] = set()
+        applied_dirty = False
+        prov_state: tuple[list[str], list[RegionId | None]] | None = None
+
+        for event in self._events:
+            if isinstance(event, _Decide) and event.path == path:
+                if _apply_decision(explicit, event) and not event.keep:
+                    if applied_dirty or event.hunk not in reverted:
+                        applied_dirty = True
+                        prov_state = None
+                continue
+            if not (isinstance(event, _Edit) and event.path == path):
+                continue
+
+            if applied_dirty:
+                reverted, applied, barriers = _recompute_applied(seen_edits, explicit)
+                applied_dirty = False
+
+            if event.deps is None:
+                changes = _changes_of(event)
+                if not changes:
+                    event.deps = {}
+                elif _is_opaque(event):
+                    event.deps = {0: tuple(sorted(applied, key=_rid_key))}
+                elif not seen_edits:
+                    event.deps = {ordinal: () for ordinal, _ in changes}
+                else:
+                    if prov_state is None:
+                        prov_state = self._reconstruct_with_prov_edits(
+                            seen_edits, applied
+                        )
+                    event.deps = _attribute_text_deps(changes, prov_state[1], barriers)
+
+            if event is target_edit:
+                break
+
+            seen_edits.append(event)
+            event_applied = _record_edit_applied(
+                event, explicit, reverted, applied, barriers
+            )
+            if prov_state is not None and event_applied:
+                prov_state = _advance_prov(*prov_state, event, event_applied)
 
     def project(self, path: str, *, only_kept: bool) -> FileState:
+        if not only_kept:
+            edits = self._edits_for(path)
+            if not edits:
+                return self.original(path)
+            has_revert = any(
+                isinstance(ev, _Decide) and ev.path == path and not ev.keep
+                for ev in self._events
+            )
+            if not has_revert:
+                last_after = edits[-1].after
+                if (
+                    last_after.data is None
+                    or last_after.is_binary
+                    or _is_uniform_utf8_chain(edits)
+                ):
+                    return last_after
         return self._reconstruct(path, self._applied(path, only_kept=only_kept))
 
     def content(self, path: str) -> FileState:
@@ -237,6 +474,7 @@ class History:
         eff = self.effective(path)
         out: list[TurnRegion] = []
         for edit in self._edits_for(path):
+            edit_deps = self._deps_of(path, edit)
             for ordinal, change in self._changes_of(edit):
                 rid = RegionId(edit.seq, ordinal)
                 out.append(
@@ -245,7 +483,7 @@ class History:
                         owner=edit.owner,
                         change=change,
                         decision=eff[rid],
-                        depends_on=edit.deps.get(ordinal, ()),
+                        depends_on=edit_deps.get(ordinal, ()),
                     )
                 )
         return tuple(out)
@@ -275,10 +513,12 @@ class History:
         return eff
 
     def hunk_order(self, path: str) -> list[tuple[RegionId, tuple[RegionId, ...]]]:
+        self._ensure_deps(path)
         out: list[tuple[RegionId, tuple[RegionId, ...]]] = []
         for edit in self._edits_for(path):
+            edit_deps = self._deps_of(path, edit)
             for ordinal, _change in self._changes_of(edit):
-                out.append((RegionId(edit.seq, ordinal), edit.deps.get(ordinal, ())))
+                out.append((RegionId(edit.seq, ordinal), edit_deps.get(ordinal, ())))
         return out
 
     def owned_hunks(self, path: str) -> list[tuple[RegionId, Owner]]:
@@ -305,58 +545,10 @@ class History:
         line above, or the line below at the top). An opaque edit is a whole-file
         barrier: it depends on everything currently applied.
         """
-        lb = _decode_lines(before)
-        la = _decode_lines(after)
-        applied = self._applied(path, only_kept=False)
-        if lb is None or la is None or after.data is None:
-            return {0: tuple(sorted(applied, key=_rid_key))}
-        # A whole-file existence toggle (e.g. creating an empty file) is a
-        # barrier too: it sits on top of everything currently applied.
-        if before.exists != after.exists and lb == la:
-            return {0: tuple(sorted(applied, key=_rid_key))}
-
-        if self._edits_for(path):
-            _proj, prov = self._reconstruct_with_prov(path, applied)
-        else:
-            prov = [None] * len(lb)
-
-        # A text edit built on top of an applied whole-file barrier (a deletion,
-        # binary rewrite or empty-file toggle) depends on it, so reverting the
-        # barrier drags the edit rather than resurrecting a state that never was.
-        barriers = self._applied_barriers(path, applied)
-
-        deps: dict[int, tuple[RegionId, ...]] = {}
-        for ordinal, region in enumerate(_regions(lb, la)):
-            i = region.baseline_start
-            j = i + len(region.baseline_lines)
-            if j > i:
-                ids = {
-                    prov[k]
-                    for k in range(i, j)
-                    if k < len(prov) and prov[k] is not None
-                }
-            else:
-                anchor = i - 1 if i > 0 else 0
-                ids = (
-                    {prov[anchor]}
-                    if 0 <= anchor < len(prov) and prov[anchor] is not None
-                    else set()
-                )
-            ids.update(barriers)
-            deps[ordinal] = tuple(
-                sorted((r for r in ids if r is not None), key=_rid_key)
-            )
-        return deps
-
-    def _applied_barriers(self, path: str, applied: set[RegionId]) -> set[RegionId]:
-        """The applied whole-file (opaque) hunks for ``path`` — deletions, binary
-        rewrites or empty-file toggles a later text edit must depend on.
-        """
-        return {
-            RegionId(edit.seq, 0)
-            for edit in self._edits_for(path)
-            if _is_opaque(edit) and RegionId(edit.seq, 0) in applied
-        }
+        probe = _Edit(seq=0, owner=ManualEdit(0), path=path, before=before, after=after)
+        History([*self._events, probe])._ensure_deps(path)
+        assert probe.deps is not None
+        return probe.deps
 
     def scope_pending_diff(
         self, path: str, owner: Owner
@@ -489,9 +681,7 @@ class History:
         decisions: dict[RegionId, Decision] = {}
         for ev in self._events:
             if isinstance(ev, _Decide) and ev.path == path:
-                if decisions.get(ev.hunk) is Decision.REVERT:
-                    continue
-                decisions[ev.hunk] = Decision.KEEP if ev.keep else Decision.REVERT
+                _apply_decision(decisions, ev)
         return decisions
 
     def _applied(self, path: str, *, only_kept: bool) -> set[RegionId]:
@@ -523,11 +713,12 @@ class History:
         for e in self._edits_for(path):
             if e is target:
                 break
+            edit_deps = self._deps_of(path, e)
             for ordinal, _change in self._changes_of(e):
                 rid = RegionId(e.seq, ordinal)
                 if eff[rid] is Decision.REVERT:
                     continue
-                if all(dep in applied for dep in e.deps.get(ordinal, ())):
+                if all(dep in applied for dep in edit_deps.get(ordinal, ())):
                     applied.add(rid)
         return applied
 
@@ -566,10 +757,13 @@ class History:
         self, path: str, applied: set[RegionId]
     ) -> tuple[list[str], list[RegionId | None]]:
         """Rebuild the text projection and, in parallel, the provenance of every
-        line: the hunk that last wrote it (None for original lines). Used at
-        append time to attribute a new edit's dependencies.
+        line: the hunk that last wrote it (None for original lines).
         """
-        edits = self._edits_for(path)
+        return self._reconstruct_with_prov_edits(self._edits_for(path), applied)
+
+    def _reconstruct_with_prov_edits(
+        self, edits: list[_Edit], applied: set[RegionId]
+    ) -> tuple[list[str], list[RegionId | None]]:
         result = _lines(edits[0].before) if edits else []
         prov: list[RegionId | None] = [None] * len(result)
         for edit in edits:

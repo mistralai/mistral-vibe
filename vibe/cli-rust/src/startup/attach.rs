@@ -15,7 +15,7 @@ use crate::server::{
 use crate::worktree::WorktreeInfo;
 
 /// Why `session/start` failed, for the handshake to classify.
-pub(super) enum StartError {
+pub enum StartError {
     /// Auth: missing API key (`unauthorized`).
     Auth(Box<RpcError>),
     /// Invalid config (`invalid_params` with `kind == "configuration"`).
@@ -44,7 +44,7 @@ pub(super) async fn attach_session(
 /// With a resume intent it is only a warm-up: the server opens it for the user
 /// (session_start, new-session telemetry) once it gets a message, so a resume
 /// that replaces it reports nothing for it.
-pub(super) async fn start_session(
+pub async fn start_session(
     client: &Arc<Client>,
     agent_config: AgentConfig,
     resume: &StartupResume,

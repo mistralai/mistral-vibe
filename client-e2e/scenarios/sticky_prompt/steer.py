@@ -24,4 +24,4 @@ STEERED_TURN: Timeline = [
 timeline: Timeline = [*STEERED_TURN, WHEEL_UP * 3, take_snapshot(), _CLICK_STEER]
 
 # The click brings the steer just under the one-row prompt pinned above it.
-screen_rows = {1: "─" * 118, 2: "", 3: "↳ also check the docs"}
+screen_rows = {1: "", 2: "", 3: "↳ also check the docs"}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import sys
 
@@ -47,14 +48,14 @@ def _unreadable_pointer(
     root.mkdir()
     dot_git = root / ".git"
     dot_git.write_text(f"gitdir: {tmp_path / 'elsewhere'}\n")
-    read_bytes = Path.read_bytes
+    open_file = os.open
 
-    def refuse(path: Path) -> bytes:
-        if path == dot_git:
+    def refuse(path: Path, flags: int) -> int:
+        if path == dot_git.resolve():
             raise PermissionError(path)
-        return read_bytes(path)
+        return open_file(path, flags)
 
-    monkeypatch.setattr(Path, "read_bytes", refuse)
+    monkeypatch.setattr(os, "open", refuse)
     return root, []
 
 
@@ -204,6 +205,24 @@ class TestWorkspaceBase:
 
 
 class TestRules:
+    def test_macos_rejects_inconsistent_write_grants(
+        self, context: SandboxContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        with pytest.raises(ValueError, match="spelling"):
+            resolve_sandbox_policy(
+                _config(), context=context, layers=[{"/home/Me": READ_WRITE}]
+            )
+
+    def test_macos_metadata_grants_remain_read_only(
+        self, context: SandboxContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        policy = resolve_sandbox_policy(
+            _config(), context=context, layers=[{".GIT/hooks": READ_WRITE}]
+        )
+        assert access(policy, REPO / ".GIT/hooks/pre-commit") is READ
+
     def test_a_wildcard_stays_a_blocked_pattern(self, context: SandboxContext) -> None:
         policy = resolve_sandbox_policy(
             _config(), context=context, layers=[{"**/.env": BLOCKED}]
@@ -238,7 +257,7 @@ class TestRules:
         assert access(policy, REPO / "src") is READ
         assert access(policy, PurePosixPath("/usr/bin")) is READ
 
-    def test_a_rule_overrides_the_workspace_base_on_its_path(
+    def test_rules_can_restrict_but_not_unlock_project_metadata(
         self, context: SandboxContext
     ) -> None:
         policy = resolve_sandbox_policy(
@@ -247,7 +266,7 @@ class TestRules:
             layers=[{".git": READ_WRITE, ".vibe": BLOCKED, "~": READ}],
         )
 
-        assert access(policy, REPO / ".git" / "config") is READ_WRITE
+        assert access(policy, REPO / ".git" / "config") is READ
         assert access(policy, REPO / ".vibe" / "config.toml") is BLOCKED
         assert access(policy, REPO / "src") is READ
 
@@ -263,14 +282,14 @@ class TestRules:
             assert access(policy, REPO / name / "config") is READ
         assert access(policy, REPO / "src") is READ_WRITE
 
-    def test_a_higher_writable_parent_rule_keeps_a_lower_exact_rule(
+    def test_a_higher_writable_parent_rule_keeps_a_lower_metadata_block(
         self, context: SandboxContext
     ) -> None:
         policy = resolve_sandbox_policy(
-            _config(), context=context, layers=[{".git": READ_WRITE}, {".": READ_WRITE}]
+            _config(), context=context, layers=[{".git": BLOCKED}, {".": READ_WRITE}]
         )
 
-        assert access(policy, REPO / ".git" / "index") is READ_WRITE
+        assert access(policy, REPO / ".git" / "index") is BLOCKED
         assert access(policy, REPO / ".vibe" / "config.toml") is READ
 
     @pytest.mark.parametrize("level", [READ, BLOCKED])
@@ -315,7 +334,7 @@ class TestRules:
             pytest.param(PurePosixPath("/opt/vibe"), id="custom"),
         ],
     )
-    def test_the_vibe_home_is_read_only_unless_a_rule_names_it(
+    def test_the_vibe_home_is_read_only_even_if_a_rule_names_it(
         self, folder: PurePosixPath
     ) -> None:
         context = SandboxContext(
@@ -325,7 +344,7 @@ class TestRules:
         locked = resolve_sandbox_policy(
             _config(), context=context, layers=[{"/": READ_WRITE}]
         )
-        reopened = resolve_sandbox_policy(
+        explicit = resolve_sandbox_policy(
             _config(),
             context=context,
             layers=[{"/": READ_WRITE, str(folder): READ_WRITE}],
@@ -333,7 +352,7 @@ class TestRules:
 
         assert access(locked, folder / "config.toml") is READ
         assert access(locked, folder.parent / "other") is READ_WRITE
-        assert access(reopened, folder / "config.toml") is READ_WRITE
+        assert access(explicit, folder / "config.toml") is READ
 
     def test_protected_paths_outside_writable_ones_follow_a_blocked_default(
         self, tmp_path: Path
@@ -368,7 +387,7 @@ class TestRules:
             pytest.param((REPO,), {"~/.vibe": READ_WRITE}, id="rule-on-vibe-home"),
         ],
     )
-    def test_reopening_a_protected_folder_keeps_the_ones_inside_it_read_only(
+    def test_a_writable_root_inside_metadata_remains_read_only(
         self,
         roots: tuple[PurePosixPath, ...],
         rules: dict[str, SandboxFilesystemAccess],
@@ -380,7 +399,7 @@ class TestRules:
 
         policy = resolve_sandbox_policy(_config(), context=context, layers=[rules])
 
-        assert access(policy, vibe_home / "config.toml") is READ_WRITE
+        assert access(policy, vibe_home / "config.toml") is READ
         for name in _PROTECTED:
             assert access(policy, vibe_home / name / "config") is READ
 
@@ -407,7 +426,7 @@ class TestRules:
         assert access(policy, HOME / ".vibe" / "config.toml") is READ
         assert access(policy, PurePosixPath("/usr/bin")) is READ_WRITE
 
-    def test_a_rule_on_a_common_git_dir_reopens_its_worktree_git_dirs(
+    def test_explicit_rules_cannot_unlock_shared_or_worktree_git_dirs(
         self, tmp_path: Path
     ) -> None:
         worktree, git_dir = _worktree(tmp_path)
@@ -415,11 +434,28 @@ class TestRules:
         common_dir = (tmp_path / "main" / ".git").resolve()
 
         policy = resolve_sandbox_policy(
-            _config(), context=context, layers=[{str(common_dir): READ_WRITE}]
+            _config(),
+            context=context,
+            layers=[{str(common_dir): READ_WRITE, str(git_dir / "index"): READ_WRITE}],
         )
 
-        assert access(policy, git_dir.resolve() / "index") is READ_WRITE
-        assert access(policy, common_dir / "objects" / "x") is READ_WRITE
+        assert access(policy, git_dir.resolve() / "index") is READ
+        assert access(policy, common_dir / "objects" / "x") is READ
+
+    def test_writable_extra_worktree_protects_its_git_storage(
+        self, tmp_path: Path
+    ) -> None:
+        worktree, git_dir = _worktree(tmp_path)
+        context = _context(tmp_path / "repo", tmp_path)
+        policy = resolve_sandbox_policy(
+            _config(),
+            context=context,
+            layers=[{"~": READ_WRITE, str(worktree): READ_WRITE}],
+        )
+
+        assert access(policy, worktree.resolve() / "src") is READ_WRITE
+        assert access(policy, git_dir.resolve() / "HEAD") is READ
+        assert access(policy, git_dir.resolve().parents[1] / "config") is READ
 
     def test_a_higher_writable_rule_caps_a_lower_blocked_parent_at_read(
         self, context: SandboxContext
@@ -456,7 +492,7 @@ class TestRules:
         assert access(policy, main / ".git" / "config") is READ
         assert access(policy, main / "src") is READ_WRITE
 
-    def test_only_a_rule_on_or_inside_a_protected_path_reopens_it(
+    def test_rules_on_and_inside_metadata_cannot_reopen_it(
         self, context: SandboxContext
     ) -> None:
         policy = resolve_sandbox_policy(
@@ -471,8 +507,8 @@ class TestRules:
             ],
         )
 
-        assert access(policy, REPO / ".git" / "index") is READ_WRITE
-        assert access(policy, REPO / ".vibe" / "cache" / "x") is READ_WRITE
+        assert access(policy, REPO / ".git" / "index") is READ
+        assert access(policy, REPO / ".vibe" / "cache" / "x") is READ
         assert access(policy, REPO / ".vibe" / "config.toml") is READ
         assert access(policy, REPO / ".agents" / "skills") is READ
 

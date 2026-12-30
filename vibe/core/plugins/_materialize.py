@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -15,6 +15,7 @@ from vibe.core.plugins._native import (
     PluginConfigIssue,
     PluginKnowledgeDefinition,
     PluginLibraryDefinition,
+    PluginMCPServerDefinition,
     ResolvedPluginSet,
 )
 from vibe.core.plugins._snapshot import PluginSourceKind, PluginToolExposure
@@ -100,6 +101,9 @@ class PluginToolCatalog:
     # Connected means the source answered, including with an empty catalog.
     connected_mcp_sources: frozenset[tuple[str, str]]
     connected_connector_sources: frozenset[tuple[str, str]]
+    # Sources whose discovery was intentionally skipped because tool filters
+    # provably exclude their entire namespace (distinct from failed discovery).
+    excluded_mcp_sources: frozenset[tuple[str, str]] = frozenset()
 
     @classmethod
     def empty(cls) -> PluginToolCatalog:
@@ -108,6 +112,7 @@ class PluginToolCatalog:
             tool_routes=MappingProxyType({}),
             connected_mcp_sources=frozenset(),
             connected_connector_sources=frozenset(),
+            excluded_mcp_sources=frozenset(),
         )
 
 
@@ -125,6 +130,7 @@ class MaterializedPluginSet:
     libraries: tuple[PluginLibraryDefinition, ...]
     process_environment: Mapping[str, str]
     issues: tuple[PluginConfigIssue, ...]
+    excluded_mcp_sources: frozenset[tuple[str, str]] = frozenset()
 
     @classmethod
     def empty(cls, resolution: ResolvedPluginSet) -> MaterializedPluginSet:
@@ -138,6 +144,7 @@ class MaterializedPluginSet:
             libraries=(),
             process_environment=MappingProxyType({}),
             issues=resolution.issues,
+            excluded_mcp_sources=frozenset(),
         )
 
 
@@ -147,9 +154,11 @@ class PluginMaterializer:
         *,
         mcp_discovery: PluginMCPDiscovery | None = None,
         connector_catalog: PluginConnectorCatalog | None = None,
+        skip_mcp_server: Callable[[PluginMCPServerDefinition], bool] | None = None,
     ) -> None:
         self._mcp_discovery = mcp_discovery
         self._connector_catalog = connector_catalog
+        self._skip_mcp_server = skip_mcp_server
 
     async def materialize(self, resolution: ResolvedPluginSet) -> MaterializedPluginSet:
         issues = list(resolution.issues)
@@ -175,6 +184,7 @@ class PluginMaterializer:
             libraries=libraries,
             process_environment=process_environment,
             issues=tuple(issues),
+            excluded_mcp_sources=catalog.excluded_mcp_sources,
         )
 
     async def _materialize_tools(
@@ -189,6 +199,7 @@ class PluginMaterializer:
             mcp_discovery=self._mcp_discovery,
             connector_catalog=self._connector_catalog,
             issues=issues,
+            skip_mcp_server=self._skip_mcp_server,
         )
 
     @staticmethod

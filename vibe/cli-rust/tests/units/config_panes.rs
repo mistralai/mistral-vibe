@@ -197,7 +197,7 @@ fn reopening_config_shows_the_details_from_the_top() {
     app.config_screen.details.show("theme", 40, 5);
     app.config_screen.details.scroll_by(true, 10);
     let (tx, _rx) = mpsc::channel(1);
-    config::open(&mut app, &stub(), &tx);
+    config::open(&mut app, &stub(), &tx, None);
     assert_eq!(app.config_screen.details.scroll, 0);
 }
 
@@ -323,59 +323,17 @@ fn a_reload_refreshes_the_open_editors_field_and_keeps_a_changed_draft() {
     assert_eq!(app.config_screen.edit.as_ref().unwrap().draft, draft);
 }
 
-fn long_description() -> App {
-    let long = "Sentence of a long description. ".repeat(30);
-    opened(
-        vec![
-            json!({"name": "api_timeout", "group": "Network", "popular": true, "path": "/api_timeout", "kind": "float", "value": 720.0, "description": long}),
-        ],
-        json!([{"name": "Network", "description": "Net"}]),
-    )
-}
-
-fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
-    rows(&render(width, height, |frame| {
-        vibe_rs::ui::draw(app, frame)
-    }))
-}
-
 #[test]
-fn the_first_frame_of_a_long_description_shows_its_scroll_hint() {
-    let mut app = long_description();
-    let first = screen(&mut app, 120, 20);
-    assert!(first[18].contains("Shift+↑↓ scroll details"), "{first:#?}");
-    assert_eq!(screen(&mut app, 120, 20), first);
-}
-
-#[test]
-fn a_scroll_hint_that_wraps_the_footer_shows_from_the_first_frame() {
-    let mut app = long_description();
-    let first = screen(&mut app, 100, 30);
-    let footer = first[27..29].concat();
-    assert!(footer.contains("Shift+↑↓ scroll details"), "{first:#?}");
-    assert!(first.concat().contains("Sentence of a long"), "{first:#?}");
-    assert_eq!(screen(&mut app, 100, 30), first);
-}
-
-#[test]
-fn a_scroll_hint_whose_footer_would_hide_the_details_is_left_out() {
-    let mut app = long_description();
-    let first = screen(&mut app, 90, 17);
-    assert!(!first.concat().contains("scroll details"), "{first:#?}");
-    assert!(first.concat().contains("Sentence of a long"), "{first:#?}");
-    assert_eq!(screen(&mut app, 90, 17), first);
-}
-
-#[test]
-fn the_groups_pane_alone_shows_no_scroll_hint() {
-    let mut app = long_description();
-    let settings = screen(&mut app, 50, 30);
-    assert!(
-        settings.concat().contains("scroll details"),
-        "{settings:#?}"
-    );
-    press(&mut app, KeyCode::Esc);
-    assert_eq!(config::pane(&app), Pane::Groups);
-    let groups = screen(&mut app, 50, 30);
-    assert!(!groups.concat().contains("scroll details"), "{groups:#?}");
+fn stacked_details_take_a_third_of_the_screen_but_leave_room_for_the_list() {
+    let mut app = sample();
+    app.config_screen.fields[0].description = "Sentence of a long description. ".repeat(50);
+    for (height, detail_rows) in [(17, 3), (30, 10), (42, 14)] {
+        let screen = rows(&render(90, height, |frame| {
+            vibe_rs::ui::draw(&mut app, frame)
+        }));
+        // The first row of the details is the setting name.
+        let lines = screen.iter().filter(|row| row.contains("Sentence")).count();
+        assert_eq!(lines, detail_rows - 1, "{screen:#?}");
+        assert!(!screen.concat().contains("scroll details"), "{screen:#?}");
+    }
 }

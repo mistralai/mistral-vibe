@@ -21,6 +21,7 @@ type PoolKey = tuple[
     PoolClass,
     Any,
     tuple[tuple[str, str], ...],
+    str | None,
     tuple[int | None, int | None, float | None],
 ]
 
@@ -499,14 +500,20 @@ class CoreHttpTransportPool:
         build_transport: Callable[[Mapping[str, str], SSLContext, Any], Any],
         limits: Any = None,
         with_client: bool = False,
+        egress_proxy_url: str | None = None,
     ) -> tuple[_PoolEntry, bool]:
-        proxies = await asyncio.to_thread(read_proxies)
+        # A transport bound to an egress proxy reads no proxy environment: the
+        # environment never keys it, nor routes the transports it shares an entry with.
+        proxies: Mapping[str, str] = {}
+        if egress_proxy_url is None:
+            proxies = await asyncio.to_thread(read_proxies)
         effective_limits = self._effective_limits(http_module, limits)
         key: PoolKey = (
             id(http_module),
             pool_class,
             ssl_key,
             tuple(sorted(proxies.items())),
+            egress_proxy_url,
             (
                 effective_limits.max_connections,
                 effective_limits.max_keepalive_connections,

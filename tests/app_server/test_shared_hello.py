@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 import contextlib
+import functools
 import json
 import logging
 import os
 from pathlib import Path
 import socket
 import sys
+import threading
 import time
 from typing import Any
 
@@ -33,6 +35,7 @@ from tests.app_server._shared_servers import (
     short_vibe_home,
 )
 from vibe.app_server import _shared_server
+from vibe.app_server._shared_access import CheckThreadsBusy
 from vibe.app_server._shared_hello import (
     BadHello,
     ChecksOverloaded,
@@ -554,14 +557,12 @@ class _BrokenChecks:
         return await self._fail() if self._when == "for_intent" else None
 
 
-@pytest.mark.parametrize(
-    ("when", "reason"),
-    [("before_hello", "started_by_a_session"), ("for_intent", "not_vibe_cli")],
-)
+@pytest.mark.parametrize("when", ["before_hello", "for_intent"])
 @pytest.mark.asyncio
-async def test_a_check_that_hangs_refuses_with_its_own_reason(
-    in_process_setup: SharedServerSetup, when: str, reason: str
+async def test_a_check_that_hangs_refuses_as_check_timed_out(
+    in_process_setup: SharedServerSetup, when: str
 ) -> None:
+    """Not a reason about who the peer is: the server could not tell in time."""
     host = EchoHost()
     checks = _BrokenChecks(when=when, how="hangs")
     started = time.monotonic()
@@ -572,11 +573,140 @@ async def test_a_check_that_hangs_refuses_with_its_own_reason(
             in_process_setup.endpoint.socket, hello_line(IN_PROCESS_BUILD, "connect")
         )
 
-    assert answers == [
-        {"vibeHello": 1, "ok": False, "error": "not_allowed", "reason": reason}
-    ]
+    assert answers == [{"vibeHello": 1, "ok": False, "error": "check_timed_out"}]
     assert time.monotonic() - started < 5
     assert host.channel_ids == []
+
+
+class _LateChecks:
+    """Checks whose read ends at once on a thread with ``outcome`` (an answer,
+    or an error it raises), while a blocking call (a fork, say) holds the event
+    loop past the hello timeout.
+    """
+
+    def __init__(
+        self, *, hold_s: float, outcome: NotAllowedReason | Exception | None
+    ) -> None:
+        self._hold_s = hold_s
+        self._outcome: NotAllowedReason | Exception | None = outcome
+
+    async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
+        loop = asyncio.get_running_loop()
+        answer: asyncio.Future[NotAllowedReason | None] = loop.create_future()
+        outcome = self._outcome
+        settle = (
+            functools.partial(answer.set_exception, outcome)
+            if isinstance(outcome, Exception)
+            else functools.partial(answer.set_result, outcome)
+        )
+        loop.call_soon(time.sleep, self._hold_s)
+        # The read ends while the loop is held up.
+        threading.Timer(0.05, loop.call_soon_threadsafe, args=(settle,)).start()
+        return await answer
+
+    async def for_intent(
+        self, peer: HelloPeer, intent: HelloIntent
+    ) -> NotAllowedReason | None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("outcome", "answer"),
+    [
+        (None, {"ok": True}),
+        (
+            "started_by_a_session",
+            {"ok": False, "error": "not_allowed", "reason": "started_by_a_session"},
+        ),
+        (
+            CheckThreadsBusy("no check thread came free"),
+            {"ok": False, "error": "overloaded"},
+        ),
+        (RuntimeError("a bug"), {"ok": False, "error": "check_failed"}),
+    ],
+    ids=["passes", "refused", "overloaded", "raises"],
+)
+@pytest.mark.asyncio
+async def test_a_check_that_ended_keeps_its_outcome_though_the_loop_was_held_up(
+    in_process_setup: SharedServerSetup,
+    caplog: pytest.LogCaptureFixture,
+    outcome: NotAllowedReason | Exception | None,
+    answer: dict[str, Any],
+) -> None:
+    """The timeout runs first once the loop is free again: the check's
+    outcome is kept, a refusal stays a refusal, and nothing is called
+    ``check_timed_out``.
+    """
+    host = EchoHost()
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        async with _listening(
+            in_process_setup,
+            host,
+            peer_checks=_LateChecks(hold_s=0.5, outcome=outcome),
+            hello_timeout_s=0.2,
+        ):
+            answers = await _exchange(
+                in_process_setup.endpoint.socket,
+                hello_line(IN_PROCESS_BUILD, "connect"),
+            )
+
+    assert [{k: a[k] for k in answer} for a in answers] == [answer]
+    assert "after its 0.2s timeout ran" in caplog.text
+    assert "check_timed_out" not in caplog.text
+
+
+class _LoopHeldAfterCheck:
+    """Checks that pass at once, then hold the event loop up while the hello
+    line arrives.
+    """
+
+    def __init__(self, *, after_s: float, hold_s: float) -> None:
+        self._after_s = after_s
+        self._hold_s = hold_s
+
+    async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
+        asyncio.get_running_loop().call_later(self._after_s, time.sleep, self._hold_s)
+        return None
+
+    async def for_intent(
+        self, peer: HelloPeer, intent: HelloIntent
+    ) -> NotAllowedReason | None:
+        return None
+
+
+def _hello_sent_late(path: Path, after_s: float) -> list[dict[str, Any]]:
+    """Connect, send the hello ``after_s`` later, and read the answer lines;
+    a client of its own, off the server's event loop.
+    """
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(5)
+        client.connect(os.fspath(path))
+        time.sleep(after_s)
+        client.sendall(hello_line(IN_PROCESS_BUILD, "connect"))
+        with client.makefile("rb") as lines:
+            first = lines.readline()
+    return [json.loads(first)] if first else []
+
+
+@pytest.mark.asyncio
+async def test_a_hello_that_arrives_while_the_loop_is_held_up_is_read(
+    in_process_setup: SharedServerSetup,
+) -> None:
+    """The hello read's timeout runs first once the loop is free again: the
+    line that arrived meanwhile is still read, not taken for no hello.
+    """
+    host = EchoHost()
+    async with _listening(
+        in_process_setup,
+        host,
+        peer_checks=_LoopHeldAfterCheck(after_s=0.05, hold_s=0.5),
+        hello_timeout_s=0.2,
+    ):
+        answers = await asyncio.to_thread(
+            _hello_sent_late, in_process_setup.endpoint.socket, 0.1
+        )
+
+    assert [answer["ok"] for answer in answers] == [True]
 
 
 @pytest.mark.parametrize("when", ["before_hello", "for_intent"])
@@ -605,18 +735,24 @@ async def test_a_check_that_raises_refuses_as_check_failed(
 @pytest.mark.parametrize("when", ["before_hello", "for_intent"])
 @pytest.mark.asyncio
 async def test_a_check_that_cannot_start_in_time_refuses_as_overloaded(
-    in_process_setup: SharedServerSetup, when: str
+    in_process_setup: SharedServerSetup, when: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Not a reason about who the peer is: the server had too many to check."""
     host = EchoHost()
     checks = _BrokenChecks(when=when, how="overloaded")
-    async with _listening(in_process_setup, host, peer_checks=checks):
-        answers = await _exchange(
-            in_process_setup.endpoint.socket, hello_line(IN_PROCESS_BUILD, "connect")
-        )
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        async with _listening(in_process_setup, host, peer_checks=checks):
+            answers = await _exchange(
+                in_process_setup.endpoint.socket,
+                hello_line(IN_PROCESS_BUILD, "connect"),
+            )
 
     assert answers == [{"vibeHello": 1, "ok": False, "error": "overloaded"}]
     assert host.channel_ids == []
+    # Logged once, where the cause is known.
+    [refusal] = [r for r in caplog.records if "could not check pid" in r.getMessage()]
+    assert refusal.levelno == logging.WARNING
+    assert not [r for r in caplog.records if "refused" in r.getMessage()]
 
 
 def _session(session_id: str, state: Any) -> SharedSession:

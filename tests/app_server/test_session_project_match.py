@@ -33,6 +33,20 @@ def test_the_folder_and_its_subfolders_match(tmp_path: Path) -> None:
     assert _matched_id(projects, None) is None
 
 
+def test_unresolvable_folders_claim_and_match_nothing(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    loop = tmp_path / "loop"
+    loop.symlink_to(tmp_path / "loop-back")
+    (tmp_path / "loop-back").symlink_to(loop)
+    bad = Path(f"{tmp_path}/bad\x00name")
+    projects = [_project("loop", loop), _project("bad", bad), _project("repo", repo)]
+
+    assert _matched_id(projects, repo / "sub") == "repo"
+    assert _matched_id(projects, loop) is None
+    assert _matched_id(projects, bad) is None
+    assert _matched_id(projects, tmp_path / "elsewhere") is None
+
+
 def test_a_sibling_sharing_the_prefix_does_not_match(tmp_path: Path) -> None:
     projects = [_project("foo", tmp_path / "foo")]
 

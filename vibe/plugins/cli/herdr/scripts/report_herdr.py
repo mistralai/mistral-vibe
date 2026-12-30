@@ -65,6 +65,8 @@ def _command(payload: dict[str, object], herdr: str, pane: str) -> list[str] | N
     seq = str(time.time_ns() // 1000)
     identity = ["--source", SOURCE, "--agent", AGENT, "--seq", seq]
     if payload.get("hook_event_name") == "session_end":
+        if payload.get("reason") != "exit":
+            return None
         return [herdr, "pane", "release-agent", pane, *identity]
     state = _state(payload)
     if state is None:

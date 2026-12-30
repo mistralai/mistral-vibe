@@ -48,6 +48,22 @@ def test_bundled_install_with_the_cached_flag_gets_the_build(tmp_path: Path) -> 
     }
 
 
+def test_another_accounts_cached_flag_still_gets_the_build(tmp_path: Path) -> None:
+    # The last launch's account has it off; `vibe-rs` decides for this one.
+    _cache(
+        tmp_path,
+        sharedAppServer=False,
+        sharedAppServerEnforced=False,
+        sharedAppServerAccounts=[
+            {"account": "payg", "sharedAppServer": False},
+            {"account": "mistral", "sharedAppServer": True},
+        ],
+    )
+    assert launcher._shared_build_env(_env(tmp_path), bundled=True) == {
+        "VIBE_APP_SERVER_BUILD": BUILD
+    }
+
+
 def test_flag_off_skips_the_hash(tmp_path: Path, _fixed_build: list[Path]) -> None:
     _cache(tmp_path, sharedAppServer=False)
     assert launcher._shared_build_env(_env(tmp_path), bundled=True) == {}

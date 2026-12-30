@@ -34,15 +34,32 @@ from urllib.parse import unquote
 
 from mistralai.vibe.harness import sandbox_helpers
 from mistralai.vibe.harness.app_server.session import (
-    AgentConfig,
     BashTimeout,
     HookDefinition,
     PermissionPolicy,
-    SubagentBuiltinsConfig,
-    SubagentConfig,
     SubagentPolicy,
     procedures as target_procedures,
 )
+
+if TYPE_CHECKING:
+    from mistralai.vibe.harness.app_server.session import (
+        AgentConfig,
+        SubagentBuiltinsConfig,
+        SubagentConfig,
+    )
+else:
+    try:
+        from mistralai.vibe.harness.app_server.session import (
+            AgentHarnessState as AgentConfig,
+            SubagentBuiltinsHarnessState as SubagentBuiltinsConfig,
+            SubagentHarnessState as SubagentConfig,
+        )
+    except ImportError:  # mistralai-vibe-harness < 0.2.0
+        from mistralai.vibe.harness.app_server.session import (
+            AgentConfig,
+            SubagentBuiltinsConfig,
+            SubagentConfig,
+        )
 from mistralai.vibe.harness.app_server.session.local import (
     LocalManagerAttachment,
     LocalSessionClosedError,
@@ -76,11 +93,20 @@ from mistralai.vibe.harness.app_server.session.models import (
     NoticeEvent as TargetNoticeEvent,
     Page,
     PageRequest,
-    PartialAgentConfig,
     Session as CatalogSession,
     ToolDefinition,
     TurnState,
 )
+
+if TYPE_CHECKING:
+    from mistralai.vibe.harness.app_server.session.models import PartialAgentConfig
+else:
+    try:
+        from mistralai.vibe.harness.app_server.session.models import (
+            PartialAgentHarnessState as PartialAgentConfig,
+        )
+    except ImportError:  # mistralai-vibe-harness < 0.2.0
+        from mistralai.vibe.harness.app_server.session.models import PartialAgentConfig
 from mistralai.vibe.harness.app_server.session.models.configuration import (
     calculate_skill_catalog_fingerprint,
 )
@@ -244,6 +270,7 @@ from vibe.app_server._target_runtime_session import (
     TargetRuntimeSession,
     model_change_refusal,
     read_snapshot,
+    retry_legacy_host_collision,
 )
 from vibe.app_server._target_saved_outputs import (
     SessionSavedOutputs,
@@ -334,7 +361,7 @@ if TYPE_CHECKING:
 
     from mistralai_vibe_local_harness.protocol import RustSkillDefinition
     from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-        AgentConfig as RunningAgentConfig,
+        AgentHarnessState as RunningAgentHarnessState,
         ToolDefinition as LocalToolDefinition,
     )
     from mistralai_vibe_local_harness.session_protocol import SessionSnapshot
@@ -706,7 +733,9 @@ class TargetSessionStore:
                 await self._unload_session(fork_id)
                 try:
                     await self._take_lease(fork_id)
-                    return await self._open_locked(fork_id, request, create=False)
+                    return await self._open_locked(
+                        fork_id, request, create=False, fresh_fork=True
+                    )
                 finally:
                     await self._release_lease_if_closed(fork_id)
         except BaseException:
@@ -846,7 +875,12 @@ class TargetSessionStore:
         return provider, credentials
 
     async def _open_locked(  # noqa: PLR0914, PLR0915 - one open's state, built in order
-        self, session_id: str, request: OpenRequest, *, create: bool
+        self,
+        session_id: str,
+        request: OpenRequest,
+        *,
+        create: bool,
+        fresh_fork: bool = False,
     ) -> OpenedSession:
         cwd = request.cwd or str(fallback_cwd())
         # The open's turn limit, read at each bind. 0 sets none, like no limit
@@ -911,7 +945,10 @@ class TargetSessionStore:
                 session_id, request.context, plugin_binder, plugin_provider
             )
             mcp = TargetSessionMCP(
-                context, session_id, http_transport_pool=self._http_transport_pool
+                context,
+                session_id,
+                http_transport_pool=self._http_transport_pool,
+                allow_legacy_host_fallback=not create and not fresh_fork,
             )
             context = replace(
                 context, mcp_authorization_adapter=mcp.authorization_adapter
@@ -925,7 +962,11 @@ class TargetSessionStore:
                 http_transport_pool=self._http_transport_pool,
             )
             pins, saved_mcps, restore_mcp = await self._prepare_resumed_mcp(
-                session_id, observations=observations, mcp=mcp, create=create
+                session_id,
+                observations=observations,
+                mcp=mcp,
+                create=create,
+                fresh_fork=fresh_fork,
             )
             attachment = await self._admit_open_record(
                 session_id,
@@ -1132,6 +1173,14 @@ class TargetSessionStore:
                 record.plugin_session = plugin_session
         if not create:
             try:
+
+                async def _sync_mcps() -> None:
+                    self._mark_open_hooks_ready(session_id, observations)
+                    w = commands.write_mcps
+                    await _sync_resumed_mcps(
+                        session, mcp=mcp, pins=pins, saved_mcps=saved_mcps, write_mcps=w
+                    )
+
                 # After the plugin bind, so the skills it writes include theirs.
                 await self._sync_or_verify_resume_config_after_reopen(
                     attachment,
@@ -1148,16 +1197,10 @@ class TargetSessionStore:
                     left_turn=left_turn,
                     ended_left_turn=ended_left_turn,
                     verified_children=verified_children,
+                    before_config_write=_sync_mcps,
                 )
                 self._mark_open_hooks_ready(session_id, observations)
                 if session.active_turn_id is None:
-                    await _sync_resumed_mcps(
-                        session,
-                        mcp=mcp,
-                        pins=pins,
-                        saved_mcps=saved_mcps,
-                        write_mcps=commands.write_mcps,
-                    )
                     await connectors.read()
                     await commands.write_connectors(connectors.agent_configuration())
                 else:
@@ -1495,7 +1538,7 @@ class TargetSessionStore:
         )
 
         def _build(
-            current: RunningAgentConfig,
+            current: RunningAgentHarnessState,
         ) -> tuple[
             list[MaterializedSkillDefinition], str | None, dict[str, SubagentConfig]
         ]:
@@ -2030,6 +2073,7 @@ class TargetSessionStore:
         left_turn: str | None,
         ended_left_turn: bool,
         verified_children: set[str] | None = None,
+        before_config_write: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         if ended_left_turn or left_turn is None:
             if not ended_left_turn and (
@@ -2047,6 +2091,8 @@ class TargetSessionStore:
             await self._verify_existing_subagent_client_hooks(
                 attachment, session_id, context, verified_children=verified_children
             )
+            if before_config_write is not None:
+                await before_config_write()
             await _sync_context_limits(
                 attachment,
                 session_id,
@@ -2868,6 +2914,7 @@ class TargetSessionStore:
         observations: TargetObservationQueue,
         mcp: TargetSessionMCP,
         create: bool,
+        fresh_fork: bool = False,
     ) -> tuple[
         TargetSessionPins, dict[str, str], Callable[[AgentConfig | None], None] | None
     ]:
@@ -2890,6 +2937,13 @@ class TargetSessionStore:
                 saved_mcps=saved_mcps,
                 unreadable=pins.mcp_namespaces_unreadable,
                 http_urls=_mcp_http_urls_from_config(config),
+                legacy_host_servers=(
+                    s.source_ref
+                    for s in (getattr(config, "mcps", None) or {}).values()
+                    if not fresh_fork
+                    and isinstance(s, McpHostSourceConfiguration)
+                    and s.source_ref
+                ),
             )
             mcp.note_core_servers(saved_mcps.keys())
             self._expose_mcp(session_id, observations, mcp)
@@ -3641,6 +3695,7 @@ class TargetSessionStore:
             },
             command_environment=_command_environment(command_environment_mode),
             large_output=target_large_output_policy(),
+            bash=_bash_settings(open_state, root),
             filesystem=SessionSavedOutputs(session_dir),
             skill_host=_HostSkills(workspace),
             background_process_handler=processes,
@@ -3904,16 +3959,18 @@ async def _sync_resumed_mcps(
         )
         api_sources = mcp.api_sources()
         await _try_persist(api_sources, "recovered ")
+
+    async def _write(retain: Iterable[str] = ()) -> None:
+        await write_mcps(s := mcp.api_sources(retain=retain))
+        session.note_core_mcps(set(s))
+
     if not pins.mcp_namespaces_unreadable:
-        await write_mcps(api_sources)
-        session.note_core_mcps(set(api_sources))
+        await retry_legacy_host_collision(mcp, lambda _: _write())
         if persist_failed:
             session.mark_mcp_pins_dirty()
         return
-    core_sources = mcp.api_sources(retain=saved_mcps.keys())
-    if _preserves_saved_namespaces(core_sources):
-        await write_mcps(core_sources)
-        session.note_core_mcps(set(core_sources))
+    if _preserves_saved_namespaces(mcp.api_sources(retain=saved_mcps.keys())):
+        await retry_legacy_host_collision(mcp, lambda _: _write(saved_mcps.keys()))
         return
     session.mark_mcp_dirty()
 
@@ -4084,11 +4141,10 @@ def _agent_config(
         instructions=derived.core.system_instructions,
         workdir=workdir,
         sandbox_access="full",
-        first_output_timeout_seconds=config.api_timeout or None,
+        first_output_timeout_seconds=config.api_timeout,
         # 0 means "as long as the whole request may take".
         stream_idle_timeout_seconds=config.api_stream_idle_timeout
-        or config.api_timeout
-        or None,
+        or config.api_timeout,
         bash_timeout=_bash_timeout(derived),
         skills=skills,
         skill_catalog_fingerprint=skill_catalog_fingerprint,
@@ -4234,6 +4290,7 @@ def _subagent_config(
             _completion(provider_config, route.model),
             max_tokens=_held_cap(limits.agent_max_tokens, route.model, limits),
             context_window=None if facts is None else facts.context_window,
+            max_images=_max_images(route, "max_images"),
         )
         # Checked as the target checks a Session's subagents, so a setting it
         # refuses takes only this type out, not the whole write.
@@ -4342,12 +4399,14 @@ def _model_fields(
             max_tokens=agent_cap,
             context_window=facts.context_window,
             input_modalities=_input_modalities(facts),
+            max_images=_max_images(derived, "active_model_max_images"),
         ),
         compaction_completion=_limited(
             _route_fields(limits.compaction_model, completion_type),
             max_tokens=compaction_cap,
             context_window=compaction_window,
             input_modalities=_input_modalities(facts, context),
+            max_images=_max_images(derived, "compaction_model_max_images"),
         ),
         auto_compact_threshold=facts.compaction_threshold,
     )
@@ -4509,7 +4568,7 @@ def _written_model(
             moved_models()
         return None
 
-    def write(current: RunningAgentConfig) -> Mapping[str, JsonValue]:
+    def write(current: RunningAgentHarnessState) -> Mapping[str, JsonValue]:
         running = current.completion
         completion_type = cast(str | None, running.get("type"))
         provider, kept = session.provider, session.derived
@@ -4546,7 +4605,7 @@ def _written_model(
             "max_iterations": turn_limit(),
         }
 
-    def skills_fields(current: RunningAgentConfig) -> dict[str, JsonValue]:
+    def skills_fields(current: RunningAgentHarnessState) -> dict[str, JsonValue]:
         if not current.builtins.skills:
             return {}
         return {
@@ -4554,7 +4613,7 @@ def _written_model(
             "skill_catalog_fingerprint": derived_skill_fingerprint,
         }
 
-    def subagents(current: RunningAgentConfig) -> dict[str, JsonValue]:
+    def subagents(current: RunningAgentHarnessState) -> dict[str, JsonValue]:
         # The agent types as the agents folders declare them now: an edited
         # agent file reaches the Session between Turns, with the rest of the
         # settings. A Session started without subagents keeps them off; their
@@ -4646,17 +4705,28 @@ def _input_modalities(facts: object, context: object = None) -> list[JsonValue] 
     return None if modalities is None else list[JsonValue](modalities)
 
 
+def _max_images(source: object, attr: str) -> int | None:
+    value = getattr(source, attr, None)
+    return value if isinstance(value, int) else None
+
+
 def _with_window(
     completion: Mapping[str, JsonValue],
     window: int | None,
     input_modalities: list[JsonValue] | None = None,
+    max_images: int | None = None,
 ) -> dict[str, JsonValue]:
     base = {
         k: v
         for k, v in completion.items()
-        if k not in {"context_window", "input_modalities"}
+        if k not in {"context_window", "input_modalities", "max_images"}
     }
-    return _limited(base, context_window=window, input_modalities=input_modalities)
+    return _limited(
+        base,
+        context_window=window,
+        input_modalities=input_modalities,
+        max_images=max_images,
+    )
 
 
 async def _sync_context_limits(
@@ -4687,7 +4757,10 @@ async def _sync_context_limits(
             current_hooks = list(current.hooks)
             updates: dict[str, Any] = {
                 "completion": _with_window(
-                    current.completion, facts.context_window, _input_modalities(facts)
+                    current.completion,
+                    facts.context_window,
+                    _input_modalities(facts),
+                    _max_images(derived, "active_model_max_images"),
                 ),
                 "compaction_completion": (
                     None
@@ -4696,6 +4769,7 @@ async def _sync_context_limits(
                         current.compaction_completion,
                         compaction_window,
                         _input_modalities(facts, settings_ctx),
+                        _max_images(derived, "compaction_model_max_images"),
                     )
                 ),
                 "auto_compact_threshold": facts.compaction_threshold,
@@ -4705,6 +4779,7 @@ async def _sync_context_limits(
                 updates["hooks"] = target_hook_definitions(
                     hooks, client_hooks=getattr(context, "client_hooks", None)
                 )
+            derived_skills: list[MaterializedSkillDefinition] = []
             if current.builtins.skills:
                 derived_skills, derived_skill_fingerprint = _materialized_skills(
                     derived, plugins
@@ -4720,11 +4795,16 @@ async def _sync_context_limits(
                 ):
                     updates["skills"] = derived_skills
                     updates["skill_catalog_fingerprint"] = derived_skill_fingerprint
-                    if current.builtins.subagents:
-                        root = _Root(skills=derived_skills or None)
-                        updates["subagents"] = _subagent_configs(
-                            context, derived, root, plugins=plugins
-                        )
+            if (
+                current.builtins.subagents
+                and getattr(context, "plugin_provider", None) is not None
+            ):
+                updates["subagents"] = _subagent_configs(
+                    context,
+                    derived,
+                    _Root(skills=derived_skills or None),
+                    plugins=plugins,
+                )
             updated = current.model_copy(update=updates)
             if updated == current:
                 return
@@ -5387,6 +5467,7 @@ _MODEL_KEYS = frozenset({
     "max_tokens",
     "context_window",
     "input_modalities",
+    "max_images",
     "reasoning_effort",
     "thinking",
     "temperature",
@@ -5737,6 +5818,28 @@ def _command_environment(
             return core_protocol.GitBashCommandEnvironment()
         case "powershell":
             return core_protocol.PowerShellCommandEnvironment()
+
+
+def _bash_settings(
+    open_state: _OpenState | None, root: LocalSessionWorkspace | None
+) -> core_protocol.BashSettings:
+    """The target-runtime bash settings for a Session binding.
+
+    Subagents and idle reloads inherit ``root.bash``. A folder move rebinds the
+    root without a workspace, intentionally adopting the destination folder's
+    ``experimental_enable_bash_descriptions`` along with the rest of its config.
+    """
+    if root is not None:
+        return root.bash
+    if open_state is not None:
+        return core_protocol.BashSettings(
+            descriptions=(
+                core_protocol.EnabledRuntimeToolFeature()
+                if open_state.context().config_orchestrator.config.experimental_enable_bash_descriptions
+                else core_protocol.DisabledRuntimeToolFeature()
+            )
+        )
+    return core_protocol.BashSettings()
 
 
 _FILE_TOOL_OPERATIONS = frozenset({"read_file", "write_file", "edit"})

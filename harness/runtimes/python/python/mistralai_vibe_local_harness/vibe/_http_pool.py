@@ -22,6 +22,7 @@ from mistralai_vibe_local_harness.vibe._http_pool_core import (
     wrap_stream_for_keepalive,
 )
 from mistralai_vibe_local_harness.vibe._http_transport import (
+    egress_proxy_transport,
     env_proxy_transport,
     keepalive_socket_options,
     proxy_settings,
@@ -146,6 +147,16 @@ class HttpTransportPool:
             socket_options=self._socket_options(),
         )
 
+    def _transport_builder(self, egress_proxy_url: str | None) -> Any:
+        if egress_proxy_url is None:
+            return self._build_transport
+        return lambda _proxies, ssl_context, limits: egress_proxy_transport(
+            proxy_url=egress_proxy_url,
+            verify=ssl_context,
+            limits=limits,
+            socket_options=self._socket_options(),
+        )
+
     @asynccontextmanager
     async def borrow_transport(
         self,
@@ -154,6 +165,7 @@ class HttpTransportPool:
         use_system_trust_store: bool = False,
         client_certificate: ClientCertificate | None = None,
         limits: httpx2.Limits | None = None,
+        egress_proxy_url: str | None = None,
     ) -> AsyncIterator[httpx2.AsyncBaseTransport]:
         entry, owned = await self._core.acquire(
             http_module=httpx2,
@@ -170,9 +182,10 @@ class HttpTransportPool:
             read_proxies=partial(
                 proxy_settings, ttl_seconds=self._policy.system_proxies_ttl_seconds
             ),
-            build_transport=self._build_transport,
+            build_transport=self._transport_builder(egress_proxy_url),
             limits=limits,
             with_client=False,
+            egress_proxy_url=egress_proxy_url,
         )
         try:
             yield borrowed_transport_for(httpx2, entry.transport, self._settings)
@@ -191,6 +204,7 @@ class HttpTransportPool:
         headers: Mapping[str, str] | None = None,
         response_hooks: Sequence[ResponseHook] = (),
         limits: httpx2.Limits | None = None,
+        egress_proxy_url: str | None = None,
     ) -> AsyncIterator[ScopedAsyncClient]:
         entry, owned = await self._core.acquire(
             http_module=httpx2,
@@ -207,9 +221,10 @@ class HttpTransportPool:
             read_proxies=partial(
                 proxy_settings, ttl_seconds=self._policy.system_proxies_ttl_seconds
             ),
-            build_transport=self._build_transport,
+            build_transport=self._transport_builder(egress_proxy_url),
             limits=limits,
             with_client=True,
+            egress_proxy_url=egress_proxy_url,
         )
         assert entry.client is not None
         scoped: ScopedAsyncClient | None = None

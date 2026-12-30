@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import gc
 import json
 from pathlib import Path
@@ -523,3 +524,48 @@ async def test_a_cancelled_flush_at_session_close_still_closes_the_telemetry() -
         await adapter._save_and_close_runtime()
 
     adapter._telemetry.aclose.assert_awaited_once()
+
+
+def test_a_refused_request_is_kept_apart_from_the_measured_one() -> None:
+    log = ModelRequestLog()
+    log.bind("root-1", None)
+    log.record(_system_request("turn-abc", "measured"))
+
+    log.record(
+        replace(
+            _system_request("turn-def", "refused prompt"),
+            refusal="64000 maximum context length",
+        )
+    )
+
+    # The breakdown pairs the newest input with the newest usage reading, which
+    # a refused call does not have.
+    assert log.latest("root-1") == PayloadSizes(system=len("measured"))
+    refused = log.take_refused("root-1", "turn-def")
+    assert refused is not None
+    assert refused.turn_id == "turn-def"
+    assert refused.refusal == "64000 maximum context length"
+    assert refused.purpose == "agent"
+    assert not refused.has_media
+    # Core reports each refusal once.
+    assert log.take_refused("root-1", "turn-def") is None
+
+
+def test_a_refused_summary_is_kept_but_a_measured_one_is_not() -> None:
+    log = ModelRequestLog()
+    log.bind("root-1", None)
+
+    log.record(replace(_system_request("turn-abc", "summary"), purpose="compaction"))
+    log.record(
+        replace(
+            _system_request("turn-abc", "refused summary"),
+            purpose="compaction",
+            refusal="The prompt exceeds the model's context limit.",
+        )
+    )
+
+    # A summary request is not the context the agent works in.
+    assert log.latest("root-1") is None
+    refused = log.take_refused("root-1", "turn-abc")
+    assert refused is not None
+    assert refused.purpose == "compaction"

@@ -1,7 +1,7 @@
 """The tools the app server runs: the same results on both paths.
 
 The direct path registers them on the local runtime's Host; the Session API path
-declares them in ``AgentConfig.tools`` and answers their ``client_tool``
+declares them in ``AgentHarnessState.tools`` and answers their ``client_tool``
 callbacks. Each test runs on both and checks the same values, so the model, the
 history and the client see the same thing whichever path runs.
 """
@@ -378,7 +378,7 @@ async def test_the_model_is_offered_the_same_app_server_tools_on_both_paths(
     *Do*: Run a Turn.
     *Assert*: The model is offered Vibe's ``todo`` and the client's ``echo``
     with the same definitions on both paths: the Session API path's
-    declaration in ``AgentConfig.tools`` reads as the Host registration does.
+    declaration in ``AgentHarnessState.tools`` reads as the Host registration does.
     """
     # Prepare
     backend_contract_mistral_api.mock(

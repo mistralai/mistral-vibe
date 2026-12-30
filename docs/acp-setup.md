@@ -84,3 +84,11 @@ Add Mistral Vibe in the acp_providers section of your configuration
   }
 }
 ```
+
+## Hosts that enforce their own approval policy
+
+Vibe remembers approval decisions itself, as the [ACP spec](https://agentclientprotocol.com/protocol/tool-calls#permission-options) expects of agents. A call that matches a saved rule usually runs without a `session/request_permission` request; writes to protected files and reads of secrets still ask. A host that must approve every call itself can limit what Vibe remembers:
+
+- Start `vibe-acp` with a `VIBE_HOME` directory that the host owns, and pass the API key in `MISTRAL_API_KEY`. Saved rules and trusted folders live under `VIBE_HOME`, so the ones from the user's other Vibe clients do not apply.
+- If nothing should persist, do not offer or pick the options named "Always allow …": they save a rule to `config.toml` in `VIBE_HOME`. The session-scoped options last until the session ends. Both kinds of option use the ACP kind `allow_always`, so tell them apart by `optionId`: the ones that save a rule contain `permanent`.
+- Vibe's built-in allowlist still applies, for example `read_file`, `grep` and shell commands such as `git status`. Every call that Vibe allows this way is still sent as a `tool_call` session update.

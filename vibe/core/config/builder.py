@@ -18,11 +18,6 @@ from vibe.core.config.layer import (
     UntrustedLayerError,
 )
 from vibe.core.config.schema import ConfigFragment, ConfigSchema, MergeFieldMetadata
-from vibe.core.tools.builtins.web_fetch import (
-    merge_web_fetch_admin_over_user,
-    merge_web_fetch_project_over_user,
-    merge_web_fetch_same_trust,
-)
 from vibe.core.utils.merge import MergeKeyError, MergeStrategy
 
 
@@ -426,12 +421,19 @@ def _merge_tools_layer(
     if layer_name == _ADMIN_LAYER_NAME:
         if not isinstance(wf, dict):
             return merged, non_default_web_fetch
+        from vibe.core.tools.builtins.web_fetch import merge_web_fetch_admin_over_user
+
         combined = merge_web_fetch_admin_over_user(
             wf, non_default_web_fetch, base_merged=base_wf
         )
         return {**merged, "web_fetch": combined}, non_default_web_fetch
     if layer_name == _DEFAULT_LAYER_NAME or not isinstance(wf, dict):
         return merged, non_default_web_fetch
+    from vibe.core.tools.builtins.web_fetch import (
+        merge_web_fetch_project_over_user,
+        merge_web_fetch_same_trust,
+    )
+
     if layer_name == _PROJECT_LAYER_NAME:
         combined, updated_explicit = merge_web_fetch_project_over_user(
             non_default_web_fetch, wf, base_merged=base_wf

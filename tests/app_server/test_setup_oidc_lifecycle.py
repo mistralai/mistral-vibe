@@ -14,11 +14,12 @@ import keyring
 import pytest
 
 from vibe.app_server._host import HostRequestHandler
+from vibe.app_server._model import validate_wire
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_backend_port import SessionBackendHost
 from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.client import AppServerClient
-from vibe.app_server.protocol import ClientInfo, Notification
+from vibe.app_server.protocol import ClientInfo, Notification, SetupAuthStatusResponse
 from vibe.app_server.server import AppServer
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config.harness_files import HarnessFilesManager
@@ -108,7 +109,10 @@ def login(monkeypatch) -> LoginFixture:
     def make_service() -> OidcService:
         service = original_factory()
         service.client.config = OidcConfig(
-            _ISSUER, _CLIENT_ID, "", "http://127.0.0.1:0/callback"
+            _ISSUER,
+            _CLIENT_ID,
+            service.client.config.audience,
+            "http://127.0.0.1:0/callback",
         )
         fixture.services.append(service)
         return service
@@ -409,3 +413,56 @@ async def test_a_browser_sign_in_on_one_connection_announces_it_to_every_connect
         await asyncio.gather(*(server.close() for server in servers))
         await asyncio.gather(*(client.close() for client in clients))
         await asyncio.gather(*serving, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_vscode_auth_status_reflects_browser_sign_in_on_the_open_connection(
+    login, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", _ISSUER)
+    monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", _CLIENT_ID)
+    monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", "https://api.mistral.ai")
+    monkeypatch.setenv("VIBE_CLI_OIDC_REDIRECT_URI", "http://127.0.0.1:8766/callback")
+    client_transport, server_transport = memory_transport_pair()
+    server = AppServer(
+        server_transport,
+        oidc_tenants=process_services.oidc_tenants,
+        platform_credential_lenders=process_services.platform_credential_lenders,
+        host_handler=HostRequestHandler(
+            HarnessFilesManager(sources=()),
+            org_config=process_services.org_config,
+            worktrees=process_services.worktrees,
+            experiments=process_services.experiments,
+            model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
+        ),
+        session_backend_host_factory=lambda _: cast(
+            SessionBackendHost, FakeBackendHost()
+        ),
+        session_hosts=NO_SESSION_HOSTS,
+    )
+    serving = asyncio.create_task(server.serve())
+    client = AppServerClient(client_transport)
+    await client.initialize(ClientInfo(name="vscode", version="1", entrypoint="vscode"))
+    await client.notify("initialized")
+    try:
+        before = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+        assert before.authenticated is False
+        assert before.auth_mechanism is None
+
+        await complete_login(login, client)
+        after = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+    finally:
+        await server.close()
+        await client.close()
+        await asyncio.gather(serving, return_exceptions=True)
+
+    assert after.authenticated is True
+    assert after.auth_state == "os_keyring"
+    assert after.auth_mechanism == "oidc"
+    assert after.sign_out_available is True

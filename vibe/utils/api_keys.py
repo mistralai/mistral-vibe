@@ -11,7 +11,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
-from vibe.utils.dotenv_file import DotenvFile
+from vibe.utils.dotenv_file import DotenvFile, expand_without_mistral_key
 from vibe.utils.env_names import lookup, names_ignore_case, without
 from vibe.utils.keyring import keyring_read_failure
 from vibe.utils.keyring_reads import KeyringReads
@@ -20,6 +20,7 @@ from vibe.utils.session_environment import (
     SessionEnvironment,
     current_session_environment,
     environ_snapshot,
+    session_variables,
     using_session_environment,
 )
 
@@ -77,6 +78,7 @@ _session_credentials: ContextVar[Mapping[str, str] | None] = ContextVar(
 # ``resolve_api_key`` or ``uses_cli_oidc_credential`` never touch the CLI OIDC
 # keyring or trigger legacy CLI auth-mechanism inference.
 _cli_oidc_allowed: ContextVar[bool] = ContextVar("cli_oidc_allowed", default=True)
+_cli_oidc_bound: ContextVar[bool] = ContextVar("cli_oidc_bound", default=False)
 
 # Whether this execution context may resolve ambient ``MISTRAL_API_KEY`` from
 # the process environment or OS keyring. Desktop connections set this to False
@@ -92,6 +94,7 @@ _ambient_mistral_api_key_allowed: ContextVar[bool] = ContextVar(
 def connection_api_key_policy(
     *,
     allow_cli_oidc: bool = True,
+    cli_oidc_bound: bool = False,
     allow_ambient_mistral_api_key: bool = True,
     environment: SessionEnvironment | None = None,
 ) -> Iterator[None]:
@@ -103,12 +106,14 @@ def connection_api_key_policy(
     replaces the process environment for what runs inside.
     """
     oidc_token = _cli_oidc_allowed.set(allow_cli_oidc)
+    bound_token = _cli_oidc_bound.set(cli_oidc_bound)
     mistral_token = _ambient_mistral_api_key_allowed.set(allow_ambient_mistral_api_key)
     try:
         with using_session_environment(environment):
             yield
     finally:
         _ambient_mistral_api_key_allowed.reset(mistral_token)
+        _cli_oidc_bound.reset(bound_token)
         _cli_oidc_allowed.reset(oidc_token)
 
 
@@ -133,12 +138,14 @@ class ApiKeyPolicy:
     allow_cli_oidc: bool
     allow_ambient_mistral_api_key: bool
     environment: SessionEnvironment | None
+    cli_oidc_bound: bool = False
 
 
 def current_api_key_policy() -> ApiKeyPolicy:
     """The API-key policy in effect here: the connection's, else the defaults."""
     return ApiKeyPolicy(
         allow_cli_oidc=_cli_oidc_allowed.get(),
+        cli_oidc_bound=_cli_oidc_bound.get(),
         allow_ambient_mistral_api_key=_ambient_mistral_api_key_allowed.get(),
         environment=current_session_environment(),
     )
@@ -148,6 +155,7 @@ def using_api_key_policy(policy: ApiKeyPolicy) -> AbstractContextManager[None]:
     """Apply a policy ``current_api_key_policy`` kept, as its connection did."""
     return connection_api_key_policy(
         allow_cli_oidc=policy.allow_cli_oidc,
+        cli_oidc_bound=policy.cli_oidc_bound,
         allow_ambient_mistral_api_key=policy.allow_ambient_mistral_api_key,
         environment=policy.environment,
     )
@@ -205,6 +213,9 @@ class _ProcessApiKeys:
     # keyring itself, and a spawn never reads the keyring.
     keyring_for_children: dict[str, str] = field(default_factory=dict)
     dotenv: DotenvFile = field(default_factory=DotenvFile)
+    raw_dotenv: DotenvFile = field(
+        default_factory=lambda: DotenvFile(interpolate=False)
+    )
     # Resolution's keyring reads, kept off an app server's event loop.
     keyring_reads: KeyringReads = field(default_factory=KeyringReads)
 
@@ -437,6 +448,95 @@ def environment_api_key(
     return environment.get(env_key) or None
 
 
+def _ambient_key_refused(env_key: str) -> bool:
+    return env_key == "MISTRAL_API_KEY" and not _ambient_mistral_api_key_allowed.get()
+
+
+def _mcp_key_refused(key: str) -> bool:
+    return _ambient_key_refused(key) or (
+        key == "MISTRAL_API_KEY" and _cli_oidc_bound.get()
+    )
+
+
+def _mcp_mistral_file_key_allowed() -> bool:
+    if not is_cli_oidc_allowed() or _extension_key_fallback():
+        return True
+    from vibe.setup.auth._auth_mechanism import (
+        AuthMechanism,
+        env_auth_mechanism_override,
+        read_persisted_auth_mechanism,
+        resolve_post_logout_auth_mechanism,
+    )
+
+    # With no recorded choice, use the default without probing the keyring.
+    mechanism = env_auth_mechanism_override() or read_persisted_auth_mechanism()
+    if mechanism is None:
+        mechanism = resolve_post_logout_auth_mechanism().mechanism
+    return mechanism is AuthMechanism.API_KEY
+
+
+def mcp_api_key(name: str, *, mistral_endpoint: bool) -> str | None:
+    """Resolve a static MCP token without consulting provider stores."""
+    key = name.upper() if names_ignore_case() else name
+    if _mcp_key_refused(key) or session_variables().get(name) == "":
+        return None
+    if exported := environment_api_key(name):
+        return exported
+    if key == "MISTRAL_API_KEY" and not _mcp_mistral_file_key_allowed():
+        return None
+
+    environment = current_session_environment()
+    if environment is None and not _mcp_key_refused("MISTRAL_API_KEY"):
+        return env_file_value(name)
+    if (
+        environment is not None
+        and not key.startswith("MCP_")
+        and not (key == "MISTRAL_API_KEY" and mistral_endpoint)
+    ):
+        return None
+    return _scoped_mcp_file_value(name, environment)
+
+
+def _scoped_mcp_file_value(
+    name: str, environment: SessionEnvironment | None
+) -> str | None:
+    from dotenv.variables import parse_variables
+
+    from vibe.core.paths import GLOBAL_ENV_FILE
+
+    values = _keys.raw_dotenv.values(GLOBAL_ENV_FILE.path)
+    if environment is None:
+        return _private_mcp_file_value(name, values)
+    if values is None or not (value := lookup(values, name)):
+        return None
+    variables = environment.vars
+    if _mcp_key_refused("MISTRAL_API_KEY"):
+        variables = SessionEnvironment.from_client(
+            without(variables, "MISTRAL_API_KEY")
+        ).vars
+    return "".join(atom.resolve(variables) for atom in parse_variables(value)) or None
+
+
+def _private_mcp_file_value(name: str, values: Mapping[str, str] | None) -> str | None:
+    from vibe.core.config import values_loaded_from_env_file
+
+    if values is None:
+        return (
+            lookup(values_loaded_from_env_file(without_mistral_key=True), name) or None
+        )
+    value = lookup(values, name)
+    if not value or "${" not in value:
+        return value or None
+
+    loaded = values_loaded_from_env_file()
+    shell = {
+        key: val
+        for key, val in environ_snapshot().items()
+        if lookup(loaded, key) is None
+    }
+    return lookup(expand_without_mistral_key(values.items(), shell), name) or None
+
+
 def api_key_sources(
     env_key: str,
     *,
@@ -554,19 +654,16 @@ def resolve_api_key_with_origin(
     """
     if not env_key:
         return None
-    if allow_oidc and uses_cli_oidc_credential(env_key):
-        # The CLI's contract refuses every key while the OIDC mechanism is
-        # active: a leftover export is a stale credential. The VS Code
-        # extension's app-server opts its process out of that refusal via the
-        # env var its spawn sets (``VIBE_EXTENSION_KEY_FALLBACK``): a console
-        # custom domain's sign-in persists a plain key, which is the
-        # credential, not a stale one to refuse.
-        if not _extension_key_fallback():
-            return None
+    if (
+        allow_oidc
+        and uses_cli_oidc_credential(env_key)
+        and not _extension_key_fallback()
+    ):
+        return None
     credentials = _session_credentials.get()
     if credentials is not None and (token := credentials.get(env_key)):
         return token, ApiKeyOrigin(ApiKeySource.SESSION, env_key)
-    if env_key == "MISTRAL_API_KEY" and not _ambient_mistral_api_key_allowed.get():
+    if _ambient_key_refused(env_key):
         return None
     first = next(
         api_key_sources(

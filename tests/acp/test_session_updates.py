@@ -6,16 +6,20 @@ from typing import TypedDict
 
 from acp.schema import (
     AgentMessageChunk,
+    AgentPlanContentUpdate,
+    AgentPlanRemovedUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
     ContentToolCallContent,
     FileEditToolCallContent,
+    PlanUpdateItems,
     SessionInfoUpdate,
     TextContentBlock as AcpTextContentBlock,
     ToolCallProgress,
     ToolCallStart,
     UserMessageChunk,
 )
+from pydantic import JsonValue
 import pytest
 
 from vibe.acp._schema import ToolCallContentVariant
@@ -231,6 +235,61 @@ def test_live_message_and_reasoning_updates_emit_only_appended_text() -> None:
     assert isinstance(reasoning_update, AgentThoughtChunk)
     assert isinstance(reasoning_update.content, AcpTextContentBlock)
     assert reasoning_update.content.text == "ing"
+
+
+@pytest.mark.parametrize(
+    ("committed_blocks", "sent"),
+    [
+        pytest.param(["Hello", " world"], [], id="reshaped"),
+        pytest.param(["Hello", " world!"], ["!"], id="extended"),
+    ],
+)
+def test_committed_message_sends_only_text_that_did_not_stream(
+    committed_blocks: list[str], sent: list[str]
+) -> None:
+    streamed = PublicMessageEntry(
+        **_entry_fields("message-1", PublicEntryGenerationStatus.IN_PROGRESS),
+        role="assistant",
+        content=[TextContentBlock(text="Hello world")],
+    )
+    committed = streamed.model_copy(
+        update={
+            "content": [TextContentBlock(text=text) for text in committed_blocks],
+            "generation_status": PublicEntryGenerationStatus.COMPLETED,
+        }
+    )
+
+    updates = session_updates_for_event(
+        HistoryEntryUpdated(previous=streamed, entry=committed, patch=[])
+    )
+
+    assert [
+        update.content.text
+        for update in updates
+        if isinstance(update, AgentMessageChunk)
+        and isinstance(update.content, AcpTextContentBlock)
+    ] == sent
+
+
+def test_committed_reasoning_that_shortens_the_streamed_text_is_not_sent_again() -> (
+    None
+):
+    streamed = PublicReasoningEntry(
+        **_entry_fields("reasoning-1", PublicEntryGenerationStatus.IN_PROGRESS),
+        text="Plan A. Plan B.",
+    )
+    committed = streamed.model_copy(
+        update={
+            "text": "Plan A.",
+            "generation_status": PublicEntryGenerationStatus.COMPLETED,
+        }
+    )
+
+    updates = session_updates_for_event(
+        HistoryEntryUpdated(previous=streamed, entry=committed, patch=[])
+    )
+
+    assert updates == []
 
 
 def test_effect_projection_uses_semantic_kind_for_arbitrary_tool_names() -> None:
@@ -893,7 +952,7 @@ def test_batched_file_edit_emits_ordered_call_and_result_diffs() -> None:
             input=FileEditEffectBatchInput(
                 file_path="app.py",
                 changes=[
-                    FileEditEffectChange(old_string="one", new_string="two"),
+                    FileEditEffectChange(old_string="one\r\n", new_string="two\r\n"),
                     FileEditEffectChange(old_string="two", new_string="three"),
                 ],
             ),
@@ -929,10 +988,10 @@ def test_batched_file_edit_emits_ordered_call_and_result_diffs() -> None:
     assert call.field_meta["tool_name"] == "edit"
     assert call.content is not None
     assert [
-        item.old_text
+        (item.path, item.old_text, item.new_text)
         for item in call.content
         if isinstance(item, FileEditToolCallContent)
-    ] == ["one", "two"]
+    ] == [("app.py", "one\n", "two\n"), ("app.py", "two", "three")]
     assert isinstance(result, ToolCallStart)
     assert result.field_meta is not None
     assert result.field_meta["tool_name"] == "edit"
@@ -1040,22 +1099,34 @@ def test_file_effect_with_an_invalid_path_has_no_location(
 
 
 def test_file_search_with_an_invalid_path_keeps_the_raw_search_path() -> None:
-    running = PublicEffectEntry(
-        **_entry_fields("search-invalid", PublicEntryGenerationStatus.IN_PROGRESS),
+    completed = PublicEffectEntry(
+        **_entry_fields("search-invalid", PublicEntryGenerationStatus.COMPLETED),
         title="Search",
         detail=FileSearchEffectDetail(
             tool_name="grep",
             input=FileSearchEffectInput(pattern="TODO", path=_INVALID_PATH),
             display=_display(),
         ),
-        state=RunningEffectState(),
+        state=CompletedEffectState(
+            output=FileSearchEffectOutput(
+                matches=f"{_INVALID_PATH}:3:TODO",
+                match_count=1,
+                was_truncated=False,
+                parsed_matches=[FileSearchEffectMatch(path=_INVALID_PATH, line=3)],
+            ).model_dump(mode="json", by_alias=True),
+            display=EffectResultDisplay(success=True, message="Found 1 match"),
+        ),
     )
 
-    start = replay_history_entry(running)[0]
+    start = replay_history_entry(completed)[0]
 
     assert isinstance(start, ToolCallStart)
     assert start.field_meta is not None
     assert start.field_meta["search_path"] == _INVALID_PATH
+    assert start.locations is not None
+    assert [(location.path, location.line) for location in start.locations] == [
+        (_INVALID_PATH, 3)
+    ]
 
 
 def test_file_effect_inside_a_symlink_loop_has_no_location(tmp_path: Path) -> None:
@@ -1515,3 +1586,356 @@ def test_in_progress_edit_diff_shows_crlf_edit_strings_with_lf() -> None:
     diff = update.content[0]
     assert isinstance(diff, FileEditToolCallContent)
     assert (diff.old_text, diff.new_text) == ("a\nb\n", "A\nB\n")
+
+
+def test_relative_effect_locations_resolve_against_base_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    process_dir = tmp_path / "process"
+    workspace = tmp_path / "workspace"
+    process_dir.mkdir()
+    workspace.mkdir()
+    monkeypatch.chdir(process_dir)
+
+    read_running = PublicEffectEntry(
+        **_entry_fields("read-rel", PublicEntryGenerationStatus.IN_PROGRESS),
+        title="Read",
+        detail=FileReadEffectDetail(
+            tool_name="read_file",
+            input=FileReadEffectInput(file_path="src/app.py", offset=5, limit=10),
+            display=_display("Reading"),
+        ),
+        state=RunningEffectState(),
+    )
+    read_done = read_running.model_copy(
+        update={
+            "generation_status": PublicEntryGenerationStatus.COMPLETED,
+            "state": CompletedEffectState(
+                output=FileReadEffectOutput(
+                    file_path="src/app.py",
+                    content="line",
+                    num_lines=1,
+                    start_line=5,
+                    requested_offset=5,
+                    requested_limit=10,
+                    total_lines=10,
+                    was_truncated=False,
+                ).model_dump(mode="json", by_alias=True),
+                display=EffectResultDisplay(success=True, message="Read 1 line"),
+            ),
+        }
+    )
+    search_done = PublicEffectEntry(
+        **_entry_fields("search-rel", PublicEntryGenerationStatus.COMPLETED),
+        title="Search",
+        detail=FileSearchEffectDetail(
+            tool_name="grep",
+            input=FileSearchEffectInput(pattern="TODO", path="src"),
+            display=_display("Searching"),
+        ),
+        state=CompletedEffectState(
+            output=FileSearchEffectOutput(
+                matches="src/app.py:5:TODO",
+                match_count=1,
+                was_truncated=False,
+                parsed_matches=[FileSearchEffectMatch(path="src/app.py", line=5)],
+            ).model_dump(mode="json", by_alias=True),
+            display=EffectResultDisplay(success=True, message="Found 1 match"),
+        ),
+    )
+
+    replayed = replay_session_updates(
+        PublicSessionState(
+            event_id=0,
+            session=_session("Title", 1_000),
+            history=[read_running, search_done],
+        ),
+        base_dir=workspace,
+    )
+    progress = session_updates_for_event(
+        HistoryEntryUpdated(previous=read_running, entry=read_done, patch=[]),
+        base_dir=workspace,
+    )[0]
+
+    expected_file = str((workspace / "src/app.py").resolve())
+    expected_dir = str((workspace / "src").resolve())
+    read_start, search_start = replayed[1], replayed[2]
+    assert isinstance(read_start, ToolCallStart)
+    assert read_start.locations is not None
+    assert read_start.locations[0].path == expected_file
+    assert isinstance(progress, ToolCallProgress)
+    assert progress.locations is not None
+    assert progress.locations[0].path == expected_file
+    assert isinstance(search_start, ToolCallStart)
+    assert search_start.field_meta is not None
+    assert search_start.field_meta["search_path"] == expected_dir
+    assert search_start.locations is not None
+    assert search_start.locations[0].path == expected_file
+
+
+def _todo_effect(
+    entry_id: str,
+    todos: list[tuple[str, str]] | None,
+    *,
+    turn_id: str = "turn-1",
+    action: str = "write",
+    state: CompletedEffectState | RunningEffectState | FailedEffectState | None = None,
+    output: bool = True,
+) -> PublicEffectEntry:
+    items: list[JsonValue] = [
+        {"id": f"item-{index}", "content": content, "status": status}
+        for index, (content, status) in enumerate(todos or [])
+    ]
+    completed = state is None or isinstance(state, CompletedEffectState)
+    return PublicEffectEntry(
+        **{
+            **_entry_fields(
+                entry_id,
+                PublicEntryGenerationStatus.COMPLETED
+                if completed or isinstance(state, FailedEffectState)
+                else PublicEntryGenerationStatus.IN_PROGRESS,
+            ),
+            "turn_id": turn_id,
+        },
+        title="Todos",
+        detail=TodoEffectDetail(
+            tool_name="vibe.todo",
+            input=TodoEffectInput.model_validate({
+                "action": action,
+                "todos": items if todos is not None else None,
+            }),
+            display=_display("Updating todos"),
+        ),
+        state=state
+        or CompletedEffectState(
+            output={"todos": items} if output else None,
+            display=EffectResultDisplay(success=True, message="Updated todos"),
+        ),
+    )
+
+
+def _plan_updates(updates: Sequence[object]) -> list[object]:
+    return [
+        update
+        for update in updates
+        if isinstance(
+            update, AgentPlanUpdate | AgentPlanContentUpdate | AgentPlanRemovedUpdate
+        )
+    ]
+
+
+def _plan_by_id(update: object) -> tuple[str, list[tuple[str, str]]]:
+    assert isinstance(update, AgentPlanContentUpdate)
+    plan = update.plan
+    assert isinstance(plan, PlanUpdateItems)
+    return plan.plan_id, [(entry.content, entry.status) for entry in plan.entries]
+
+
+def test_todo_writes_in_two_turns_update_one_plan_by_id() -> None:
+    first = _todo_effect("todo-1", [("Read", "in_progress"), ("Fix", "pending")])
+    second = _todo_effect(
+        "todo-2", [("Read", "completed"), ("Fix", "in_progress")], turn_id="turn-2"
+    )
+
+    first_updates = _plan_updates(
+        session_updates_for_event(HistoryEntryAdded(first), plans_by_id=True)
+    )
+    second_updates = _plan_updates(
+        session_updates_for_event(HistoryEntryAdded(second), plans_by_id=True)
+    )
+
+    assert [_plan_by_id(update) for update in first_updates + second_updates] == [
+        ("todo", [("Read", "in_progress"), ("Fix", "pending")]),
+        ("todo", [("Read", "completed"), ("Fix", "in_progress")]),
+    ]
+    assert isinstance(second_updates[0], AgentPlanContentUpdate)
+    assert second_updates[0].field_meta == {"effect_entry_id": "todo-2"}
+
+
+def test_a_todo_write_that_completes_updates_the_plan_by_id() -> None:
+    completed = _todo_effect("todo-1", [("Read", "in_progress")])
+    running = completed.model_copy(
+        update={
+            "generation_status": PublicEntryGenerationStatus.IN_PROGRESS,
+            "state": RunningEffectState(output_text=""),
+        }
+    )
+
+    updates = session_updates_for_event(
+        HistoryEntryUpdated(previous=running, entry=completed, patch=[]),
+        plans_by_id=True,
+    )
+
+    assert [_plan_by_id(update) for update in _plan_updates(updates)] == [
+        ("todo", [("Read", "in_progress")])
+    ]
+
+
+def test_a_client_without_plan_ids_gets_the_legacy_plan() -> None:
+    todo = _todo_effect("todo-1", [("Read", "in_progress")])
+
+    updates = _plan_updates(session_updates_for_event(HistoryEntryAdded(todo)))
+
+    assert len(updates) == 1
+    assert isinstance(updates[0], AgentPlanUpdate)
+    assert updates[0].session_update == "plan"
+    assert [entry.content for entry in updates[0].entries] == ["Read"]
+
+
+@pytest.mark.parametrize(
+    "todos", [[], [("Dropped", "cancelled")]], ids=["cleared", "all-cancelled"]
+)
+def test_a_cleared_todo_list_removes_the_plan(todos: list[tuple[str, str]]) -> None:
+    todo = _todo_effect("todo-1", todos)
+
+    by_id = _plan_updates(replay_history_entry(todo, plans_by_id=True))
+    legacy = _plan_updates(replay_history_entry(todo))
+
+    assert len(by_id) == 1
+    assert isinstance(by_id[0], AgentPlanRemovedUpdate)
+    assert by_id[0].plan_id == "todo"
+    assert len(legacy) == 1
+    assert isinstance(legacy[0], AgentPlanUpdate)
+    assert legacy[0].entries == []
+
+
+def test_replay_names_the_same_plan_as_the_live_updates() -> None:
+    history: list[PublicEffectEntry] = [
+        _todo_effect("todo-1", [("Read", "in_progress")]),
+        _todo_effect("todo-2", [("Read", "completed")], turn_id="turn-2"),
+    ]
+    state = PublicSessionState(
+        event_id=0, session=_session("Title", 2_000), history=[*history]
+    )
+
+    replayed = _plan_updates(replay_session_updates(state, plans_by_id=True))
+    # Live, each todo call is added running, then completes.
+    live: list[object] = []
+    for entry in history:
+        running = entry.model_copy(
+            update={
+                "generation_status": PublicEntryGenerationStatus.IN_PROGRESS,
+                "state": RunningEffectState(output_text=""),
+            }
+        )
+        events = [
+            HistoryEntryAdded(running),
+            HistoryEntryUpdated(previous=running, entry=entry, patch=[]),
+        ]
+        for event in events:
+            live.extend(
+                _plan_updates(session_updates_for_event(event, plans_by_id=True))
+            )
+
+    assert [_plan_by_id(update) for update in replayed] == [
+        ("todo", [("Read", "in_progress")]),
+        ("todo", [("Read", "completed")]),
+    ]
+    assert replayed == live
+
+
+@pytest.mark.parametrize("plans_by_id", [True, False])
+@pytest.mark.parametrize(
+    "todo",
+    [
+        _todo_effect(
+            "running-write",
+            [("Read", "pending")],
+            state=RunningEffectState(output_text=""),
+        ),
+        _todo_effect(
+            "running-read",
+            None,
+            action="read",
+            state=RunningEffectState(output_text=""),
+        ),
+        _todo_effect(
+            "failed-write",
+            [("Read", "pending"), ("Read", "pending")],
+            state=FailedEffectState(
+                error=PublicError(message="Todo IDs must be unique"),
+                display=EffectResultDisplay(
+                    success=False, message="Todo IDs must be unique"
+                ),
+            ),
+        ),
+        _todo_effect("read-without-output", None, action="read", output=False),
+        _todo_effect(
+            "skipped-write",
+            [("Read", "pending")],
+            state=CompletedEffectState(
+                output={"todos": [{"id": "item-0", "content": "Read"}]},
+                display=EffectResultDisplay(success=True, message="Skipped"),
+                decision="skip",
+            ),
+        ),
+    ],
+    ids=[
+        "running-write",
+        "running-read",
+        "failed-write",
+        "read-without-output",
+        "skipped-write",
+    ],
+)
+def test_a_todo_call_that_left_the_list_unknown_sends_no_plan(
+    todo: PublicEffectEntry, plans_by_id: bool
+) -> None:
+    assert _plan_updates(replay_history_entry(todo, plans_by_id=plans_by_id)) == []
+
+
+def test_a_write_without_output_shows_the_list_it_stored() -> None:
+    todo = _todo_effect("todo-1", [("Read", "in_progress")], output=False)
+
+    updates = _plan_updates(replay_history_entry(todo, plans_by_id=True))
+
+    assert [_plan_by_id(update) for update in updates] == [
+        ("todo", [("Read", "in_progress")])
+    ]
+
+
+def test_a_write_without_todos_or_output_removes_the_plan() -> None:
+    todo = _todo_effect("todo-1", None, output=False)
+
+    updates = _plan_updates(replay_history_entry(todo, plans_by_id=True))
+
+    assert len(updates) == 1
+    assert isinstance(updates[0], AgentPlanRemovedUpdate)
+
+
+@pytest.mark.parametrize("kind", ["rewind", "rollback", "clear"])
+def test_a_rewind_removes_the_plan_by_id(kind: str) -> None:
+    checkpoint = PublicCheckpointEntry(
+        **_entry_fields(f"checkpoint:{kind}", PublicEntryGenerationStatus.COMPLETED),
+        kind=kind,
+        message="Conversation rewound",
+    )
+
+    by_id = replay_history_entry(checkpoint, plans_by_id=True)
+    live = session_updates_for_event(HistoryEntryAdded(checkpoint), plans_by_id=True)
+    legacy = replay_history_entry(checkpoint)
+
+    assert isinstance(by_id[0], ToolCallStart)
+    assert isinstance(by_id[1], AgentPlanRemovedUpdate)
+    assert by_id[1].plan_id == "todo"
+    assert live == by_id
+    assert _plan_updates(legacy) == []
+
+
+@pytest.mark.parametrize(
+    ("scope", "removed"), [("from_here", True), ("up_to_here", False)]
+)
+def test_a_summary_from_here_removes_the_plan_by_id(scope: str, removed: bool) -> None:
+    checkpoint = PublicCheckpointEntry(
+        **_entry_fields("checkpoint:summary", PublicEntryGenerationStatus.COMPLETED),
+        kind="summary",
+        message="Conversation summarized",
+        details={"entryId": "user-1", "summary": "Earlier work", "scope": scope},
+    )
+
+    updates = replay_history_entry(checkpoint, plans_by_id=True)
+
+    assert isinstance(updates[0], ToolCallStart)
+    assert [type(update) for update in _plan_updates(updates)] == (
+        [AgentPlanRemovedUpdate] if removed else []
+    )

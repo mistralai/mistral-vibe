@@ -2,16 +2,16 @@
 
 use anyhow::{Context, Result};
 
-use crate::app::Status;
-use crate::{completion_manager, event_handler, turn_summary, ui};
+use crate::{turn_summary, ui};
 
 use super::deadlines::{approval_pause_deadline, next_loop_deadline, typing_pause_deadline};
 use super::external_editor::open_external_editor;
 use super::handoff::TerminalHandoff;
 use super::helpers::{apply_command, frame_settled, redraw_frame};
 use super::keys::{handle_input_batch, next_input, LoopState};
-use super::notifications::{absorb_notification, surface_server_close};
+use super::notifications::absorb_notification;
 use super::suspend::suspend_once;
+use super::{arms, reconnect};
 use super::{EventLoop, LoopExit, QuitReason, REDRAW_INTERVAL};
 use crate::clock;
 
@@ -34,9 +34,11 @@ impl EventLoop {
         let mut voice_tick = clock::interval_real(std::time::Duration::from_millis(50));
         let mut selection_scroll = clock::interval_real(std::time::Duration::from_millis(50));
         let mut redraw_tick = clock::interval_real(REDRAW_INTERVAL);
+        let mut health = clock::interval_real(reconnect::watch::CHECK_EVERY);
         let mut state = LoopState::new();
         state.take_held(&mut self.held_input);
         let mut deferred_notification = None;
+        let mut reconnecting: Option<reconnect::Running> = None;
 
         loop {
             if self.app.suspend_requested {
@@ -74,17 +76,8 @@ impl EventLoop {
             if crate::commands::waiting::flush(&mut self.app, &self.client, &self.config_tx) {
                 state.redraw_pending = true;
             }
-            if self.app.approval.has_capacity() && crate::question_app::has_capacity(&self.app) {
-                if let Some(notification) = deferred_notification.take() {
-                    if !event_handler::apply_notification(
-                        &mut self.app,
-                        &self.client,
-                        &notification,
-                    ) {
-                        deferred_notification = Some(notification);
-                    }
-                    state.redraw_pending = true;
-                }
+            if arms::retry_deferred(&mut self.app, &self.client, &mut deferred_notification) {
+                state.redraw_pending = true;
             }
             tokio::select! {
                 biased;
@@ -101,7 +94,9 @@ impl EventLoop {
                     sources.notifications = started.notifications;
                     self.crash_rx = started.crash_rx;
                     self.app.credential_client = Some(self.client.clone());
+                    self.app.reconnect.target = crate::shared_server::reconnect::target_of(self.server.as_ref(), started.shared.as_ref());
                     self.app.session.shared_launch = started.shared;
+                    self.app.session.server_mode = started.mode;
                     if let Some(line) = self.app.session.shared_launch.as_ref().and_then(|s| s.report.fallback_line()) {
                         crate::notices::warn(&mut self.app, &line);
                         state.redraw_pending = true;
@@ -152,42 +147,8 @@ impl EventLoop {
                 _ = crate::work::finished(), if replaying => {
                     state.redraw_pending = true;
                 }
-                _ = frame.tick() => {
-                    if self.app.terminal_notifier.presentation_changed() {
-                        crate::terminal_notifier::flush(&mut self.app);
-                    }
-                    let changed = !self.app.session.startup_config.disable_welcome_banner_animation
-                        && self.app.view.banner.tick();
-                    state.redraw_pending |= changed;
-                }
-                _ = spin.tick() => {
-                    let subagent_loading = self
-                        .app
-                        .subagents
-                        .viewed_child()
-                        .is_some_and(|child| crate::subagents::is_active(child.status));
-                    let active = self.app.view.command_loading
-                        || crate::sessions_page::loading_shown(&self.app)
-                        || crate::operation::compacting(&self.app)
-                        || subagent_loading
-                        || crate::commands::stress::running(&self.app)
-                        || matches!(self.app.session.status, Status::Starting | Status::Generating { .. });
-                    if active {
-                        self.app.view.pulse_frame = self.app.view.pulse_frame.wrapping_add(1);
-                        self.app.view.loading.tick();
-                    }
-                    let switching = self.app.agents.switching_indicator;
-                    if switching {
-                        self.app.agents.frame = self.app.agents.frame.wrapping_add(1);
-                    }
-                    // The index thread has no dedicated source: its version
-                    // feed is polled here, so a fresh index repaints an open
-                    // `@` popup within one tick.
-                    if completion_manager::sync_files(&mut self.app) {
-                        state.redraw_pending = true;
-                    }
-                    state.redraw_pending |= active || switching;
-                }
+                _ = frame.tick() => state.redraw_pending |= arms::frame_tick(&mut self.app),
+                _ = spin.tick() => state.redraw_pending |= arms::spin_tick(&mut self.app),
                 _ = blink.tick(), if self.app.view.app_focus => {
                     self.app.view.cursor_on = !self.app.view.cursor_on;
                     state.redraw_pending = true;
@@ -214,43 +175,13 @@ impl EventLoop {
                 // Draws nothing and settles nothing: analytics never alter the UI.
                 // Pre-session events are held until `set_session_id` flushes them.
                 Some(event) = sources.telemetry.recv() => {
-                    if let Some(session_id) = self.app.session.session_id.clone() {
-                        crate::telemetry::send(&self.client, &session_id, event);
-                    } else {
-                        self.app.session.held_telemetry.push(event);
-                    }
+                    arms::route_telemetry(&mut self.app, &self.client, event);
                     // Draws nothing, but an emptied channel may be the last thing an ack waits for.
                     state.redraw_pending |= replaying;
                 }
                 Some(event) = sources.ready.recv() => {
-                    // The missing-key verdict is a typed loop exit (the
-                    // wizard is a pre-session surface): the loop unwinds and
-                    // the entrypoint reruns the
-                    // wizard against a fresh child, seeded for the provider
-                    // the verdict names.
-                    if let crate::startup::StartupEvent::MissingApiKey { provider, env_key } =
-                        event
-                    {
-                        // Input not handled yet was typed at the chat frame: it waits for the
-                        // loop that resumes after the wizard instead of answering the wizard.
-                        state.hand_back(&mut self.held_input);
-                        return Ok(LoopExit::NeedsOnboarding { provider, env_key });
-                    }
-                    crate::event_handler::apply_startup_event(
-                        &mut self.app,
-                        &self.client,
-                        &self.config_tx,
-                        event,
-                    );
-                    if self.app.trust.open {
-                        // Keys typed at the chat frame must not answer a gate
-                        // the user has not seen yet; replay fences still count.
-                        while let Ok(event) = input.try_recv() {
-                            crate::replay_fence::observe(&event);
-                        }
-                        state.drop_deferred();
-                        // The drain may have dropped a resize.
-                        let _ = crate::terminal::sync_pixel_reports();
+                    if let Some(exit) = arms::on_ready(&mut self.app, &self.client, &self.config_tx, input, &mut state, &mut self.held_input, event) {
+                        return Ok(exit);
                     }
                     state.redraw_pending = true;
                 }
@@ -338,9 +269,29 @@ impl EventLoop {
                     }
                 },
                 changed = self.crash_rx.changed(), if self.server.is_some() && !self.app.server_closed => {
-                    if surface_server_close(&mut self.app, changed.is_ok() && *self.crash_rx.borrow()) {
-                        state.redraw_pending = true;
+                    let crashed = changed.is_ok() && *self.crash_rx.borrow();
+                    let lost = reconnect::Lost { deferred: &mut deferred_notification, notifications: &mut sources.notifications };
+                    let (running, redraw) = reconnect::on_close(&mut self.app, &self.client, &self.launch, crashed, lost);
+                    reconnecting = running;
+                    state.redraw_pending |= redraw;
+                }
+                progress = async { reconnecting.as_mut().expect("reconnecting").progress.recv().await }, if reconnecting.is_some() => {
+                    let Some(progress) = progress else {
+                        reconnecting = None;
+                        continue;
+                    };
+                    if reconnect::step(&mut self.app, progress, &mut self.client, &mut sources.notifications, &mut self.crash_rx) {
+                        reconnecting = None;
                     }
+                    state.redraw_pending = true;
+                }
+                _ = health.tick(), if self.app.reconnect.target.is_some() && reconnecting.is_none() && !self.app.server_closed => {
+                    let lost = reconnect::Lost { deferred: &mut deferred_notification, notifications: &mut sources.notifications };
+                    let Some(running) = reconnect::watch::tick(&mut self.app, &self.client, &self.launch, lost).await else {
+                        continue;
+                    };
+                    reconnecting = running;
+                    state.redraw_pending = true;
                 }
             }
         }

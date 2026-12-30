@@ -119,8 +119,12 @@ applied and pinned as the matching mid-session changes are: like
 `sessionOnly` is set. If a choice or the first turn fails, the server deletes
 the session it opened and fails the start. `project` (`{kind: "local" |
 "cloud", id}`) stamps the session's metadata with its project once; forks,
-rewinds and `/clear` replacements inherit their source's stamp. Without it the
-session stays unstamped, as CLI sessions are. `{kind: "none"}` starts a
+rewinds and `/clear` replacements inherit their source's stamp. Without it, as
+from the CLI and `vibe-acp`, the server stamps the local project a listing would
+match on the `cwd` (see the `PublicSession` project stamp below), or leaves the
+session unstamped when none matches or the projects cannot be read. Clients see
+the stamp once the session is first saved, at the end of its first turn.
+`{kind: "none"}` starts a
 projectless session, which takes no worktree. Without a `cwd`, the server runs
 it in a new folder under `~/.vibe/scratch/`. No trust decision ever applies
 inside `~/.vibe/scratch/`. Resume loads saved state;
@@ -367,7 +371,8 @@ first. `session/rewind/summarize`
 replaces one side of a user message with a summary, in place, guided by
 optional `extraInstructions` as for `session/compact`. Its required `scope`
 says which side: `"from_here"` truncates at the message like an in-place
-rewind and ends the history with a `summary` checkpoint; `"up_to_here"` drops
+rewind and ends the history with a `summary` checkpoint, unless a carried
+child result (below) adds its own entry after it; `"up_to_here"` drops
 the turns before the message and starts the history with that checkpoint. The
 app server writes the summary with the compaction model before it cuts
 anything. The checkpoint's `details` always hold `entryId`, `summary` and
@@ -376,6 +381,16 @@ no files and refuses the cut (`CONFLICT`) if the conversation changed while
 the summary was written. Running background processes refuse it the same way,
 before the summary is written, unless its `stopBackgroundProcesses` is set:
 they are then stopped right before the cut, and the model hears of each stop.
+A turn that starts while either cuts refuses it with `CONFLICT`. Input for the
+agent that arrives meanwhile, such as a subagent's result, refuses a rewind the
+same way; a summary carries it into the new context instead, keeps its public
+entry in history after the checkpoint, and wakes the agent afterwards as it
+would have. The carried entry is part of the same `session/rewind/summarize`
+response, not something a later read adds. Retrying a rewind that already landed
+returns `CONFLICT` with the message "The conversation was already rewound to
+this message." If the session is deleted or shut down while a rewind or
+summary cuts, it fails with `CONFLICT`, `data.harnessCode` `session_busy` and
+`data.reason` `closed_during_cut`.
 Clear/context replacement may
 return a new session. Every such mutation returns authoritative replacement
 state. Handoffs contain old identity, replacement state, watermark and log
@@ -851,9 +866,10 @@ change as usual; another multiplexed process holding it is asked over the
 processes' loopback registry (`$VIBE_HOME/active/app-servers`); a peer no
 process holds is read or changed in the store. A peer another process holds
 that cannot be asked fails the call with `details: {reason: "session_busy",
-process_id}`. Only `session/read`, `session/turn/enqueue`, `session/archive`,
-`session/rename`, `session/pin` and `session/markAsSeen` are ever asked of the
-holding process, which runs nothing else from that registry. A holder that
+process_id}`. Only `session/read`, `session/history/list`,
+`session/turn/enqueue`, `session/archive`, `session/rename`, `session/pin` and
+`session/markAsSeen` are ever asked of the holding process, which runs nothing
+else from that registry. A holder that
 took the request but did not answer within 150 seconds fails the call as
 possibly applied, so the model reads the session before trying again. A
 message to a peer another process is still opening is retried once a second
@@ -870,6 +886,15 @@ second later.
 - `read_session` reads a page of a peer's user and assistant messages, oldest
   first, from its holder or its store, and with `include_tool_calls` a line per
   tool call naming what it ran or touched. It runs nothing on the target.
+  Pages come newest first: `next_cursor` reads the page before, through
+  `session/history/list`. When that history cursor no longer reads (the holder
+  let the session go, or answers only `session/read`), the read finds its place
+  again in the store's history. A message over 4,000 characters is cut and
+  carries `id` and `next_offset`; `message_id` with `offset` reads that one
+  message from there, in cuts of the same size, finding its page as a cursor
+  does. A session an older Vibe saved without message IDs, read from the
+  store, gives its messages new IDs on each read, so its cut messages cannot be
+  read further.
 - `send_to_session` queues the message on the peer as `session/turn/enqueue`
   does, with the sender, `delivery`, hops and reply flags. A peer no process
   holds is opened on a channel of the server's own, under the process's resume
@@ -1185,6 +1210,18 @@ persisted.
 may declare one ahead of the servers that act on it. The rest of the handshake
 stays strict. Servers released before this rule reject unknown capabilities.
 
+A client lending `oidc_id_token` credentials for an issuer that has no
+registration built in to the server (a Desktop build signed in to a
+non-production environment) may declare that registration as
+`capabilities.platformCredentialsRegistration`:
+`{issuer, audience, webOrigins, regionalApiOrigins}`. The server then asks for
+the `audience` token on those origins too, and sends it there only when its
+`iss` is `issuer`. A declaration for a built-in issuer, with a URL that is not
+HTTPS, an audience or origin that is not a bare origin (a path, a trailing-dot
+host), or naming an origin of a built-in registration is ignored. A malformed
+declaration (wrong shape or types) fails `initialize` with `invalid_params`.
+Servers that predate the declaration ignore it like any unknown capability.
+
 `session/list` takes two optional params: `sessionIds` lists only those
 sessions, reading no other, and `include: ["pullRequests"]` adds
 `pullRequests: {[sessionId]: [artifact]}` for the page's sessions beside
@@ -1322,7 +1359,8 @@ matches only a project on exactly its folder. When several projects share the
 folder, it picks a single-folder project, then one whose primary folder it is,
 then the oldest, then the lowest id. A session another process holds gets the match in
 the answer only, and a later listing saves it; a legacy session is matched on
-every listing.
+every listing. A `session/start` without a `project` takes the same match when
+it starts.
 
 `projects/remove` deletes a local project and the folder links that would
 import it back; its folders, sessions and worktrees stay. Its sessions then
@@ -2240,8 +2278,21 @@ own environment at launch, and the organization's, the user's or GrowthBook's
 value from the startup cache, which the app server last wrote. The app server
 leaves the variable out of what it reports. So a config or GrowthBook change
 takes effect one launch late (the launch after the app server fetched it), and
-the variable only affects its own launch. Until it ships, every client runs a
-private server.
+the variable only affects its own launch. The cache keeps the value per
+account, for the last four: GrowthBook and the organization's config give each
+account its own. `vibe-rs` names the account by a hash of the variables that
+choose it (`MISTRAL_API_KEY`, `VIBE_AUTH_MECHANISM`, and the
+`VIBE_CLI_OIDC_*` issuer, client, audience, organization and workspace), never
+storing their values, and reads only that account's value: a launch whose
+account has none yet runs a private server. One exception: when the last
+launch's organization turned the flag off, a launch with no value of its own
+keeps it off, so the variable cannot override that organization before the
+account's own value is known. The keyring's key and a stored sign-in are the
+same for every launch of one Vibe home, so changing them takes effect one
+launch late too. An older `vibe-rs` that rewrites the cache drops the
+per-account values, so each account's next launch runs a private server. The
+cache file is replaced whole, never written in place. With the flag off, every
+client runs a private server.
 
 ### Who uses it
 
@@ -2412,6 +2463,34 @@ is never an OS service (no login item, user unit or scheduled task).
   the server once more 2 s after a 75, but a 75 comes at the earliest 27 s
   after the first start, so that second server practically never answers
   before the deadline.
+- On macOS and Linux, a client whose hello goes unanswered for the hello timeout
+  (15 s) by a server it did not see start (it got the spawn lock) checks when
+  the socket file was last touched. A serving server touches it at every
+  self-check, every 30 s, so a server whose loop is merely slow keeps it fresh.
+  If it is at least four self-checks old (120 s, longer when
+  `VIBE_SHARED_APP_SERVER_SELF_CHECK_MS` sets a longer interval), the client
+  starts a new server with `VIBE_SHARED_APP_SERVER_REPLACE_STUCK_MS` set to
+  that age, and removes nothing itself. The new server runs its build and run
+  directory checks first; a server they refuse exits 78 and the stuck server
+  keeps its place. Only once they pass does it check the socket's age again
+  and, when another server holds `<key>.lock`, remove that file. It then takes
+  a new `<key>.lock`, removes the old socket file and binds its own. The
+  retired server is not signalled: once its loop runs again, its self-check
+  finds its lock file replaced, so it closes its listening socket, which
+  refuses new connects at the OS level, and serves the clients already
+  connected until none is left (see [Lifetime](#lifetime)). `vibe stop
+  --force` still finds it in the registry. Its sessions stay its own: they
+  keep their session leases, so the new server refuses to resume them as busy
+  until the retired server lets them go. A fresher socket, a deadline already
+  past, or Windows (where an open lock file cannot be removed) keeps the
+  earlier behavior: the client uses a private server. The age is read from the
+  wall clock, so any forward jump of it (an NTP step, a laptop or VM resumed
+  from sleep) makes a healthy server's socket look old until its next
+  self-check: a client probing a server that also misses its hello in that
+  window replaces it, while its connected sessions stay.
+- A server waiting for `<key>.lock` opens the path again at each try, and keeps
+  a lock only while the path still names the file it locked: it never waits on
+  a lock file that was removed.
 - Only then does the server remove a stale socket file and bind a new socket. It
   never binds by path in a way that removes a live socket.
 - A server that must not serve this key exits with code 78, and writes the
@@ -2476,9 +2555,10 @@ is never an OS service (no login item, user unit or scheduled task).
 - Every 30 s the server checks its socket and lock file. It still holds
   `<key>.lock` when the file at that path is the same inode it locked.
   - if the socket file is gone and the server still holds `<key>.lock` and is
-    not draining, it binds the socket again (it is the only process allowed
-    to). Otherwise every new CLI would wait out its deadline and fall back to a
-    private server for as long as an old client stays connected;
+    not draining (or drains after an update, see [Lifetime](#lifetime)), it
+    binds the socket again (it is the only process allowed to). Otherwise
+    every new CLI would wait out its deadline and fall back to a private
+    server for as long as an old client stays connected;
   - if the socket path now holds another file, or the lock file was replaced,
     it stops taking connections and drains once idle;
   - it refreshes the access and modification times of its socket and lock file
@@ -2503,11 +2583,13 @@ JSON-RPC follows for `connect`, or the connection closes for `status` and
 `stop`.
 
 The server closes a connection that sends no first line within 5 seconds. Each
-access check below ends within 5 seconds too. Reading the sessions for `status`
-and `stop` takes at most about 2 seconds, because the server reads them all at
-once and reports a session that does not answer as `working`. A client should
-therefore wait for the answer longer than the access checks take plus
-2 seconds.
+access check below ends within 5 seconds too. For each of these steps, an
+answer the server gets within 0.1 second of noticing its timeout is kept, so a
+first line or a check held up only by a busy server is not lost. Reading the
+sessions for `status` and `stop` takes at most about 2 seconds, because the
+server reads them all at once and reports a session that does not answer as
+`working`. A client should therefore wait for the answer longer than the access
+checks take plus 2 seconds.
 
 Hello v1 is the only part of the shared server that every build must understand.
 Its fields are only ever added, and unknown ones are ignored.
@@ -2520,7 +2602,7 @@ Its fields are only ever added, and unknown ones are ignored.
 | `intent` | Success answer | Counts as a client |
 | --- | --- | --- |
 | `connect` | `ok: true`, then JSON-RPC starting with `initialize` | yes |
-| `status` | `{ok, build, pid, startedAt, clients, sessions: [{id, title, cwd, state, held}]}` for every session open in the server | no |
+| `status` | `{ok, build, pid, startedAt, clients, sessions: [{id, title, cwd, state, held}], draining?}` for every session open in the server | no |
 | `stop` (request adds `force`, default `false`) | `{ok, stopping: true, sessions: [...]}`. Without `force` and with a session in a turn: `{ok: false, error: "busy", sessions: [...]}` | no |
 
 In these answers:
@@ -2529,6 +2611,12 @@ In these answers:
   `waiting_for_user`, `failed`, `archived`). A session whose state cannot be
   read is reported as `working`;
 - `held` is `true` when a connection's channel holds the session;
+- `draining` is present only while the server drains until idle but still
+  answers `status`. It says why: `install_changed` after an update (see
+  [Lifetime](#lifetime)); `lock_lost`, `socket_lost` or `socket_replaced` for
+  a hello heard as the server loses its endpoint. It is absent while the server
+  takes connections and once it stops. Values may be added; a client shows one
+  it does not know as a drain;
 - the `sessions` of a `stop` answer, `busy` or not, are the sessions in a turn,
   with the same fields as in `status`, so the client can print
   `vibe --resume <id>` for each. A session in a turn is one whose state is
@@ -2556,7 +2644,16 @@ Errors are `{"vibeHello":1,"ok":false,"error":...}`:
   does not try again, since the same check would fail again. `vibe status` and
   `vibe stop` say the same and point to the log; `vibe stop` leaves the server
   running, even with `--force`, since it answered. CLIs built before this error
-  existed show it as a refusal and report the fallback reason `not_allowed`.
+  existed show it as a refusal and report the fallback reason `not_allowed`;
+- `check_timed_out` when an access check itself did not end within 5 seconds,
+  as when an OS read hangs. Like `check_failed`,
+  it says nothing about who the peer is, the connection is refused all the
+  same, and the server logs it. The `connect` client uses a private server and
+  says the shared one took too long to check it; it does not try again, since
+  the server already took its whole timeout. `vibe status` and `vibe stop` say
+  the same and to try again in a moment; `vibe stop` leaves the server running,
+  even with `--force`, since it answered. CLIs built before this error existed
+  show it as a refusal and report the fallback reason `not_allowed`.
 
 `status` and `stop` answer any build. A client shows a `state` value it does not
 know as is: values are only ever added.
@@ -2585,11 +2682,17 @@ hello error `not_allowed` with the `reason` below, and closes the connection:
    For `status` and `stop`, which cross builds, it is a `vibe-rs` binary of any
    build (its file name is `vibe-rs` or `vibe-rs.exe`). Reason: `not_vibe_cli`.
 
-A check that cannot be completed, or that does not end within 5 seconds, fails
-with its own reason: a process tree or POSIX session the server cannot read
-gives `started_by_a_session`, and an executable it cannot read gives
-`not_vibe_cli`. The server logs the cause. A check that raises instead gives
-the hello error `check_failed`, not a reason.
+A check that cannot be completed fails with its own reason: a process tree,
+cgroup or POSIX session the server cannot read, or a peer it cannot name (one
+that hung up already), gives `started_by_a_session`, and an executable it
+cannot read gives `not_vibe_cli`. The server logs which check the peer failed
+and why ("Pid … fails the shared app server's … check: …"), even for a check
+that ends after the server answered `check_timed_out`: that line records what
+the check found, not the answer. A check that raises instead gives the hello
+error `check_failed`, and
+one that does not end within 5 seconds gives `check_timed_out`, not a reason.
+An answer the server gets within 0.1 second of noticing the 5-second timeout
+is kept, as when a blocking call held the server up past it.
 
 The server runs at most 4 checks at once. A check that would start while 4
 run, as when several CLIs start together, waits for its turn, behind at most 64
@@ -2620,15 +2723,34 @@ command can leave the server's process tree. They do not cover, for example:
   passes;
 - the shared server's listener in the processes' loopback registry
   (`$VIBE_HOME/active/app-servers/`): a `127.0.0.1` port guarded by a
-  per-process token, in an owner-only directory. Checks 1 to 3 do not apply
+  per-process token, in a registration only the user may read. On POSIX, the
+  registration has mode 0600 in a directory of mode 0700, which each
+  app-server process, `vibe status` and `vibe stop` check before they trust a
+  registration: a directory of the user that others may only read or enter
+  is set to 0700. A directory that is a link, another user's, or one others
+  may write in is refused: nothing is then registered, asked or signalled,
+  and the message says to remove it, since Vibe makes a new one when it
+  restarts. On Windows, each registration gets an owner-only DACL as it is
+  created and the directory is not checked, so in a Vibe home where other
+  users may create files, one could put a registration there that peers then
+  ask; `vibe stop --force` skips a registration whose file another user owns,
+  or that gives no start time. Checks 1 to 3 do not apply
   there: any process of the user that reads the token can use it. It answers
   only reads and holder-routed metadata changes, and refuses every other
   write, every interrupt and every callback answer (`session_not_here`). The
-  security review of VIBE-6440 covers it.
+  security review tracked in VIBE-6440, not done yet, covers it;
+- a process of the user, a command a session runs too, that ends the server
+  with a signal and serves its endpoint in its place: it takes the freed
+  lifetime lock and binds the socket (on Windows, makes a pipe and publishes
+  its name). A CLI checks only that the endpoint's server runs as its user, so
+  every later CLI connects to that process and sends it its `initialize`
+  environment, the terminal's whole environment except the server's private
+  variables.
 
 The session ownership rule below
 protects sessions that a client holds. A security review of these checks is
-required before the shared server is on by default (VIBE-6440). The shared
+required before the shared server is on by default. It is tracked in
+VIBE-6440 and has not been done yet. The shared
 server's endpoint, run directory and registry paths are never put in the
 environment of commands, hooks or MCP servers.
 
@@ -2902,7 +3024,8 @@ Not decided here: watching a background session live from a second client, and
 answering its callbacks without taking it back (VIBE-6438); forking a session
 that runs (VIBE-6788), which will amend this rule. Background turns run with
 the environment and folder of the client that left them, and sessions with no
-holder are in the scope of the security review of VIBE-6440.
+holder are in the scope of the security review tracked in VIBE-6440, not done
+yet.
 
 #### Cut background sessions
 
@@ -3112,28 +3235,33 @@ more rules: a binary inside the work folder (the folder Vibe runs that git
 for, such as the session's folder or a worktree; not a repository root git finds
 above it) or inside the folder the client was started in is skipped, and a
 process-level `GIT_PYTHON_GIT_EXECUTABLE`
-(an absolute path) wins for every session; a client's own value is ignored. A
+(an absolute path) wins for every session. Without one, a client's own
+`GIT_PYTHON_GIT_EXECUTABLE` (an absolute path) wins for that client's
+sessions only, as its `PATH` would. A shared server never has a process-level
+one: the allow-list drops it, so one terminal's git cannot win for every other
+terminal's sessions. A
 session whose `PATH` finds no git gets the error a server started from that
 terminal would give, never the server's git; on Windows, Git for Windows'
 standard install folders are still searched last. The git found is kept until
 its file is gone, then looked up again.
 
-A subprocess gets the session environment only. A provider key that setup holds
-in memory, or that `$VIBE_HOME/.env` or the keyring stores, never reaches a
-session's commands, hooks or MCP servers, and an HTTP MCP server's `api_key_env`
-never reads one: only a key the client's own environment sets does. Without
-`environment` (a private server), subprocesses start from
-`child_process_environ`, which adds the key setup holds or saved in this process
-and the key `.env` holds now, as when setup wrote the key into the process
-environment. The shared server errs on the safe side: a stored key is shared by
-every client of the server, and a command one client runs must not read it from
-another client's sign-in. A command that needs the key gets it from the terminal
-that started the CLI.
+On the shared server, commands, hooks and stdio MCP servers get no stored
+provider keys. A command that needs a key gets it from the terminal that
+started the CLI. Without `environment` (a private server), subprocesses start
+from `child_process_environ`, which adds keys setup holds or saved in this
+process and the keys `.env` holds now.
 
-Every environment variable the server reads **on behalf of a session** comes
-from the session environment, not from the process environment. For example:
-- an HTTP MCP server's static auth header from `api_key_env`;
-- the `VIBE_*` settings in `vars`, which apply as session config overrides.
+The server reads environment variables on behalf of a session from that
+session, not from the server process. This includes `VIBE_*` settings and
+HTTP MCP static authentication (`api_key_env`). If the client does not export
+the named token, the shared server also checks `$VIBE_HOME/.env` for:
+
+- `MCP_*` variables dedicated to MCP. Variable references in the value expand
+  against the client environment only.
+- `MISTRAL_API_KEY` for `https://api.mistral.ai/mcp` in API-key mode only.
+
+Static authentication never takes a token from the keyring or setup's
+in-memory store. Desktop's ambient-key restriction covers shell exports too.
 
 Requests that are not tied to a session (for example the `config/read` that
 `vibe-rs` sends at start, or `setup/status`) read their environment, including
@@ -3189,20 +3317,46 @@ sign-in update the stored credential (`.env`, keyring or OIDC store) and notify
 every connection that subscribed with `config/subscribe`, through
 `config/changed`. They never write the process environment.
 
-**Process environment.** At start, after it has loaded `$VIBE_HOME/.env` into
-its own credential store (never into the process environment, except the
-`/proxy` keys of `SUPPORTED_PROXY_VARS`: `HTTP_PROXY`, `HTTPS_PROXY`,
-`ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE` and `SSL_CERT_DIR`), a shared server
-removes from its own process environment the provider key variables and the
-variables of the environment settings layer (the `VIBE_*` names of config
-fields). It keeps the variables the process itself needs, which are also the
-process-wide settings below:
+**Process environment.** The CLI starts a shared server with an allow-list of
+its own environment (`vibe/cli-rust/src/shared_server/server_env.rs`), names
+compared in any case:
+- the system: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TZ`,
+  `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `XDG_*`, the Linux session's
+  `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+  `BROWSER`, and on Windows its system folders and names (`SystemRoot`,
+  `ComSpec`, `PATHEXT`, `TEMP`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, ...);
+- the proxy and TLS variables: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`;
+- how the server runs: `MALLOC_ARENA_MAX`, `LD_LIBRARY_PATH`,
+  `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `PYTHONUTF8`,
+  `PYTHONIOENCODING`, `PYTHONDONTWRITEBYTECODE`, `PYTHONPYCACHEPREFIX`, and
+  for a source checkout's `uv run` `UV_CACHE_DIR`, `UV_CONFIG_FILE`,
+  `UV_NO_CONFIG`, `UV_PROJECT_ENVIRONMENT`, `UV_PYTHON`,
+  `UV_PYTHON_INSTALL_DIR`, `UV_PYTHON_PREFERENCE`, `UV_PYTHON_DOWNLOADS`,
+  `UV_NATIVE_TLS`, `UV_OFFLINE`, `UV_FROZEN`, `UV_LOCKED`, `UV_NO_SYNC`,
+  `UV_LINK_MODE`, `CARGO_HOME`, `RUSTUP_HOME` and `RUSTUP_TOOLCHAIN` (no
+  index URL, token or password: uv reads those from its config files);
+- what it reads for itself: `LOG_LEVEL`, `LOG_MAX_BYTES`, `DEBUG_MODE`,
+  `SENTRY_DSN`, `AGENTS_HOME`, `RUST_LOG`, `RUST_BACKTRACE`, and the keyring
+  backend's `PYTHON_KEYRING_BACKEND` and `KEYRING_PROPERTY_*`;
+- every `VIBE_*` variable.
+
+No other variable of the terminal that starts it reaches the server, nor the
+processes it starts outside a session (the background worker, `git` for
+worktree upkeep): tokens such as `GITHUB_TOKEN`, cloud settings such as
+`KUBECONFIG` or `AWS_PROFILE`, provider keys, `SSH_AUTH_SOCK`, a project's
+`PYTHONPATH`, `GIT_PYTHON_GIT_EXECUTABLE`. A session gets those from its own
+client's `environment.vars`, `git` run through GitPython included: GitPython
+adds the client's variables to the server's own, which the allow-list already
+limits. The server then loads
+`$VIBE_HOME/.env` as a private server does. Of the variables it keeps, these
+are also the process-wide settings below:
 - `VIBE_HOME`, `VIBE_CRASH_REPORT_DSN`, `VIBE_CLI_OIDC_*`,
   `VIBE_STRICT_CONFIG`, `VIBE_CUSTOM_CONSOLE_URL` and `VIBE_TEST_*`;
 - `VIBE_ENABLE_SYSTEM_TRUST_STORE`, `VIBE_CLIENT_CERT`, `VIBE_CLIENT_KEY`,
   `VIBE_CLIENT_KEY_PASSPHRASE` (TLS) and `VIBE_LOG_LEVEL`;
-- every non-`VIBE_*` variable, such as `PATH`, `HOME` and the proxy and TLS
-  variables.
+- the proxy and TLS variables.
 
 Of the `VIBE_CLI_OIDC_*` variables, only `VIBE_CLI_OIDC_MIGRATION_MODE`,
 `VIBE_CLI_OIDC_MIGRATION_ENABLED` and `VIBE_CLI_OIDC_MIGRATION_INCLUDE_PAYG`
@@ -3231,6 +3385,21 @@ proxy, TLS trust and client certificate (the keep list above), log level and
 crash reporting. A session's `vars` never override them. Without
 `environment`, the server's own environment applies, as for a private server.
 
+Crash reports carry `app_server_mode`: `shared` on the shared server; on a
+private server the terminal UI started, `private`, or `private_fallback` when
+it asked for the shared server and fell back, which it hands to the child in
+`VIBE_APP_SERVER_MODE`, with the gate or fallback reason code in
+`VIBE_APP_SERVER_MODE_REASON` (tag `app_server_reason`). A shared launch whose
+first-run wizard moves it to a private server becomes `private` with reason
+`onboarding`. The server takes both out of its environment at start, keeps the
+mode only if it is `private` or `private_fallback` (`private` otherwise) and the
+reason only if it is lowercase letters and underscores; a spawn that passes no
+mode never hands the CLI's own values on. The CLI tags its own reports and
+`vibe.startup` the same way. The shared server keeps the client tags
+(`entrypoint`, `client_name`, `client_version`, `headless`) of the first
+client that turned crash reporting on: every client it accepts runs this
+build's `vibe-rs` in a terminal, so they are the same for all.
+
 The shared server's own usage telemetry (`enable_telemetry`; crash reporting
 is a separate setting) fails closed. It sends its exit report
 (`vibe.shared_app_server.done`) only when none of these turns telemetry off:
@@ -3240,7 +3409,21 @@ any case; only `1`, `true`, `yes` and `on` leave telemetry on (values also
 match in any case and ignore surrounding spaces); an empty value counts as
 unset; and a `.env` that cannot be read (or is not a regular file) turns it
 off. The server reads both once at start, before it strips its process
-environment.
+environment. A server whose event loop stayed blocked cannot send its report:
+when every source above allowed it, it leaves it, reason `loop_stuck`, under
+`$VIBE_HOME/logs/app-server/stuck-reports/<key>/`, where `<key>` hashes its
+build and its account (the non-secret principal of its Mistral credential).
+Only the next shared server of the same build and account sends it, under
+these same rules, and only once it has its telemetry client: a report is
+never counted against another release or sent under another account's
+consent. A server knows its account, and so where it would leave its own
+report, once its telemetry client is built. When that fails at start (signed
+out, telemetry off in the config, a sign-in refresh slower than its 10 s), it
+logs that it leaves no report, and tries again on each config or sign-in
+change and 10 s, 30 s, 2 min and 10 min later, at most every 5 s. Reports are
+claimed by rename, so one is sent once; reports older than 30 days are deleted
+unsent, as is another build's or account's directory once untouched for 30
+days, and at most 20 are kept (see [Lifetime](#lifetime)).
 
 Not yet in place (follow-up of VIBE-6456): a connection whose `environment`
 turns telemetry off will also stop the shared server's process-level events,
@@ -3268,7 +3451,8 @@ while the connection is open.
 - While draining (after an idle stop, `vibe stop`, SIGTERM, a changed install,
   or a lost socket or lock file), it stops taking connections, closes the
   queued ones without serving them (their clients start a new server), removes
-  its endpoint if it is still its own, sends `server/closing` to each
+  its endpoint if it is still its own (after a changed install: only once it
+  stops, see below), sends `server/closing` to each
   connected client, ends their connections, then stops each session, background
   sessions included, as `session/stop` does, then releases its lock.
 - `server/closing` `{reason}` is a notification the shared server sends once to
@@ -3282,11 +3466,32 @@ while the connection is open.
   sends `server/closing` on a best-effort basis (a connection whose notifications
   are paused, see below, does not get it), so a client still handles an end of
   stream without it as before.
+- While it serves, a watchdog thread, which needs nothing from the event loop,
+  ends a server whose loop stays blocked: no beat of the loop for **60 s** of
+  the time the watchdog itself ran (each of its checks, one a second, counts
+  two seconds at most, so a suspended process or a machine that slept never
+  looks blocked). It then writes the stack of every thread to the server's
+  stderr log, leaves its exit report for the next server (see the telemetry
+  rules above), and exits with code **70**. It drains nothing and sends no
+  `server/closing`: its clients see the end of the stream, as for a crash. The
+  OS releases its lock and its sessions' leases; the next client starts a new
+  server, which removes the stale socket, and `vibe --resume <id>` opens those
+  sessions again. Only a block in a call that releases the GIL counts (a
+  read, a write, a process or a lock waited for on the loop): a call that
+  holds it (a collection, a fork, a C extension) stops the watchdog too: the
+  server neither ends nor leaves a dump (ADR 0023 says why). Tests set the
+  threshold with `VIBE_SHARED_APP_SERVER_WATCHDOG_MS`, where `0` turns the
+  watchdog off (a debugger that pauses the loop).
 - Until the server runs from its own per-version install (VIBE-6432), it checks
   every 30 s whether its install's `dist-info` changed (an update replaced its
-  files). If so, it removes its endpoint and stops taking connections, keeps
-  serving the clients already connected, and drains once idle, as above. New
-  clients of the updated build use a new key. The CLI's updater neither stops
+  files). If so, it stops taking clients: once a `connect` passes the access
+  check before the hello, it is closed unanswered, as a stopping server does,
+  without the check of its intent. The server keeps its endpoint and still
+  answers `status` (with `draining: "install_changed"`) and `stop`, so that
+  `vibe status` lists the sessions it still runs and `vibe stop` can end it.
+  It keeps serving the clients already connected, goes on with the 30 s
+  checks of its socket and lock file above, and drains once idle, as above.
+  New clients of the updated build use a new key. The CLI's updater neither stops
   the old server nor waits for it. A client of the old build that loses its
   connection after that cannot connect again (the old server takes no new
   connections, and a new one is of another build); the user can reopen a
@@ -3295,10 +3500,10 @@ while the connection is open.
   cannot be taken back from the updated `vibe` until its turn ends (the resume
   fails with `conflict`, `data.harnessCode` `session_busy`, as for a session
   another process has open).
-- Not yet in place (a sub-issue of VIBE-6432): once its endpoint is published,
-  the server imports in the background the modules it otherwise loads on
-  first use, without delaying its start, so that an update replacing its
-  files later breaks fewer of them.
+- 5 s after it starts serving, so that the first client's session start does
+  not wait for it, a background thread imports the modules the server
+  otherwise loads on first use (VIBE-6873), and stops once its install
+  changed, so that an update replacing its files later breaks fewer of them.
 - A client that disconnects without `session/stop` (a quit, a crash, a closed
   terminal) has its session handled by its connection's keep-running switch
   (see [Background sessions](#background-sessions)). The server stops the

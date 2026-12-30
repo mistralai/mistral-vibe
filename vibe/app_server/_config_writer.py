@@ -1,4 +1,4 @@
-"""Change one Session's ``AgentConfig`` through the Session API, one change at a time.
+"""Change one Session's ``AgentHarnessState`` through the Session API, one change at a time.
 
 ``config/write`` replaces the whole configuration, so every change reads the
 current one, edits its own fields and writes it back. Two changes that ran at
@@ -15,7 +15,7 @@ from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Protocol
 
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
-    AgentConfig,
+    AgentHarnessState,
     SessionModel,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
@@ -42,11 +42,11 @@ class SessionConfigWriter:
 
     async def update(
         self,
-        change: Callable[[AgentConfig], AgentConfig],
+        change: Callable[[AgentHarnessState], AgentHarnessState],
         *,
         admission: Callable[[], AbstractAsyncContextManager[None]] = nullcontext,
         force: bool = False,
-    ) -> AgentConfig:
+    ) -> AgentHarnessState:
         """Write ``change`` of the current configuration; the written one is returned.
 
         Nothing is written when ``change`` leaves the configuration as it was,

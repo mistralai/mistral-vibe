@@ -1,38 +1,19 @@
 //! Dismissing tool approvals closed or expired on the server.
 
-use std::collections::HashSet;
-
 use serde_json::Value;
 
 use crate::app::App;
 use crate::commands::submission::new_message_id;
+use crate::server::{open_callback_ids, SettledCallback};
 use crate::transcript::local;
 
 use super::show_pending;
 
 pub fn on_history_entry_updated(app: &mut App, entry: Option<&Value>, params: &Value) {
-    let Some(callback_id) = entry
-        .and_then(|value| value.get("callbackId"))
-        .and_then(Value::as_str)
-        .or_else(|| params.get("entryId").and_then(Value::as_str))
-    else {
+    let Some(settled) = SettledCallback::read(entry, params) else {
         return;
     };
-    let state = entry
-        .and_then(|value| value.get("state"))
-        .or_else(|| patch_value(params, "/state"));
-    let completed = entry
-        .and_then(|value| value.get("generationStatus"))
-        .and_then(Value::as_str)
-        == Some("completed")
-        || patch_value(params, "/generationStatus").and_then(Value::as_str) == Some("completed")
-        || state
-            .and_then(|value| value.get("status"))
-            .and_then(Value::as_str)
-            .is_some_and(|status| status != "open");
-    if !completed {
-        return;
-    }
+    let (callback_id, state) = (settled.callback_id, settled.state);
     let is_approval_entry = entry
         .and_then(|value| value.pointer("/detail/kind"))
         .and_then(Value::as_str)
@@ -56,12 +37,7 @@ pub fn on_history_entry_updated(app: &mut App, entry: Option<&Value>, params: &V
         .unwrap_or("tool")
         .to_owned();
     app.approval.remember_closed(callback_id, &tool);
-    if state
-        .and_then(|value| value.get("status"))
-        .and_then(Value::as_str)
-        == Some("expired")
-        && app.approval.claim_expired_notice(callback_id)
-    {
+    if settled.status() == Some("expired") && app.approval.claim_expired_notice(callback_id) {
         let reason = state
             .and_then(|value| value.get("reason"))
             .and_then(Value::as_str)
@@ -72,19 +48,7 @@ pub fn on_history_entry_updated(app: &mut App, entry: Option<&Value>, params: &V
 }
 
 pub fn reconcile_snapshot(app: &mut App, session_id: &str, active_callbacks: &[Value]) {
-    let open_ids: HashSet<&str> = active_callbacks
-        .iter()
-        .filter(|cb| {
-            cb.pointer("/state/status")
-                .and_then(Value::as_str)
-                .is_none_or(|status| status == "open")
-        })
-        .filter_map(|cb| {
-            cb.get("callbackId")
-                .or_else(|| cb.get("id"))
-                .and_then(Value::as_str)
-        })
-        .collect();
+    let open_ids = open_callback_ids(active_callbacks);
 
     app.approval.retain_pending(|cb| {
         cb.address.session_id.as_deref().unwrap_or(session_id) != session_id
@@ -154,12 +118,6 @@ fn dismiss_by_id(app: &mut App, callback_id: &str) -> Option<crate::server::Appr
         clear_action_required_if_idle(app);
     }
     removed
-}
-
-fn patch_value<'a>(params: &'a Value, path: &str) -> Option<&'a Value> {
-    params.get("patch")?.as_array()?.iter().find_map(|op| {
-        (op.get("path").and_then(Value::as_str) == Some(path)).then(|| op.get("value"))?
-    })
 }
 
 fn expired_notice(tool: &str, reason: &str) -> String {

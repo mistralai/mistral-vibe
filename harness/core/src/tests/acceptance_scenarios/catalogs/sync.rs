@@ -271,3 +271,150 @@ fn switching_to_instructions_moves_the_catalogs_into_notes() {
     assert!(!system.contains(&skills_catalog(&["review"])));
     assert!(!system.contains(&connectors_text(true)));
 }
+
+/// *Prepare*: A new Session with catalogs as instructions.
+/// *Do*: Reject an empty queued `context_input`, then start Turn 1 with a
+/// non-empty queued `context_input`.
+/// *Assert*: The rejected empty input leaves no catalog notes behind; the
+/// accepted queued `context_input` syncs `core.skills` and `core.connectors`
+/// before the context input while keeping them out of `messages[0]`.
+#[test]
+fn a_queued_context_input_turn_syncs_catalog_notes_from_idle() {
+    // Prepare
+    let mut runtime =
+        SynchronousRuntime::new(catalog_config(CatalogPlacement::Instructions, &["review"]));
+
+    // Do: empty queued context_input with nothing waiting must reject without syncing notes.
+    runtime.reject(
+        json!({
+            "type": "context_input",
+            "turn_id": "turn-empty",
+            "mode": "queue",
+        }),
+        json!({
+            "code": "invalid_command",
+            "error": {
+                "code": "invalid_command",
+                "message": "context input without content needs notifications or context waiting for the turn",
+                "retryable": false,
+                "details": null,
+            },
+        }),
+    );
+
+    // Do: queued context_input with content starts Turn 1 and syncs catalogs first.
+    let completion = runtime
+        .apply(
+            json!({
+                "type": "context_input",
+                "turn_id": "turn-ctx",
+                "mode": "queue",
+                "content": [{"type": "text", "text": "CI failed on main"}],
+            }),
+            running("turn-ctx").dispatch(llm_call(0)).observe(json!({
+                "type": "turn_started",
+                "turn_id": "turn-ctx",
+                "content": [{"type": "text", "text": "CI failed on main"}],
+                "input_kind": "context",
+            })),
+        )
+        .only_action();
+
+    // Assert
+    runtime.assert_last_model_message_update(
+        &completion,
+        "replace",
+        &[
+            model_system(),
+            skills_message(&["review"]),
+            connectors_message(true),
+            model_context_text("CI failed on main"),
+        ],
+    );
+    let system = system_text(runtime.last_model_request().0);
+    assert!(!system.contains(&skills_catalog(&["review"])));
+    assert!(!system.contains(&connectors_text(true)));
+}
+
+/// *Prepare*: A finished Turn with catalogs as instructions.
+/// *Do*: Reconfigure catalogs back to the system prompt, admit a notification,
+/// and start Turn 2 via an empty queued `context_input` (matching process-end wake).
+/// *Assert*: Core withdraws the `core.*` catalog notes before starting Turn 2 so
+/// the catalogs are not duplicated across `messages[0]` and User instructions.
+#[test]
+fn switching_catalog_placement_before_a_notification_context_input_syncs_notes() {
+    // Prepare
+    let config = catalog_config(CatalogPlacement::Instructions, &["review"]);
+    let mut settings = config.settings.clone();
+    settings.context.catalogs = CatalogPlacement::SystemPrompt;
+    let mut runtime = SynchronousRuntime::new(config);
+    run_turn(&mut runtime, "first", "hello", "hi");
+
+    // Do
+    runtime.reconfigure_settings(
+        settings,
+        completed("first", vec![json!({"type": "text", "text": "hi"})]),
+    );
+    let notice = json!({
+        "type": "notification",
+        "notification": {
+            "id": "proc-1",
+            "source": {
+                "type": "background_process",
+                "process_id": "proc-1",
+                "status": "completed",
+                "exit_code": 0,
+            },
+            "level": "info",
+            "message": "Build finished",
+            "content": [],
+        },
+    });
+    runtime.apply(
+        notice.clone(),
+        completed("first", vec![json!({"type": "text", "text": "hi"})]).observe(json!({
+            "type": "notification_received",
+            "notification": observed_notification(&notice),
+        })),
+    );
+    let completion = runtime
+        .apply(
+            json!({
+                "type": "context_input",
+                "turn_id": "second",
+                "mode": "queue",
+            }),
+            running("second")
+                .dispatch(llm_call(0))
+                .observe(json!({
+                    "type": "turn_started",
+                    "turn_id": "second",
+                    "content": [],
+                    "input_kind": "context",
+                }))
+                .observe(notification_delivered(
+                    "second",
+                    observed_notification(&notice),
+                )),
+        )
+        .only_action();
+
+    // Assert
+    runtime.assert_last_model_message_update(
+        &completion,
+        "replace",
+        &[
+            model_system(),
+            skills_message(&["review"]),
+            connectors_message(true),
+            model_user_text("hello"),
+            model_assistant_text("hi"),
+            model_notifications(&[&notice]),
+            model_context_text("Instructions `core.skills` no longer apply."),
+            model_context_text("Instructions `core.connectors` no longer apply."),
+        ],
+    );
+    assert!(
+        system_text(runtime.last_model_request().0).ends_with(&system_prompt_tail(&["review"]))
+    );
+}

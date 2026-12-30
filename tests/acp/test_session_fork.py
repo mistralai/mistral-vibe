@@ -14,7 +14,11 @@ from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.fake_client import FakeClient
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
-from vibe.acp.exceptions import SessionNotFoundError, SessionOpenElsewhereError
+from vibe.acp.exceptions import (
+    InvalidRequestError,
+    SessionNotFoundError,
+    SessionOpenElsewhereError,
+)
 from vibe.app_server.local import LocalHarnessHost, LocalHarnessOptions
 from vibe.app_server.session import AppServerSession
 
@@ -144,3 +148,20 @@ async def test_fork_session_of_an_unknown_session_answers_session_not_found() ->
             )
 
         assert agent.sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_fork_session_rejects_unknown_cursor_without_creating_a_fork(
+    respx_mock: respx.MockRouter,
+) -> None:
+    async with _acp_agent() as agent:
+        open_id = await _save_session(agent, respx_mock)
+
+        with pytest.raises(InvalidRequestError, match="Unknown fork cursor"):
+            await agent.fork_session(
+                session_id=open_id, cwd=str(Path.cwd()), cursor_id="unknown"
+            )
+
+        assert list(agent.sessions) == [open_id]
+        listed = await agent.list_sessions(cwd=str(Path.cwd()))
+        assert [session.session_id for session in listed.sessions] == [open_id]

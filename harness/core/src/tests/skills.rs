@@ -102,7 +102,7 @@ fn direct_skill_route_preserves_prompt_catalog_and_restore() {
     let action = &pending["transition"]["next"]["directives"][0]["action"];
     let checkpoint = session.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let command = skill_succeeded(action, "Loaded research instructions.");
     let live = accepted_value(session.apply(input(3, command.clone())));
@@ -202,7 +202,7 @@ fn frozen_skill_checkpoint_restores_and_resumes() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/checkpoints/v1/active-skill-read.json"
     ));
-    let decoded = decode_checkpoint(fixture).expect("frozen V1 checkpoint decodes");
+    let decoded = Checkpoint::load(fixture).expect("frozen V1 checkpoint decodes");
     let mut session = HarnessSession::restore(config_with_skills(), decoded, 0)
         .expect("frozen V1 checkpoint restores");
     let before = inspection_value(&session);

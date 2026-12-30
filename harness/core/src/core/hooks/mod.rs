@@ -174,6 +174,8 @@ pub(crate) enum ContextCategoryId {
 #[serde(deny_unknown_fields)]
 pub(crate) struct HookContextMessage {
     pub(crate) content: Vec<ContentBlock>,
+    #[serde(skip)]
+    pub(crate) unknown: crate::core::wire::message::UnknownFields,
 }
 
 impl HookCall {
@@ -253,9 +255,9 @@ pub(crate) fn skipped_tool_result(reason: Vec<ContentBlock>) -> Result<ToolResul
 fn skip_reason_text(reason: &[ContentBlock]) -> Option<String> {
     let text = reason
         .iter()
-        .filter(|block| matches!(block, ContentBlock::Text(_)))
+        .filter(|block| matches!(block.block(), rmcp::model::ContentBlock::Text(_)))
         .filter_map(|block| match model_visible_content_block(block.clone()) {
-            Some(ContentBlock::Text(content)) => Some(content.text),
+            Some(block) => block.block().as_text().map(|content| content.text.clone()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -295,6 +297,11 @@ pub(crate) struct PendingPostCompaction {
     pub bindings: Vec<String>,
     pub usage: Option<crate::core::wire::completion::TokenUsage>,
     pub summary_action_id: String,
+    /// The fields a newer build wrote on this hook, on its input, and on the
+    /// turn state that carries it; all three live and end with the hook.
+    pub unknown: crate::core::wire::message::UnknownFields,
+    pub input_unknown: crate::core::wire::message::UnknownFields,
+    pub state_unknown: crate::core::wire::message::UnknownFields,
 }
 
 impl PendingPostCompaction {

@@ -136,11 +136,16 @@ def _catalog_model_payload(entry: ModelCatalogEntry) -> dict[str, Any] | None:
     except ValidationError:
         logger.warning("Model catalog entry '%s' skipped: invalid values", entry.id)
         return None
-    # A curated set starts on its own default level; an uncurated model keeps
-    # the field default, as a locally configured one does.
+    # A curated set starts on its own default level; an uncurated model leaves
+    # ``thinking`` unset so the field default applies without marking it as an
+    # explicit user choice (which would advertise ``off`` for models whose
+    # reasoning cannot be turned off).
+    fields = set(_CATALOG_FIELDS)
     if entry.parameters.reasoning is not None:
         model = model.model_copy(update={"thinking": model.default_thinking})
-    return model.model_dump(include=set(_CATALOG_FIELDS))
+    else:
+        fields.discard("thinking")
+    return model.model_dump(include=fields)
 
 
 def _hide_reasons(entry: ModelCatalogEntry) -> list[str]:

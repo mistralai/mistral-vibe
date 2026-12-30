@@ -266,10 +266,20 @@ class Counters:
         return filename
 
     def _on_open(self, args: tuple[Any, ...]) -> None:
+        """``open`` raises its own event (with a mode), then ``os.open`` (with
+        none) when its ``opener`` calls it for the same path and flags: count
+        the opening once, by the first.
+        """
         path, mode, flags = args
+        opening = getattr(self._inside, "opening", None)
+        self._inside.opening = None
         if not isinstance(path, str | bytes | os.PathLike):
             return
         path = os.fsdecode(path)
+        if mode is None and opening == (path, flags):
+            return
+        if mode is not None:
+            self._inside.opening = (path, flags)
         pattern = self.pattern(path)
         if pattern == "external":
             return

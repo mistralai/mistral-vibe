@@ -137,7 +137,7 @@ pub(in crate::core::turn) enum CompletionResolution {
         budget: RetryBudget,
     },
     Finish(CompletionFinish),
-    Accept(AcceptedCompletion),
+    Accept(Box<AcceptedCompletion>),
 }
 
 /// Why Core retries a completion, which decides the turn counter it spends.
@@ -500,7 +500,7 @@ fn resolve_accepted(
             context.determinism,
         )?))
     };
-    Ok(CompletionResolution::Accept(AcceptedCompletion {
+    Ok(CompletionResolution::Accept(Box::new(AcceptedCompletion {
         action_id,
         next_iteration,
         context_tokens,
@@ -509,7 +509,7 @@ fn resolve_accepted(
         message: StoredMessage::visible(message),
         candidate,
         continuation,
-    }))
+    })))
 }
 
 fn apply_acceptance(
@@ -550,7 +550,11 @@ pub(in crate::core::turn) fn parse_completion_result(
                         "completion reasoning must contain at least one item",
                     ));
                 }
-                AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, meta })
+                AssistantPart::Semantic(AssistantSemanticPart::Reasoning {
+                    unknown: Default::default(),
+                    content,
+                    meta,
+                })
             }
             CompletionResultPart::Semantic(CompletionResultSemanticPart::ToolCall {
                 id,
@@ -573,19 +577,23 @@ pub(in crate::core::turn) fn parse_completion_result(
                     // as empty arguments. Store `{}` so the call runs and is
                     // replayed as valid JSON to any provider.
                     Err(_) if arguments_json.trim().is_empty() => ToolArguments::Json {
+                        unknown: Default::default(),
                         raw: "{}".to_string(),
                         value: serde_json::json!({}),
                     },
                     Ok(value) => ToolArguments::Json {
+                        unknown: Default::default(),
                         raw: arguments_json,
                         value,
                     },
                     Err(error) => ToolArguments::InvalidJson {
+                        unknown: Default::default(),
                         raw: arguments_json,
                         error: error.to_string(),
                     },
                 };
                 AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                    unknown: Default::default(),
                     id,
                     name,
                     arguments,
@@ -597,6 +605,7 @@ pub(in crate::core::turn) fn parse_completion_result(
     }
 
     let message = CandidateMessage {
+        unknown: Default::default(),
         role: AssistantRole::Assistant,
         content: parts,
     };
@@ -620,6 +629,7 @@ pub(in crate::core::turn) fn parse_completion_result(
     }
 
     Ok(CompletionCandidate {
+        unknown: Default::default(),
         message,
         finish_reason: result.finish_reason,
         usage: Some(result.usage),
@@ -713,6 +723,7 @@ mod tests {
         assert_eq!(
             turn_outcome(&step.state),
             Some(&TurnOutcome::Rejected {
+                unknown: Default::default(),
                 reason: "unsafe".to_string()
             })
         );

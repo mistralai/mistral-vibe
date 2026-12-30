@@ -64,7 +64,7 @@ impl Driver {
         let encoded =
             serde_json::to_string(&self.session.checkpoint().expect("checkpoint captures"))
                 .expect("checkpoint serializes");
-        let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+        let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
         self.session =
             HarnessSession::restore(self.config.clone(), decoded, 0).expect("checkpoint restores");
         self.next_input = 0;

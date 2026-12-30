@@ -16,6 +16,9 @@ fn semantic_colors_match_theme_bindings() {
         Color::Black
     );
     assert_eq!(theme::block_hover_bg(Color::Reset), Color::Black);
+    assert_eq!(theme::user::band_bg(), Color::Black);
+    assert_eq!(theme::user::nav_cursor_bg(Color::Reset), Color::DarkGray);
+    assert_eq!(theme::block_hover_bg(Color::Black), Color::DarkGray);
 
     theme::prepare_active("ansi-light", "ansi-light");
     assert_eq!(theme::chip_background(), Color::Gray);
@@ -23,6 +26,9 @@ fn semantic_colors_match_theme_bindings() {
     assert_eq!(theme::selection_fg(), Color::Black);
     assert_eq!(theme::link_hover_bg(Color::Reset, Color::Blue), Color::Gray);
     assert_eq!(theme::block_hover_bg(Color::Reset), Color::Gray);
+    assert_eq!(theme::user::band_bg(), Color::Gray);
+    assert_eq!(theme::user::nav_cursor_bg(Color::Reset), Color::DarkGray);
+    assert_eq!(theme::block_hover_bg(Color::Gray), Color::DarkGray);
 
     theme::prepare_active("textual-dark", "textual-dark");
     let textual_dark_bg = Color::Rgb(0x12, 0x12, 0x12);

@@ -127,7 +127,7 @@ impl Cursor {
             return;
         };
         if let Some(band) = band(&nav.items, item, f, (area, first_entry)) {
-            crate::ui::list_hover::tint(f.buffer_mut(), band);
+            crate::ui::list_hover::nav_cursor(f.buffer_mut(), band);
         }
     }
 }

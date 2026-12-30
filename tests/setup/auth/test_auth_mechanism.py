@@ -446,7 +446,7 @@ def test_legacy_inference_tells_a_legacy_keychain_key_without_reading_it(
         )
 
     monkeypatch.setattr(keyring_utils, "_should_use_macos_security", lambda: True)
-    monkeypatch.setattr(keyring_utils.subprocess, "run", _security)
+    monkeypatch.setattr(keyring_utils, "_exec_security", _security)
     monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
     mechanism_path = tmp_path / "auth_mechanism.json"
@@ -873,4 +873,71 @@ def test_is_shell_api_key_ignored_reflects_persisted_flag_and_shell_env(
             "MISTRAL_API_KEY", path=path, environ={"MISTRAL_API_KEY": "shell-key"}
         )
         is False
+    )
+
+
+def test_pinned_custom_console_forces_api_key_mechanism(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibe.setup.auth._auth_mechanism import (
+        AUTH_MECHANISM_ENV_VAR,
+        resolve_post_logout_auth_mechanism,
+    )
+    from vibe.utils.session_environment import (
+        SessionEnvironment,
+        using_session_environment,
+    )
+
+    path = tmp_path / "auth_mechanism.json"
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv(AUTH_MECHANISM_ENV_VAR, raising=False)
+    monkeypatch.delenv("VIBE_CUSTOM_CONSOLE_URL", raising=False)
+    write_persisted_auth_mechanism(
+        AuthMechanism.OIDC, ignore_shell_api_key=True, path=path
+    )
+
+    assert resolve_cli_auth_mechanism(path, entrypoint="cli") == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=True,
+    )
+
+    # Valid VIBE_CUSTOM_CONSOLE_URL forces API_KEY ephemerally without changing disk.
+    with monkeypatch.context() as mp:
+        mp.setenv("VIBE_CUSTOM_CONSOLE_URL", "https://console.corp.internal")
+        assert resolve_cli_auth_mechanism(
+            path, entrypoint="cli"
+        ) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+        )
+        assert resolve_post_logout_auth_mechanism() == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+        )
+        assert read_persisted_auth_mechanism_with_source(path) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.OIDC,
+            source=AuthMechanismSource.EXPLICIT,
+            ignore_shell_api_key=True,
+        )
+
+    # Client-scoped SessionEnvironment is honored without mutating os.environ.
+    session_env = SessionEnvironment(
+        vars={"VIBE_CUSTOM_CONSOLE_URL": "console.corp.internal"}
+    )
+    with using_session_environment(session_env):
+        assert resolve_cli_auth_mechanism(
+            path, entrypoint="cli"
+        ) == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+        )
+        assert resolve_post_logout_auth_mechanism() == ResolvedAuthMechanism(
+            mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
+        )
+
+    # Invalid VIBE_CUSTOM_CONSOLE_URL is ignored, matching pinned_console_url_from_env.
+    assert resolve_cli_auth_mechanism(
+        path, entrypoint="cli", environ={"VIBE_CUSTOM_CONSOLE_URL": "not a valid url"}
+    ) == ResolvedAuthMechanism(
+        mechanism=AuthMechanism.OIDC,
+        source=AuthMechanismSource.EXPLICIT,
+        ignore_shell_api_key=True,
     )

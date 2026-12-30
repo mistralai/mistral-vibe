@@ -7,6 +7,7 @@ use super::{render_template, validate_template};
 use crate::core::error::CoreError;
 use crate::core::step_protocol::TurnStopReason;
 use crate::core::wire::content::{ContentBlock, validate_non_empty_content};
+use crate::core::wire::message::UnknownFields;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -83,23 +84,50 @@ pub(crate) enum AgentMessageContext {
     },
 }
 
+/// A stop reason as the child agent reported it. A reason this build does not know is kept raw,
+/// so a newer build's reason survives a checkpoint unchanged.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum AgentStopReason {
+    Known(TurnStopReason),
+    Raw(String),
+}
+
+impl AgentStopReason {
+    /// The wire form carries only the reasons this build's Runtime reads: a raw one stays in the
+    /// checkpoint and is left out of the protocol (ADR 0044).
+    fn not_on_the_wire(stop_reason: &Option<Self>) -> bool {
+        !matches!(stop_reason, Some(Self::Known(_)))
+    }
+}
+
+/// Each variant keeps the fields a newer build wrote on its outcome object (`unknown`);
+/// `Failed` also keeps those on its error object (`error_unknown`). The wire form never carries them.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AgentResultTermination {
     Completed {
         #[serde(default)]
         output: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stop_reason: Option<TurnStopReason>,
+        #[serde(default, skip_serializing_if = "AgentStopReason::not_on_the_wire")]
+        stop_reason: Option<AgentStopReason>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
     Failed {
         error: AgentResultError,
+        #[serde(skip)]
+        unknown: UnknownFields,
+        #[serde(skip)]
+        error_unknown: UnknownFields,
     },
     Cancelled {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         output: Value,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
 }
 
@@ -141,7 +169,8 @@ pub(crate) fn render_agent_message(
             let text = match termination {
                 AgentResultTermination::Completed {
                     output,
-                    stop_reason: Some(TurnStopReason::IterationLimit),
+                    stop_reason: Some(AgentStopReason::Known(TurnStopReason::IterationLimit)),
+                    ..
                 } => render_stopped_result(
                     "iteration limit reached before the agent finished",
                     &sender_agent_path,
@@ -150,7 +179,8 @@ pub(crate) fn render_agent_message(
                 ),
                 AgentResultTermination::Completed {
                     output,
-                    stop_reason: Some(TurnStopReason::OutputLimit),
+                    stop_reason: Some(AgentStopReason::Known(TurnStopReason::OutputLimit)),
+                    ..
                 } => render_stopped_result(
                     "output limit reached before the agent finished its reply",
                     &sender_agent_path,
@@ -159,7 +189,8 @@ pub(crate) fn render_agent_message(
                 ),
                 AgentResultTermination::Completed {
                     output,
-                    stop_reason: Some(TurnStopReason::RepeatedToolFailure),
+                    stop_reason: Some(AgentStopReason::Known(TurnStopReason::RepeatedToolFailure)),
+                    ..
                 } => render_stopped_result(
                     "the same tool call failed repeatedly before the agent finished",
                     &sender_agent_path,
@@ -169,13 +200,15 @@ pub(crate) fn render_agent_message(
                 AgentResultTermination::Completed { output, .. } => {
                     format!("Status: completed\nOutput: {}", render_output(&output))
                 }
-                AgentResultTermination::Failed { error } => render_failed_result(&error),
-                AgentResultTermination::Cancelled { reason, output } => render_cancelled_result(
-                    &sender_agent_path,
-                    reason.as_deref(),
-                    &output,
-                    continue_hint,
-                ),
+                AgentResultTermination::Failed { error, .. } => render_failed_result(&error),
+                AgentResultTermination::Cancelled { reason, output, .. } => {
+                    render_cancelled_result(
+                        &sender_agent_path,
+                        reason.as_deref(),
+                        &output,
+                        continue_hint,
+                    )
+                }
             };
             (sender_agent_path, "result", vec![ContentBlock::text(text)])
         }

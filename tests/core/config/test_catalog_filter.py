@@ -33,6 +33,7 @@ _DEVSTRAL = "devstral-2"
 @pytest.fixture(autouse=True)
 def _fresh_id_warnings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_catalog_filter, "_warned_ids", set())
+    monkeypatch.setattr(_catalog_filter, "_warned_thinking", set())
 
 
 def _entry(model_id: str, **fields: Any) -> dict[str, Any]:
@@ -808,3 +809,95 @@ async def test_turning_the_builtin_models_off_keeps_the_other_models() -> None:
     )
 
     assert list(orchestrator.config.models) == ["devstral-latest"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"thinking": "medium"}, "high"),
+        ({"thinking_levels": ["low", "high", "max"], "thinking": "medium"}, "high"),
+        ({"thinking_levels": ["low", "max"], "thinking": "medium"}, "max"),
+    ],
+    ids=[
+        "curated-catalog-levels",
+        "filter-curated-levels",
+        "filter-replaces-levels-and-falls-back",
+    ],
+)
+async def test_unsupported_thinking_setting_for_curated_levels_is_ignored(
+    caplog: pytest.LogCaptureFixture, fields: dict[str, Any], expected: str
+) -> None:
+    catalog = parse_model_catalog_response({
+        "models": [
+            _entry(
+                "mistral-5-0-flash",
+                recommended=True,
+                parameters={"reasoning": ["low", "high", "max"]},
+            )
+        ]
+    })
+    assert catalog is not None
+
+    with caplog.at_level(logging.WARNING):
+        config = await _config(
+            {"settings": {"mistral-5-0-flash": fields}}, catalog=catalog
+        )
+        # Rebuilding with the same invalid override logs only once.
+        await _config({"settings": {"mistral-5-0-flash": fields}}, catalog=catalog)
+
+    assert config.models["mistral-5-0-flash"].thinking == expected
+    warnings = [r for r in caplog.records if "setting 'thinking'" in r.message]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_default_equivalent_filter_levels_leave_uncurated_entry_unset() -> None:
+    from vibe.config_values import DEFAULT_THINKING_LEVELS
+
+    catalog = parse_model_catalog_response({
+        "models": [_entry("mistral-5-0-flash", recommended=True)]
+    })
+    assert catalog is not None
+
+    config = await _config(
+        {
+            "settings": {
+                "mistral-5-0-flash": {"thinking_levels": list(DEFAULT_THINKING_LEVELS)}
+            }
+        },
+        catalog=catalog,
+    )
+
+    model = config.models["mistral-5-0-flash"]
+    assert not model.thinking_is_set
+    assert model.thinking == "off"
+
+
+@pytest.mark.asyncio
+async def test_default_equivalent_filter_levels_move_a_start_level_they_drop() -> None:
+    from vibe.config_values import DEFAULT_THINKING_LEVELS
+
+    catalog = parse_model_catalog_response({
+        "models": [
+            _entry(
+                "mistral-5-0-flash",
+                recommended=True,
+                parameters={"reasoning": ["xhigh"]},
+            )
+        ]
+    })
+    assert catalog is not None
+
+    config = await _config(
+        {
+            "settings": {
+                "mistral-5-0-flash": {"thinking_levels": list(DEFAULT_THINKING_LEVELS)}
+            }
+        },
+        catalog=catalog,
+    )
+
+    model = config.models["mistral-5-0-flash"]
+    assert model.thinking == "high"
+    assert model.thinking_levels == list(DEFAULT_THINKING_LEVELS)

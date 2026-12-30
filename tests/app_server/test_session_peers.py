@@ -583,6 +583,51 @@ async def test_read_session_pages_back_through_the_client(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_read_session_reads_the_rest_of_a_cut_message(tmp_path: Path) -> None:
+    peers = _FakePeers()
+
+    read = await _executor(tmp_path, peers)(
+        _call(
+            "read",
+            READ_SESSION_TOOL_NAME,
+            session_id="other",
+            message_id="cut",
+            offset=4000,
+        )
+    )
+
+    assert isinstance(read, RustToolSucceededEvent)
+    assert peers.reads == [
+        SessionPeerReadParams(
+            target_session_id="other",
+            limit=10,
+            max_message_chars=4000,
+            message_id="cut",
+            offset=4000,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [{"message_id": "cut", "cursor": "older"}, {"offset": 4000}],
+    ids=["message_id_and_cursor", "offset_alone"],
+)
+async def test_read_session_refuses_a_message_read_mixed_with_a_page_read(
+    tmp_path: Path, arguments: dict[str, JsonValue]
+) -> None:
+    peers = _FakePeers()
+
+    refused = await _executor(tmp_path, peers)(
+        _call("read", READ_SESSION_TOOL_NAME, session_id="other", **arguments)
+    )
+
+    assert isinstance(refused, RustToolFailedEvent)
+    assert peers.reads == []
+
+
+@pytest.mark.asyncio
 async def test_read_session_never_waits(tmp_path: Path) -> None:
     refused = await _executor(tmp_path, _FakePeers())(
         _call("read", READ_SESSION_TOOL_NAME, session_id="other", wait_seconds=60)

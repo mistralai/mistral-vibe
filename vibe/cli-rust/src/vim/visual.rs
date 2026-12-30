@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::count;
 use super::edit::caret;
 use super::find::{self, Find};
-use super::motion::{self, first_non_blank_caret, line_start, right};
+use super::motion::{self, right};
 use super::object::{self, Object};
 use super::operator::{change_lines, delete_lines};
 use super::plan::Land;
@@ -162,15 +162,18 @@ pub(super) fn visual(
     };
     let count = count::take(vim);
     if let Some(Pending::Operator('g')) = vim.pending.take() {
-        let line = line_start(input, count.unwrap_or(1));
-        return match c {
-            'g' => Plan::caret(first_non_blank_caret(input, line)),
-            _ => Plan::default(),
-        };
+        return motion::g(chat, c, count);
     }
     if let Some(plan) = motion::plan(vim, chat, c, count) {
         return plan;
     }
+    // `Y`, `D`/`X` and `C`/`S`/`R` are `y`, `d` and `c` over the selection's whole lines, as in Vim.
+    let (c, kind) = match c {
+        'Y' => ('y', VisualKind::Line),
+        'D' | 'X' => ('d', VisualKind::Line),
+        'C' | 'S' | 'R' => ('c', VisualKind::Line),
+        _ => (c, kind),
+    };
     let (start, end) = span(chat, kind, anchor, cursor);
     let lines = kind == VisualKind::Line;
     // Linewise `d` and `y` leave a caret above the anchor's line in place, else at the selection's start.

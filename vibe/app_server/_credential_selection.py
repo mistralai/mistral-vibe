@@ -18,6 +18,7 @@ connection rebinds it.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -25,6 +26,9 @@ from vibe.app_server._connection_protocol import ClientInfo
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     AuthTelemetry,
+    AuthTelemetryProvider,
+    CachedPrincipal,
+    KeyringCredential,
     PlatformCredentialIdentity,
     PlatformCredentialProvider,
     PlatformCredentialRequired,
@@ -62,6 +66,20 @@ _CLI_ENTRYPOINTS = frozenset({"cli", "programmatic", "acp"})
 # connection binds what a cold keyring answers.
 CLI_MECHANISM_WAIT_SECONDS = 15.0
 MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthTelemetrySnapshot:
+    """The selected auth mechanism and the presence of its actual credential.
+
+    OIDC presence is unknown only when ``oidc_presence_applicable`` is true;
+    otherwise the connection has no extension OIDC provider to read.
+    """
+
+    telemetry: AuthTelemetry | None
+    selected_credential_presence: bool | None
+    oidc_credential_presence: bool | None = None
+    oidc_presence_applicable: bool = False
 
 
 def _is_mistral_env_var(api_key_env_var: str) -> bool:
@@ -189,23 +207,29 @@ def _uses_extension_oidc(api_key_env_var: str) -> bool:
     return oidc_enabled() and _has_extension_key_fallback()
 
 
-def _is_public_mistral_saas_target(base_url: str | None) -> bool:
-    """Whether ``base_url`` (and active OIDC/console env) targets public
-    Mistral SaaS, where an explicit persisted OIDC choice takes precedence.
-    """
-    from vibe.core.config._defaults import DEFAULT_MISTRAL_SERVER_URL
+def _oidc_target_allowed(
+    base_url: str | None, *, require_public_saas: bool, check_api_key_override: bool
+) -> bool:
+    """Whether active OIDC settings and environment permit OIDC for ``base_url``."""
     from vibe.setup.auth._cli_oidc_platform_credentials import destination_allowed
     from vibe.setup.auth._oidc_config import OidcConfig, OidcError
     from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
 
-    if pinned_console_url_from_env() is not None:
+    env = session_variables()
+    if (
+        check_api_key_override
+        and env_auth_mechanism_override(environ=env) is AuthMechanism.API_KEY
+    ) or pinned_console_url_from_env(environ=env) is not None:
         return False
     try:
         oidc_config = OidcConfig.from_env()
     except OidcError:
         return False
-    if oidc_config.audience.rstrip("/") != DEFAULT_MISTRAL_SERVER_URL:
-        return False
+    if require_public_saas:
+        from vibe.core.config._defaults import DEFAULT_MISTRAL_SERVER_URL
+
+        if oidc_config.audience.rstrip("/") != DEFAULT_MISTRAL_SERVER_URL:
+            return False
     if base_url is None:
         return True
     return destination_allowed(oidc_config, base_url)
@@ -270,7 +294,15 @@ class ExtensionCredentialProvider:
     def _prefers_oidc_first(self, base_url: str | None = None) -> bool:
         if not self._prefer_oidc:
             return False
-        return _is_public_mistral_saas_target(base_url)
+        return _oidc_target_allowed(
+            base_url, require_public_saas=True, check_api_key_override=False
+        )
+
+    def _allows_oidc_fallback(self, base_url: str | None = None) -> bool:
+        """Whether OIDC fallback is permitted under the active environment and target."""
+        return _oidc_target_allowed(
+            base_url, require_public_saas=False, check_api_key_override=True
+        )
 
     def prefers_oidc_for(self, base_url: str | None = None) -> bool:
         """Whether OIDC takes precedence over API-key auth for ``base_url``."""
@@ -283,6 +315,8 @@ class ExtensionCredentialProvider:
             return await self._oidc.resolve(target)
         result = await self._api_key.resolve(target)
         if isinstance(result, PlatformCredentialSnapshot) and result.kind == "api_key":
+            return result
+        if not self._allows_oidc_fallback(target.base_url):
             return result
         return await self._oidc.resolve(target)
 
@@ -298,7 +332,38 @@ class ExtensionCredentialProvider:
         return await self._oidc.reject(target, observed=observed, reason=reason)
 
     def has_credential(self) -> bool:
-        return self._oidc.has_credential() or self._api_key.has_credential()
+        if self._prefers_oidc_first():
+            return self._oidc.has_credential() or self._api_key.has_credential()
+        if self._api_key.has_credential():
+            return True
+        return self._allows_oidc_fallback() and self._oidc.has_credential()
+
+    def auth_telemetry_snapshot(
+        self, base_url: str | None = None
+    ) -> AuthTelemetrySnapshot:
+        """Describe the credential ``resolve`` would use, not just any fallback."""
+        prefers_oidc = self._prefers_oidc_first(base_url)
+        allows_oidc = prefers_oidc or self._allows_oidc_fallback(base_url)
+        oidc_presence = self._oidc.credential_presence() if allows_oidc else None
+        if prefers_oidc:
+            selected_presence = oidc_presence
+        else:
+            api_key_presence = self._api_key.credential_presence()
+            if api_key_presence is True:
+                selected_presence = True
+            elif not allows_oidc:
+                selected_presence = api_key_presence
+            elif api_key_presence is False:
+                selected_presence = oidc_presence
+            else:
+                selected_presence = True if oidc_presence is True else None
+        telemetry = self._auth_telemetry(base_url)
+        return AuthTelemetrySnapshot(
+            telemetry=telemetry,
+            selected_credential_presence=selected_presence,
+            oidc_credential_presence=oidc_presence,
+            oidc_presence_applicable=allows_oidc,
+        )
 
     def auth_telemetry_for(self, base_url: str) -> AuthTelemetry | None:
         return self._auth_telemetry(base_url)
@@ -316,9 +381,7 @@ class ExtensionCredentialProvider:
         api_key_telemetry = self._api_key.auth_telemetry()
         if api_key_telemetry is not None:
             return api_key_telemetry
-        if self._oidc.has_credential() and (
-            base_url is None or _is_public_mistral_saas_target(base_url)
-        ):
+        if self._allows_oidc_fallback(base_url) and self._oidc.has_credential():
             return self._oidc.auth_telemetry()
         return None
 
@@ -334,7 +397,7 @@ class ExtensionCredentialProvider:
         principal = self._api_key.cached_principal()
         if principal is not None:
             return principal
-        if base_url is not None and not _is_public_mistral_saas_target(base_url):
+        if not self._allows_oidc_fallback(base_url):
             return None
         return self._oidc.cached_principal()
 
@@ -517,6 +580,12 @@ class ConnectionCredentialSelection:
             self._cli_oidc = None
         return self._cli_mechanism
 
+    async def prepare_session_open(self) -> None:
+        if self.uses_cli_oidc() or self._uses_extension(MISTRAL_API_KEY_ENV):
+            from vibe.setup.auth._oidc_credentials import forget_cached_oidc_sign_out
+
+            await forget_cached_oidc_sign_out()
+
     def _uses_extension(self, api_key_env_var: str) -> bool:
         """Whether this connection uses ``ExtensionCredentialProvider``."""
         return self._connection is None and _uses_extension_credentials(
@@ -573,7 +642,6 @@ class ConnectionCredentialSelection:
         return self._select(api_key_env_var)
 
     def known_cli_oidc_principals(self, *, include_unbound: bool = False) -> set[str]:
-        from vibe.core.platform_auth import CachedPrincipal
         from vibe.setup.auth._cli_oidc_platform_credentials import (
             CliOidcPlatformCredentialProvider,
         )
@@ -600,6 +668,28 @@ class ConnectionCredentialSelection:
         ):
             return CliOidcPlatformCredentialProvider(self._tenants).known_principals()
         return set()
+
+    def current_auth_telemetry(
+        self, api_key_env_var: str, base_url: str | None = None
+    ) -> AuthTelemetrySnapshot | None:
+        """Non-secret auth metadata and presence for the selected credential."""
+        selected = self(api_key_env_var)
+        if isinstance(selected, ExtensionCredentialProvider):
+            return selected.auth_telemetry_snapshot(base_url)
+        telemetry = (
+            selected.auth_telemetry()
+            if isinstance(selected, AuthTelemetryProvider)
+            else None
+        )
+        if isinstance(selected, KeyringCredential):
+            presence = selected.credential_presence()
+        elif isinstance(selected, CachedPrincipal):
+            presence = selected.has_credential()
+        else:
+            presence = None
+        return AuthTelemetrySnapshot(
+            telemetry=telemetry, selected_credential_presence=presence
+        )
 
     def invalidate_cli_oidc(self) -> None:
         cached = self._cli_oidc if self._cli_oidc is not None else self._extension
@@ -642,6 +732,7 @@ __all__ = [
     "MISTRAL_API_KEY_ENV",
     "AuthMechanism",
     "AuthMechanismSource",
+    "AuthTelemetrySnapshot",
     "ConnectionCredentialSelection",
     "DesktopCredentialUnavailable",
     "ExtensionCredentialProvider",

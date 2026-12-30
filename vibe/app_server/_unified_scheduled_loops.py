@@ -51,6 +51,12 @@ class ScheduledLoopNotFoundError(LoopError):
 
 _CRON_FIELD_COUNT = 5
 
+# A paused loop's next run: 2999-01-01 UTC, later than any schedule (a yearly
+# interval, a cron within 50 years) yet a local time Windows can still convert,
+# which it cannot past year 3000. A sentinel rather than a new field, since
+# builds sharing ~/.vibe read the store with no unknown fields allowed.
+PAUSED_UNTIL = 32_472_144_000.0
+
 
 def _next_cron_fire(cron: str, now: float) -> float:
     if len(cron.split()) != _CRON_FIELD_COUNT:
@@ -157,6 +163,10 @@ class ScheduledPrompt(BaseModel):
             self.cron = normalize_cron(self.cron)
             _next_cron_fire(self.cron, self.created_at)
         return self
+
+    @property
+    def paused(self) -> bool:
+        return self.next_fire_at >= PAUSED_UNTIL
 
     def next_fire_after(self, now: float) -> float:
         if self.interval_seconds is not None:
@@ -493,7 +503,7 @@ class UnifiedScheduledLoops:
                 # A loop stored before the cap keeps its interval until replaced.
                 if schedule_changed and updated.interval_seconds is not None:
                     check_interval(updated.interval_seconds)
-                if schedule_changed:
+                if schedule_changed and not loop.paused:
                     updated.next_fire_at = updated.next_fire_after(time.time())
             except ValidationError as exc:
                 raise LoopError(_readable(exc)) from exc
@@ -511,6 +521,8 @@ class UnifiedScheduledLoops:
             loop = next((item for item in self._loops if item.id == loop_id), None)
             if loop is None:
                 raise ScheduledLoopNotFoundError(loop_id)
+            if loop.paused:
+                raise LoopError("Resume the loop to run it.")
             due = loop.model_copy(
                 update={"next_fire_at": now if now is not None else time.time()},
                 deep=True,
@@ -519,6 +531,27 @@ class UnifiedScheduledLoops:
                 due if item.id == loop_id else item for item in self._loops
             ])
             return due.model_copy(deep=True)
+
+    async def set_paused(self, loop_id: str, paused: bool) -> ScheduledPrompt:
+        """Pause a loop until resumed; resuming schedules its next run from now."""
+        async with self._lock:
+            loop = next((item for item in self._loops if item.id == loop_id), None)
+            if loop is None:
+                raise ScheduledLoopNotFoundError(loop_id)
+            if loop.paused == paused:
+                return loop.model_copy(deep=True)
+            changed = loop.model_copy(
+                update={
+                    "next_fire_at": PAUSED_UNTIL
+                    if paused
+                    else loop.next_fire_after(time.time())
+                },
+                deep=True,
+            )
+            await self._commit([
+                changed if item.id == loop_id else item for item in self._loops
+            ])
+            return changed.model_copy(deep=True)
 
     async def delete(self, loop_id: str) -> ScheduledPrompt:
         async with self._lock:

@@ -3,7 +3,8 @@
 use serde_json::json;
 use vibe_rs::transcript::Transcript;
 
-use crate::common::entries::assistant;
+use crate::common::entries::{assistant, user};
+use crate::support::session_state;
 
 fn add_tool(transcript: &mut Transcript, id: &str, call: &str) {
     transcript.add(
@@ -198,22 +199,7 @@ fn a_hook_line_mounts_only_while_its_latest_run_is_open() {
 }
 
 fn add_pre_agent_run(transcript: &mut Transcript, id: &str, names: &[&str]) {
-    let notice = |id: String, detail: serde_json::Value| json!({"entry": {"id": id, "type": "notice", "message": "hook", "detail": detail}});
-    transcript.add(&notice(
-        format!("{id}-start"),
-        json!({"kind": "hook_run_started", "scope": "pre_agent"}),
-    ));
-    for name in names {
-        transcript.add(&notice(
-            format!("{id}-{name}"),
-            json!({"kind": "hook_completed", "scope": "pre_agent",
-                   "hookName": name, "content": "checked"}),
-        ));
-    }
-    transcript.add(&notice(
-        format!("{id}-end"),
-        json!({"kind": "hook_run_completed", "scope": "pre_agent"}),
-    ));
+    add_run(transcript, id, None, names);
 }
 
 fn add_prompt(transcript: &mut Transcript, id: &str, local: bool) {
@@ -261,26 +247,41 @@ fn a_pre_agent_hook_line_without_a_prompt_below_keeps_its_own_row() {
     assert_eq!(shown, ["r1-gate"]);
 }
 
-fn add_turn_run(transcript: &mut Transcript, id: &str, turn: &str, names: &[&str]) {
-    let notice = |id: String, detail: serde_json::Value| {
-        json!({"entry": {"id": id, "type": "notice", "message": "hook", "turnId": turn,
-                         "detail": detail}})
+fn pre_agent_run_entries(id: &str, turn: Option<&str>, names: &[&str]) -> Vec<serde_json::Value> {
+    let notice = |suffix: &str, detail: serde_json::Value| {
+        let mut entry = json!({"id": format!("{id}-{suffix}"), "type": "notice",
+                               "message": "hook", "detail": detail});
+        if let Some(turn) = turn {
+            entry["turnId"] = json!(turn);
+        }
+        entry
     };
-    transcript.add(&notice(
-        format!("{id}-start"),
+    let mut entries = vec![notice(
+        "start",
         json!({"kind": "hook_run_started", "scope": "pre_agent"}),
-    ));
+    )];
     for name in names {
-        transcript.add(&notice(
-            format!("{id}-{name}"),
+        entries.push(notice(
+            name,
             json!({"kind": "hook_completed", "scope": "pre_agent",
                    "hookName": name, "content": "checked"}),
         ));
     }
-    transcript.add(&notice(
-        format!("{id}-end"),
+    entries.push(notice(
+        "end",
         json!({"kind": "hook_run_completed", "scope": "pre_agent"}),
     ));
+    entries
+}
+
+fn add_run(transcript: &mut Transcript, id: &str, turn: Option<&str>, names: &[&str]) {
+    for entry in pre_agent_run_entries(id, turn, names) {
+        transcript.add(&json!({"entry": entry}));
+    }
+}
+
+fn add_turn_run(transcript: &mut Transcript, id: &str, turn: &str, names: &[&str]) {
+    add_run(transcript, id, Some(turn), names);
 }
 
 fn add_turn_prompt(transcript: &mut Transcript, id: &str, turn: &str) {
@@ -347,4 +348,97 @@ fn a_pending_prompt_takes_no_hook_lines() {
     );
     assert!(shown(&transcript).contains(&"r1-gate".to_owned()));
     assert!(hook_names(&transcript, "q1").is_empty());
+}
+
+#[test]
+fn pre_agent_hook_lines_recorded_after_their_prompt_hang_under_it_live_and_on_snapshot() {
+    let mut live = Transcript::default();
+    add_prompt(&mut live, "p1", true);
+    add_turn_prompt(&mut live, "p1", "t1");
+    let before = live.entry_by_id("p1").unwrap().rev;
+
+    add_turn_run(&mut live, "r1", "t1", &["context"]);
+    let after_first = live.entry_by_id("p1").unwrap().rev;
+    assert_ne!(after_first, before);
+    assert_eq!(shown(&live), ["p1"]);
+    assert_eq!(hook_names(&live, "p1"), ["context"]);
+
+    add_turn_run(&mut live, "r2", "t1", &["gate", "audit"]);
+    assert_ne!(live.entry_by_id("p1").unwrap().rev, after_first);
+    // A subsequent local echo must not steal the settled turn's trailing hook lines.
+    add_prompt(&mut live, "p2", true);
+    assert_eq!(shown(&live), ["p1", "p2"]);
+    assert_eq!(hook_names(&live, "p1"), ["context", "gate", "audit"]);
+    assert!(hook_names(&live, "p2").is_empty());
+
+    let mut history = vec![user("p1", "go").turn("t1").json()];
+    history.extend(pre_agent_run_entries("r1", Some("t1"), &["context"]));
+    history.extend(pre_agent_run_entries("r2", Some("t1"), &["gate", "audit"]));
+    history.push(assistant("a1", "done").json());
+    let mut resumed = Transcript::default();
+    resumed.load_snapshot(&session_state("s", history));
+    assert_eq!(shown(&resumed), ["p1", "a1"]);
+    assert_eq!(hook_names(&resumed, "p1"), ["context", "gate", "audit"]);
+}
+
+#[test]
+fn a_pre_agent_hook_line_after_a_prompt_with_another_or_missing_turn_keeps_its_row() {
+    // A blocked or hidden next turn records its hook run without a prompt; it must not attach backward.
+    let mut different_turn = Transcript::default();
+    add_turn_prompt(&mut different_turn, "p1", "t1");
+    add_turn_run(&mut different_turn, "r2", "hidden", &["gate"]);
+    add_turn_prompt(&mut different_turn, "p2", "t2");
+    assert_eq!(shown(&different_turn), ["p1", "r2-gate", "p2"]);
+    assert!(hook_names(&different_turn, "p1").is_empty());
+    assert!(hook_names(&different_turn, "p2").is_empty());
+
+    // An older session without turnId never attaches a trailing hook run backward.
+    let mut no_turn = Transcript::default();
+    add_prompt(&mut no_turn, "p0", false);
+    add_pre_agent_run(&mut no_turn, "r1", &["gate"]);
+    assert_eq!(shown(&no_turn), ["p0", "r1-gate"]);
+    assert!(hook_names(&no_turn, "p0").is_empty());
+}
+
+#[test]
+fn a_same_turn_steer_never_takes_pre_agent_hook_lines() {
+    let steer = user("s1", "also this")
+        .turn("t1")
+        .set("source", "turn_steer")
+        .wrapped();
+    let mut with_prompt = Transcript::default();
+    add_turn_prompt(&mut with_prompt, "p1", "t1");
+    add_turn_run(&mut with_prompt, "r1", "t1", &["gate"]);
+    with_prompt.add(&steer);
+    assert_eq!(shown(&with_prompt), ["p1", "s1"]);
+    assert_eq!(hook_names(&with_prompt, "p1"), ["gate"]);
+    assert!(hook_names(&with_prompt, "s1").is_empty());
+
+    // Even without an opening prompt, a steer does not claim its turn's hook line.
+    let mut steer_only = Transcript::default();
+    add_turn_run(&mut steer_only, "r1", "t1", &["gate"]);
+    steer_only.add(&steer);
+    assert_eq!(shown(&steer_only), ["r1-gate", "s1"]);
+    assert!(hook_names(&steer_only, "s1").is_empty());
+}
+
+#[test]
+fn prompt_cache_rev_updates_when_pre_agent_hooks_move() {
+    // Merged-queue head echo: hooks initially under q2 move to q1 when q1 settles with turn t1.
+    let mut transcript = Transcript::default();
+    add_prompt(&mut transcript, "q1", true);
+    add_prompt(&mut transcript, "q2", true);
+    add_turn_run(&mut transcript, "r1", "t1", &["gate"]);
+    assert!(hook_names(&transcript, "q1").is_empty());
+    assert_eq!(hook_names(&transcript, "q2"), ["gate"]);
+    let q1_before = transcript.entry_by_id("q1").unwrap().rev;
+    let q2_before = transcript.entry_by_id("q2").unwrap().rev;
+
+    add_turn_prompt(&mut transcript, "q1", "t1");
+    assert_eq!(hook_names(&transcript, "q1"), ["gate"]);
+    assert!(hook_names(&transcript, "q2").is_empty());
+    let q1_after = transcript.entry_by_id("q1").unwrap().rev;
+    assert_ne!(q1_after, q1_before);
+    assert_ne!(transcript.entry_by_id("q2").unwrap().rev, q2_before);
+    assert_eq!(transcript.entry_by_id("q1").unwrap().rev, q1_after);
 }

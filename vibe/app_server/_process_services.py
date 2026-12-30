@@ -19,6 +19,7 @@ from typing import Literal
 from vibe.app_server import _left_turns
 from vibe.app_server._background_worker import BackgroundWorker
 from vibe.app_server._config_changes import ConfigChanges
+from vibe.app_server._event_loop_health import LoopHealth
 from vibe.app_server._experiments_service import ExperimentsService
 from vibe.app_server._http_pool import SharedHttpTransportPool
 from vibe.app_server._keep_awake import KeepAwake
@@ -161,6 +162,7 @@ class ProcessServices:
         default_factory=ReleasedSessionCollector
     )
     otel: ProcessOtel = field(default_factory=ProcessOtel)
+    loop_health: LoopHealth = field(default_factory=LoopHealth)
 
     def invalidate_account(
         self, principal: str | None, *, account: AccountKey | None = None
@@ -197,6 +199,10 @@ class ProcessServices:
             self.target_runtimes._http_pool = self.http_pool
         if self.target_runtimes._otel is None:
             self.target_runtimes._otel = self.otel
+        if self.loop_health.open_sessions is None:
+            self.loop_health.open_sessions = self.open_sessions
+        if self.loop_health.otel is None:
+            self.loop_health.otel = self.otel
         self.session_states.record_settled_to(
             self.settled_callbacks, self.session_hosts
         )
@@ -277,6 +283,7 @@ class ProcessServices:
         )
 
     async def close(self) -> None:
+        self.loop_health.close()
         self.released_session_gc.close()
         # Off the loop: stopping the request waits for its process to exit.
         await asyncio.to_thread(self.keep_awake.close)

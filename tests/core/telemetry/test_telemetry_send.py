@@ -516,7 +516,9 @@ class TestTelemetryClient:
             assert nested not in snapshot
 
     def test_config_snapshot_stays_json_and_skips_retired_settings(self) -> None:
-        config = build_test_vibe_config(api_timeout=float("inf"))
+        config = build_test_vibe_config().model_copy(
+            update={"api_timeout": float("inf")}
+        )
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)

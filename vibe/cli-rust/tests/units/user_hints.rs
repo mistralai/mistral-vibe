@@ -15,6 +15,7 @@ fn full_context() -> TipContext {
         file_autocomplete: true,
         images_supported: true,
         pr_monitoring: true,
+        sandbox_available: true,
         voice_enabled: false,
         collapse_turn_details: false,
         vim_keybindings: false,
@@ -48,6 +49,7 @@ fn catalog_gates_respect_runtime_context() {
         file_autocomplete: false,
         images_supported: false,
         pr_monitoring: false,
+        sandbox_available: false,
         voice_enabled: true,
         collapse_turn_details: true,
         vim_keybindings: true,
@@ -55,6 +57,7 @@ fn catalog_gates_respect_runtime_context() {
     };
     let gates = [
         "`/pr`",
+        "`/sandbox`",
         "`/voice`",
         catalog::PASTE_IMAGE_TIP,
         "`@`",
@@ -164,7 +167,7 @@ fn plain(line: &ratatui::text::Line) -> String {
 }
 
 #[test]
-fn tip_uses_bold_without_accent_color() {
+fn tip_uses_the_muted_style_with_bold_emphasis() {
     let tip = "Start with `!` to run a shell command (e.g. `!git status`).";
     let lines = tip_lines(tip, 80).expect("fits");
     let line = &lines[0].0;
@@ -172,11 +175,8 @@ fn tip_uses_bold_without_accent_color() {
         plain(line),
         "? Tip: Start with ! to run a shell command (e.g. !git status)."
     );
-    let muted = line.style;
-    assert!(muted
-        .fg
-        .is_some_and(|fg| fg != ratatui::style::Color::Reset));
-    assert!(!muted.add_modifier.contains(Modifier::DIM));
+    let muted = vibe_rs::ui::theme::muted_style();
+    assert_eq!(line.style, muted);
     let bold = muted.add_modifier(Modifier::BOLD);
     assert_eq!(line.spans.first().unwrap().style, bold);
     assert!(line

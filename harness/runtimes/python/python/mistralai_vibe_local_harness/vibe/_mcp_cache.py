@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 from typing import Self
+from weakref import WeakValueDictionary
 
 from pydantic import (
     BaseModel,
@@ -123,6 +124,12 @@ class _CacheRecord(_StrictModel):
         })
 
 
+# Runtimes sharing a cache directory also share its read/modify/write lock:
+# a late write or touch must not replace a newer listing in another runtime.
+_ROOT_LOCKS: WeakValueDictionary[Path, threading.RLock] = WeakValueDictionary()
+_ROOT_LOCKS_GUARD = threading.Lock()
+
+
 class MCPDescriptorCache:
     """Descriptor records under ``root``, in one folder per format version.
 
@@ -137,7 +144,8 @@ class MCPDescriptorCache:
         self._base = root
         self._root = root / f"v{MCP_DESCRIPTOR_CACHE_FORMAT_VERSION}"
         self._policy = policy
-        self._lock = threading.RLock()
+        with _ROOT_LOCKS_GUARD:
+            self._lock = _ROOT_LOCKS.setdefault(self._root, threading.RLock())
 
     async def read(
         self,
@@ -155,16 +163,18 @@ class MCPDescriptorCache:
         source_name: str,
         descriptors: tuple[MCPRemoteToolDescriptor, ...],
         now: datetime | None = None,
+        started: datetime | None = None,
     ) -> bool:
         return await asyncio.to_thread(
             self._write_sync,
             MCPDescriptorCacheRecordV1(
                 key=key,
                 source_name=source_name,
-                discovered_at=now or _utc_now(),
+                discovered_at=started or now or _utc_now(),
                 last_used_at=now or _utc_now(),
                 descriptors=descriptors,
             ),
+            started is not None,
         )
 
     async def invalidate(self, key: MCPDescriptorCacheKey) -> None:
@@ -217,12 +227,15 @@ class MCPDescriptorCache:
             self._best_effort_replace(path, _encode_record(touched))
             return touched
 
-    def _write_sync(self, record: MCPDescriptorCacheRecordV1) -> bool:  # noqa: PLR0911 - one return per rejection reason
-        if self._policy.ttl_s == 0:
-            return False
-        if len(record.descriptors) > self._policy.max_tools_per_record:
-            return False
-        if not _is_aware(record.discovered_at) or not _is_aware(record.last_used_at):
+    def _write_sync(
+        self, record: MCPDescriptorCacheRecordV1, only_if_newer: bool
+    ) -> bool:
+        if (
+            self._policy.ttl_s == 0
+            or len(record.descriptors) > self._policy.max_tools_per_record
+            or not _is_aware(record.discovered_at)
+            or not _is_aware(record.last_used_at)
+        ):
             return False
         try:
             payload = _encode_record(record)
@@ -233,11 +246,25 @@ class MCPDescriptorCache:
         with self._lock:
             try:
                 self._ensure_root()
-                self._replace(self._path(record.key), payload)
+                path = self._path(record.key)
+                if only_if_newer and self._has_newer_listing(path, record):
+                    return False
+                self._replace(path, payload)
                 self._evict()
             except OSError:
                 return False
         return True
+
+    def _has_newer_listing(
+        self, path: Path, record: MCPDescriptorCacheRecordV1
+    ) -> bool:
+        try:
+            if path.stat().st_size > self._policy.max_record_bytes:
+                return False
+            previous = _parse_record(path.read_bytes())
+            return record.discovered_at < previous.discovered_at <= _utc_now()
+        except (OSError, ValidationError, ValueError, TypeError):
+            return False
 
     def _invalidate_sync(self, key: MCPDescriptorCacheKey) -> None:
         with self._lock:

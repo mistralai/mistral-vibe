@@ -21,9 +21,44 @@ pub(crate) fn locked_and_keyring_disabled() -> std::sync::MutexGuard<'static, ()
     guard
 }
 
+/// Restore each var's prior value on drop: a blind `remove_var` leaks into later tests.
+pub(crate) struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvRestore {
+    /// Capture current values; call after the guard so the isolated home is what gets restored.
+    pub(crate) fn new(vars: &[&'static str]) -> Self {
+        Self(
+            vars.iter()
+                .map(|var| (*var, std::env::var_os(var)))
+                .collect(),
+        )
+    }
+
+    /// Capture prior values, then remove each var; Drop restores them.
+    pub(crate) fn cleared(vars: &[&'static str]) -> Self {
+        let restore = Self::new(vars);
+        for var in vars {
+            std::env::remove_var(var);
+        }
+        restore
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (var, prior) in &self.0 {
+            match prior {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
+}
+
 #[test]
 fn an_absent_key_reads_negative() {
     let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&["MISTRAL_API_KEY"]);
     std::env::remove_var("MISTRAL_API_KEY");
     assert!(!default_key_present());
 }
@@ -31,36 +66,44 @@ fn an_absent_key_reads_negative() {
 #[test]
 fn an_empty_key_reads_absent() {
     let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&["MISTRAL_API_KEY"]);
     // The dotenv load treats an empty shell value as unset, and so does the
     // probe: only a non-empty value may skip the pre-session check.
     std::env::set_var("MISTRAL_API_KEY", "");
     assert!(!default_key_present());
-    std::env::remove_var("MISTRAL_API_KEY");
 }
 
 #[test]
 fn a_set_key_reads_positive() {
     let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&["MISTRAL_API_KEY"]);
     std::env::set_var("MISTRAL_API_KEY", "sk-mock-key");
     assert!(default_key_present());
-    std::env::remove_var("MISTRAL_API_KEY");
 }
 
 #[test]
 fn vibe_active_model_reads_positive_optimistically() {
     let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&["MISTRAL_API_KEY", "VIBE_ACTIVE_MODEL"]);
     std::env::remove_var("MISTRAL_API_KEY");
     // When VIBE_ACTIVE_MODEL is set (e.g. "local"), the active provider may
     // not need a key. The probe is optimistic: draw first, let the
     // handshake's typed MissingApiKey verdict be the backstop.
     std::env::set_var("VIBE_ACTIVE_MODEL", "local");
     assert!(default_key_present());
-    std::env::remove_var("VIBE_ACTIVE_MODEL");
 }
 
 #[test]
 fn stored_oidc_session_files_read_positive_and_respect_token_store() {
     let _guard = locked_and_keyring_disabled();
+    let _restore = EnvRestore::new(&[
+        "MISTRAL_API_KEY",
+        "VIBE_HOME",
+        "VIBE_TOKEN_STORE",
+        "SSH_CONNECTION",
+        "SSH_TTY",
+        "SSH_CLIENT",
+    ]);
     std::env::remove_var("MISTRAL_API_KEY");
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("VIBE_HOME", home.path());

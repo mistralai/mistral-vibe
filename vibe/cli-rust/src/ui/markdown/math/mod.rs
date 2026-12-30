@@ -1,6 +1,6 @@
 //! TeX math to Unicode text, found outside code, links and HTML; modified port of openai/codex@d62166e0c, see NOTICE.
 
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use super::spans::Spans;
 use render::MathMode;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -33,7 +33,11 @@ pub(super) struct MathMarkdown<'a> {
 }
 
 impl<'a> MathMarkdown<'a> {
-    pub(super) fn new(input: &'a str, options: Options, width: Option<usize>) -> Self {
+    pub(super) fn new<'s>(
+        input: &'a str,
+        width: Option<usize>,
+        spans: impl FnOnce() -> &'s Spans,
+    ) -> Self {
         let mut result = Self {
             markdown: Cow::Borrowed(input),
             replacements: Vec::new(),
@@ -44,36 +48,10 @@ impl<'a> MathMarkdown<'a> {
         if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {
             return result;
         }
-        let parser = Parser::new_ext(input, options);
-        let mut protected: Vec<_> = parser
-            .reference_definitions()
-            .iter()
-            .map(|(_, def)| def.span.clone())
-            .collect();
-        let mut containers = Vec::new();
-        let mut quotes = Vec::new();
-        protected.extend(parser.into_offset_iter().filter_map(|(event, range)| {
-            if matches!(event, Event::Start(Tag::List(_) | Tag::BlockQuote)) {
-                containers.push(range.clone());
-            }
-            if matches!(event, Event::Start(Tag::BlockQuote)) {
-                quotes.push(range.clone());
-            }
-            matches!(
-                event,
-                Event::Code(_)
-                    | Event::Html(_)
-                    | Event::InlineHtml(_)
-                    | Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. })
-            )
-            .then_some(range)
-        }));
-        protected.sort_unstable_by_key(|range| range.start);
-        let mut protected = protected.iter().peekable();
-        containers.sort_unstable_by_key(|range| range.start);
-        let mut containers = containers.into_iter().peekable();
-        quotes.sort_unstable_by_key(|range| range.start);
-        let mut quotes = quotes.into_iter().peekable();
+        let spans = spans();
+        let mut protected = spans.verbatim.iter().peekable();
+        let mut containers = spans.containers.iter().peekable();
+        let mut quotes = spans.quotes.iter().peekable();
         // A blank line ends the Markdown block, so no formula spans one.
         let blank_lines = blank_line_starts(input);
         // Per closer, a stretch known to hold none, so later openers search only past it.

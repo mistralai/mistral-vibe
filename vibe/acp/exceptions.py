@@ -8,6 +8,7 @@ and ACP error handling (https://agentclientprotocol.com/protocol/overview#error-
   -32601            Method not found (JSON-RPC standard)
   -32602            Invalid params (JSON-RPC standard)
   -32603            Internal error (JSON-RPC standard)
+  -32002            Resource not found (ACP), such as an unknown session
   -32000 to -32099  Server errors (JSON-RPC implementation-defined)
   -31xxx            Application errors (Vibe-specific, outside reserved range)
 
@@ -50,6 +51,7 @@ UNAUTHENTICATED = -32000
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+RESOURCE_NOT_FOUND = -32002
 
 # Vibe application codes (outside JSON-RPC reserved range)
 RATE_LIMITED = -31001
@@ -70,8 +72,10 @@ VIBE_HOME_ACCESS_DENIED = -31014
 MODEL_REQUIRES_UPGRADE_REASON = "model_requires_upgrade"
 # The app server's `harnessCode` for a Vibe home its account cannot open.
 VIBE_HOME_ACCESS_DENIED_REASON = "vibe_home_access_denied"
-# The harness's `reason` when the provider still refuses after compaction.
-AFTER_COMPACTION_REASON = "after_compaction"
+# The harness's `reason`s when compacting cannot fix a refusal as too long: the
+# provider still refused after compaction, or refused even the smallest
+# compaction request.
+COMPACTION_REFUSAL_REASONS = frozenset({"after_compaction", "minimal_summary_request"})
 
 
 class VibeRequestError(RequestError):
@@ -84,16 +88,19 @@ class VibeRequestError(RequestError):
 class UnauthenticatedError(VibeRequestError):
     code = UNAUTHENTICATED
 
-    def __init__(self, detail: str) -> None:
+    def __init__(self, detail: str, *, provider: str | None = None) -> None:
         super().__init__(message=detail)
+        self.provider = provider or None
 
     @classmethod
     def for_provider(
         cls, provider_name: str, *, oidc: bool = False
     ) -> UnauthenticatedError:
         if oidc:
-            return cls("Sign in to Mistral to continue.")
-        return cls(f"Missing API key for {provider_name} provider.")
+            return cls("Sign in to Mistral to continue.", provider=provider_name)
+        return cls(
+            f"Missing API key for {provider_name} provider.", provider=provider_name
+        )
 
 
 class NotImplementedMethodError(VibeRequestError):
@@ -113,22 +120,26 @@ class InvalidRequestError(VibeRequestError):
 
 
 class SessionNotFoundError(VibeRequestError):
-    code = INVALID_PARAMS
+    code = RESOURCE_NOT_FOUND
 
     def __init__(self, session_id: str) -> None:
         super().__init__(
-            message=f"Session not found: {session_id}", data={"session_id": session_id}
+            message=f"Session not found: {session_id}", data={"sessionId": session_id}
         )
 
 
 class SessionOpenElsewhereError(VibeRequestError):
     code = SESSION_OPEN_ELSEWHERE
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, process_id: int | None = None) -> None:
+        holder = "" if process_id is None else f" (pid {process_id})"
+        data: dict[str, Any] = {"session_id": session_id}
+        if process_id is not None:
+            data["process_id"] = process_id
         super().__init__(
-            message="This session is open in another Vibe window. "
-            "Close it there, then try again.",
-            data={"session_id": session_id},
+            message=f"This session is open in another Vibe process{holder}. "
+            "Close it there, or end that process, then try again.",
+            data=data,
         )
 
 
@@ -147,6 +158,12 @@ def is_session_busy(error: ProtocolError) -> bool:
         and isinstance(error.data, dict)
         and error.data.get("harnessCode") == "session_busy"
     )
+
+
+def session_holder_pid(error: ProtocolError) -> int | None:
+    details = error.data.get("details") if isinstance(error.data, dict) else None
+    pid = details.get("process_id") if isinstance(details, dict) else None
+    return pid if type(pid) is int and pid > 0 else None
 
 
 _OSERROR_PREFIX = re.compile(r"\[(Errno|WinError) (\d+)\]")
@@ -179,10 +196,11 @@ def is_disk_read_only(error: ProtocolError | PublicError) -> bool:
     return _has_oserror_code(error, _READ_ONLY_DISK_CODES)
 
 
-# The app server's PromptPreparationError messages: the user's prompt is refused.
+# The user's prompt is refused: the app server's PromptPreparationError messages
+# and the harness's animated-GIF attachment check.
 _PROMPT_INPUT_REFUSAL = re.compile(
     r"Too many file mentions: |Too many image attachments \(|"
-    r"Failed to attach (file|image) "
+    r"Failed to attach (file|image) |animated GIFs are not supported by the model;"
 )
 
 
@@ -256,12 +274,11 @@ class ContextTooLongError(VibeRequestError):
         model: str | None = None,
         *,
         after_compaction: str | None = None,
+        reason: str | None = None,
     ) -> None:
         if after_compaction is not None:
-            # Compaction already ran, so the /compact advice would not help.
-            super().__init__(
-                message=after_compaction, data={"reason": AFTER_COMPACTION_REASON}
-            )
+            # Compacting could not help, so the /compact advice would not either.
+            super().__init__(message=after_compaction, data={"reason": reason})
             return
         target = f" for {provider} (model: {model})" if provider and model else ""
         super().__init__(
@@ -467,6 +484,11 @@ def is_aborted_model_stream(error: PublicError) -> bool:
     )
 
 
+def is_stalled_model_stream(error: PublicError) -> bool:
+    # The local runtime's stream guard stopped a model call that went silent.
+    return _backend_exception_type(error) == "StreamStalledError"
+
+
 def _is_forbidden_turn_error(details: dict[str, Any]) -> bool:
     # HTTP 403 refuses the account or request (model tier, org restriction,
     # key scope), not the sign-in itself: prompting sign-in again cannot fix it.
@@ -528,7 +550,7 @@ def from_public_error(
     provider = details.get("provider")
     model = details.get("model")
     reason = details.get("reason")
-    provider_name = provider if isinstance(provider, str) else None
+    provider_name = provider if isinstance(provider, str) and provider else None
     model_name = model if isinstance(model, str) else None
     match error.code:
         case _ if is_usage_limit(error):
@@ -538,12 +560,16 @@ def from_public_error(
         case TurnErrorCode.RATE_LIMIT:
             mapped = RateLimitError(provider_name, model_name)
         case TurnErrorCode.CONTEXT_TOO_LONG:
+            refusal = (
+                reason
+                if isinstance(reason, str) and reason in COMPACTION_REFUSAL_REASONS
+                else None
+            )
             mapped = ContextTooLongError(
                 provider_name,
                 model_name,
-                after_compaction=error.message
-                if reason == AFTER_COMPACTION_REASON
-                else None,
+                after_compaction=error.message if refusal else None,
+                reason=refusal,
             )
         case TurnErrorCode.RESPONSE_TOO_LONG:
             mapped = ConversationLimitError(error.message)
@@ -573,7 +599,7 @@ def from_public_error(
         case TurnErrorCode.INVALID_API_KEY if _is_forbidden_turn_error(details):
             mapped = ConfigurationError(error.message)
         case TurnErrorCode.INVALID_API_KEY | TurnErrorCode.SIGN_IN_EXPIRED:
-            mapped = UnauthenticatedError(error.message)
+            mapped = UnauthenticatedError(error.message, provider=provider_name)
         case TurnErrorCode.CREDENTIAL_UNAVAILABLE:
             mapped = CredentialUnavailableError(error.message)
         case TurnErrorCode.INVALID_MODEL:
@@ -589,6 +615,10 @@ def from_app_server_error(error: ProtocolError) -> VibeRequestError:
     details = error.data if isinstance(error.data, dict) else {}
     reason = details.get("reason")
     match error.code:
+        case ProtocolErrorCode.UNAUTHORIZED:
+            provider = details.get("provider")
+            provider_name = provider if isinstance(provider, str) and provider else None
+            return UnauthenticatedError(error.message, provider=provider_name)
         case ProtocolErrorCode.COMPACTION_FAILED if isinstance(reason, str):
             return CompactionError(reason, error.message)
         case ProtocolErrorCode.FORBIDDEN if reason == MODEL_REQUIRES_UPGRADE_REASON:

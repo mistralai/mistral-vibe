@@ -61,13 +61,15 @@ fn row_width_follows_the_narrator_state() {
         "a picker takes Esc, Ctrl+C still stops"
     );
     app.theme_picker.open = false;
-    app.session.shell_operation_id = Some("op".into());
+    app.session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
     assert_eq!(
         width(&app),
         "▂▅▇ speaking Ctrl+C to stop".chars().count() as u16,
         "Esc interrupts the shell command first"
     );
-    app.session.shell_operation_id = None;
+    app.session.shell_operations.clear();
     app.session.status = Status::Generating {
         since: vibe_rs::clock::now(),
     };

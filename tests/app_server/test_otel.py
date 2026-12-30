@@ -380,10 +380,10 @@ async def test_configured_stays_false_while_configure_in_flight(
     orig_create = _otel._create_observability
     spans = InMemorySpanExporter()
 
-    def gated_create(cfg, target, _exporter):
+    def gated_create(cfg, target, _exporter, reader):
         entered.set()
         assert release.wait(timeout=5.0)
-        return orig_create(cfg, target, spans)
+        return orig_create(cfg, target, spans, reader)
 
     monkeypatch.setattr(_otel, "_create_observability", gated_create)
     enabled_owner = _PO()

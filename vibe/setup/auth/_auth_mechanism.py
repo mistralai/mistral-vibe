@@ -32,6 +32,7 @@ _MISTRAL_API_KEY_ENV = "MISTRAL_API_KEY"
 # leaves to a thread (``KeyringReads``): not the key's, which it never reads.
 _MISTRAL_API_KEY_PROBE = f"probe:{_MISTRAL_API_KEY_ENV}"
 AUTH_MECHANISM_ENV_VAR = "VIBE_AUTH_MECHANISM"
+_CUSTOM_CONSOLE_URL_ENV_VAR = "VIBE_CUSTOM_CONSOLE_URL"
 _CI_ENV_VARS: tuple[str, ...] = (
     "CI",
     "GITHUB_ACTIONS",
@@ -450,6 +451,30 @@ def _resolve_configured_cli_auth_mechanism(
     )
 
 
+def _has_pinned_console_url(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether ``VIBE_CUSTOM_CONSOLE_URL`` pins a valid custom/on-prem console.
+
+    Lazy-imports ``onboarding_context`` only when the env var is non-empty so
+    the fast startup import path never loads it in normal SaaS runs.
+    """
+    env = session_variables() if environ is None else environ
+    raw = env.get(_CUSTOM_CONSOLE_URL_ENV_VAR)
+    if raw is None:
+        raw = next(
+            (
+                value
+                for name, value in env.items()
+                if name.upper() == _CUSTOM_CONSOLE_URL_ENV_VAR
+            ),
+            None,
+        )
+    if not raw or not raw.strip():
+        return False
+    from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
+
+    return pinned_console_url_from_env(environ=env) is not None
+
+
 def resolve_cli_auth_mechanism(
     path: Path | None = None,
     *,
@@ -459,7 +484,8 @@ def resolve_cli_auth_mechanism(
     """The CLI's effective Mistral auth mechanism and how it was decided.
 
     Precedence:
-    1. Explicit ``VIBE_AUTH_MECHANISM=api_key`` forces ``api_key`` ephemerally
+    1. Explicit ``VIBE_AUTH_MECHANISM=api_key`` or an admin-pinned custom
+       console (``VIBE_CUSTOM_CONSOLE_URL``) forces ``api_key`` ephemerally
        without modifying ``auth_mechanism.json`` (``source="explicit"``).
     2. An explicit process/editor ``MISTRAL_API_KEY`` environment variable
        (excluding values Vibe injected from ``$VIBE_HOME/.env`` or the OS
@@ -475,7 +501,9 @@ def resolve_cli_auth_mechanism(
        (``OIDC`` when an OIDC client registration exists, else ``API_KEY``;
        ``source="default"``).
     """
-    if env_auth_mechanism_override(environ) is AuthMechanism.API_KEY:
+    if env_auth_mechanism_override(
+        environ
+    ) is AuthMechanism.API_KEY or _has_pinned_console_url(environ):
         return ResolvedAuthMechanism(
             mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
         )
@@ -528,10 +556,13 @@ def resolve_post_logout_auth_mechanism(
     """The CLI's post-logout default mechanism, without re-probing cleared stores.
 
     Sign-out has already removed persisted credentials and ``auth_mechanism.json``,
-    so the effective mechanism depends only on ``VIBE_AUTH_MECHANISM``, any
-    remaining shell ``MISTRAL_API_KEY``, and whether CLI OIDC is configured.
+    so the effective mechanism depends only on ``VIBE_AUTH_MECHANISM``,
+    ``VIBE_CUSTOM_CONSOLE_URL``, any remaining shell ``MISTRAL_API_KEY``, and
+    whether CLI OIDC is configured.
     """
-    if env_auth_mechanism_override(environ) is AuthMechanism.API_KEY:
+    if env_auth_mechanism_override(
+        environ
+    ) is AuthMechanism.API_KEY or _has_pinned_console_url(environ):
         return ResolvedAuthMechanism(
             mechanism=AuthMechanism.API_KEY, source=AuthMechanismSource.EXPLICIT
         )

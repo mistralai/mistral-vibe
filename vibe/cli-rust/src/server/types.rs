@@ -158,6 +158,10 @@ pub mod method {
     pub const LOOPS_UPDATE: &str = "loops/update";
     /// Make a loop due now, keeping its schedule.
     pub const LOOPS_RUN: &str = "loops/run";
+    /// Stop a loop from running until resumed.
+    pub const LOOPS_PAUSE: &str = "loops/pause";
+    /// Schedule a paused loop's next run from now.
+    pub const LOOPS_RESUME: &str = "loops/resume";
     /// Delete one scheduled loop.
     pub const LOOPS_DELETE: &str = "loops/delete";
     pub const MCP_ADD: &str = "mcp_catalog/add";
@@ -236,6 +240,8 @@ pub mod server_method {
 /// Server -> client notification methods this client reduces.
 pub mod notification {
     pub const SERVER_DISCONNECTED: &str = "__server_disconnected";
+    /// The shared server stops: the end of stream that follows is its stop, not a crash.
+    pub const SERVER_CLOSING: &str = "server/closing";
     /// The shared server dropped notifications to this connection and caught up: read again.
     pub const CONNECTION_RESYNC: &str = "connection/resync";
     /// Client-synthesized: a `callback/result` denial was rejected by the server
@@ -800,6 +806,9 @@ pub struct ScheduledLoop {
     pub cron: Option<String>,
     /// Unix seconds of the next run.
     pub next_fire_at: f64,
+    /// Never runs until resumed.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// `PublicSessionStatus`: only the turn a running or blocked session is on is read.

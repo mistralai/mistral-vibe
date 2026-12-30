@@ -78,14 +78,24 @@ async def test_initialize_advertises_session_resume(
 
 
 @pytest.mark.asyncio
-async def test_load_session_replays_saved_history(
+async def test_resume_after_load_does_not_replay_saved_history_twice(
     saved_session: str, agent_and_client: tuple[VibeAcpAgent, FakeClient]
 ) -> None:
     agent, client = agent_and_client
+    cwd = str(Path.cwd())
 
-    await agent.load_session(cwd=str(Path.cwd()), session_id=saved_session)
+    loaded = await agent.load_session(cwd=cwd, session_id=saved_session)
 
+    assert loaded is not None
     assert _history_updates(client)
+    assert {n.session_id for n in client._session_updates} == {saved_session}
+    client._session_updates.clear()
+
+    resumed = await agent.resume_session(session_id=saved_session, cwd=cwd)
+
+    assert _history_updates(client) == []
+    assert resumed.modes == loaded.modes
+    assert resumed.config_options == loaded.config_options
 
 
 @pytest.mark.asyncio

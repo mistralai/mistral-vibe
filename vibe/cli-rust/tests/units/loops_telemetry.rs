@@ -91,9 +91,18 @@ fn a_typed_edit_compares_its_schedule_with_the_loop() {
 }
 
 #[test]
-fn run_and_delete_carry_only_the_action() {
+fn run_pause_resume_and_delete_carry_only_the_action() {
     let (app, _rx) = with_loops(json!([watch()]));
     let params = json!({"sessionId": "session", "loopId": "a"});
+    for (method, action) in [
+        (method::LOOPS_PAUSE, "pause"),
+        (method::LOOPS_RESUME, "resume"),
+    ] {
+        assert_eq!(
+            properties(&app, method, params.clone()),
+            json!({"source": "interface", "action": action})
+        );
+    }
     assert_eq!(
         properties(&app, method::LOOPS_RUN, params.clone()),
         json!({"source": "interface", "action": "run"})

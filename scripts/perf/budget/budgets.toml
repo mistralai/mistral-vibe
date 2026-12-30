@@ -56,6 +56,7 @@ globs = [
   "open_dir:*/generations",
   "open_dir:*/generations/*",
   "listdir:*/generations",
+  "listdir:*/generations/*",
   "replace:*/generations/*",
   "remove:*/generations/*",
   "open_write:*/chunks/*",
@@ -211,6 +212,7 @@ globs = [
 "open_dir:home:logs/session/plugins/blobs/{id}" = 8
 "open_dir:home:logs/session/plugins/manifests/{id}" = 1
 "open_read:home:AGENTS.md" = 8
+"open_read:home:local_projects.toml" = 4
 "open_read:home:logs/session/plugins/manifests/{id}/{id}" = 1
 "open_read:home:logs/session/plugins/packages/{id}/{id}/ai.mistral.vibe/icon.json" = 1
 "open_read:home:logs/session/plugins/packages/{id}/{id}/plugin.json" = 6
@@ -319,7 +321,7 @@ globs = [
 "bytes_replaced:home:logs/session/unified/{id}/meta.json" = 6926
 "bytes_replaced:home:logs/session/unified/{id}/open_options.json" = 795
 "bytes_replaced:home:logs/session/unified/{id}/target/recovery-attempts.json" = 98
-"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 2264216
+"bytes_replaced:home:logs/session/unified/{id}/target/session.json" = 3407319
 "bytes_replaced:home:logs/session/unified/{id}/target/session.record.json" = 1306703
 "bytes_replaced:home:logs/session/unified/{id}/target/session.summary.json" = 1421
 "client:notification_bytes" = 202964
@@ -571,6 +573,7 @@ globs = [
 "listdir:home:logs/session/unified/child-{id}/generations" = 15
 "listdir:home:logs/session/unified/child-{id}/journal" = 8
 "listdir:home:logs/session/unified/{id}/generations" = 52
+"listdir:home:logs/session/unified/{id}/generations/.staging-{id}" = 2
 "listdir:home:logs/session/unified/{id}/journal" = 28
 "open_dir:home:logs/session/unified/child-{id}" = 8
 "open_dir:home:logs/session/unified/child-{id}/chunks" = 8
@@ -584,13 +587,13 @@ globs = [
 "open_dir:home:logs/session/unified/{id}/generations/.staging-{id}" = 28
 "open_dir:home:logs/session/unified/{id}/generations/{id}" = 18
 "open_dir:home:logs/session/unified/{id}/journal" = 28
-"open_read:home:config.toml" = 55
-"open_read:home:logs/session/unified/child-{id}/CURRENT" = 19
+"open_read:home:config.toml" = 59
+"open_read:home:logs/session/unified/child-{id}/CURRENT" = 24
 "open_read:home:logs/session/unified/child-{id}/generations/{id}/checkpoint.json" = 11
 "open_read:home:logs/session/unified/child-{id}/generations/{id}/manifest.json" = 11
 "open_read:home:logs/session/unified/child-{id}/generations/{id}/projection-state.json" = 11
 "open_read:home:logs/session/unified/child-{id}/generations/{id}/runtime-state.json" = 11
-"open_read:home:logs/session/unified/{id}/CURRENT" = 100
+"open_read:home:logs/session/unified/{id}/CURRENT" = 130
 "open_read:home:logs/session/unified/{id}/generations/{id}/checkpoint.json" = 38
 "open_read:home:logs/session/unified/{id}/generations/{id}/manifest.json" = 48
 "open_read:home:logs/session/unified/{id}/generations/{id}/projection-state.json" = 47
@@ -614,6 +617,7 @@ globs = [
 "outside:bytes_written" = 1812848
 "remove:home:logs/session/unified/child-{id}/generations/{id}" = 4
 "remove:home:logs/session/unified/child-{id}/journal/{id}.jsonl" = 4
+"remove:home:logs/session/unified/{id}/generations/.staging-{id}" = 2
 "remove:home:logs/session/unified/{id}/generations/{id}" = 18
 "remove:home:logs/session/unified/{id}/journal/{id}.jsonl" = 17
 "replace:home:logs/session/unified/child-{id}/CURRENT" = 8
@@ -733,6 +737,7 @@ globs = [
 "open_dir:home:logs/session/plugins/blobs/{id}" = 8
 "open_dir:home:logs/session/plugins/manifests/{id}" = 1
 "open_read:home:AGENTS.md" = 8
+"open_read:home:local_projects.toml" = 4
 "open_read:home:logs/session/plugins/blobs/{id}/{id}" = 2
 "open_read:home:logs/session/plugins/data/child-{id}/.install-keys.json" = 2
 "open_read:home:logs/session/plugins/data/child-{id}/.library-account" = 2
@@ -814,6 +819,7 @@ globs = [
 [runtimes.local.phases.listings.limits]
 "listdir:home:logs/session" = 5
 "open_read:home:local_projects.toml" = 16
+"open_read:home:logs/session/unified/{id}/listing-summary.json" = 2
 "open_read:home:logs/session/unified/{id}/meta.json" = 4
 "outside:open_fds" = 35
 
@@ -822,8 +828,15 @@ globs = [
 "client:notification_bytes" = 1404
 "client:notifications:session/updated" = 4
 "fsync:home:logs/session/unified/{id}/{tmp}" = 8
+"local:store_read_bytes:tail" = 131129
+"local:store_read:tail:session/read" = 2
 "open_read:home:local_projects.toml" = 17
+"open_read:home:logs/session/unified/{id}/chunks/{id}.json" = 2
+"open_read:home:logs/session/unified/{id}/chunks/{id}.json.gz" = 2
+"open_read:home:logs/session/unified/{id}/journal/{id}.jsonl" = 2
 "open_read:home:logs/session/unified/{id}/meta.json" = 83
+"open_write:home:logs/session/active/.registry" = 5
+"open_write:home:logs/session/active/{id}.lock" = 5
 "open_write:home:logs/session/unified/.vibe-meta-{id}.lock" = 8
 "open_write:home:logs/session/unified/{id}/{tmp}" = 8
 "outside:open_fds" = 35

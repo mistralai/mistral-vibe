@@ -34,6 +34,16 @@ from mistralai.vibe.harness.app_server.session import (
     local_store,
     procedures as target_procedures,
 )
+
+try:
+    from mistralai.vibe.harness.app_server.session import (
+        AgentHarnessState as TargetAgentConfig,
+    )
+except ImportError:  # mistralai-vibe-harness < 0.2.0
+    from mistralai.vibe.harness.app_server.session import (  # type: ignore[no-redef]
+        AgentConfig as TargetAgentConfig,
+    )
+from mistralai.vibe.harness.app_server.session.local import LocalManagerAttachment
 from mistralai.vibe.harness.app_server.session.models import PageRequest
 from mistralai.vibe.harness.app_server.session.transport import (
     SessionConfigRejectedError,
@@ -579,6 +589,22 @@ def _last_turn(route: respx.Route) -> tuple[str, str]:
     )
     out = "\n".join(str(m["content"]) for m in msgs[i0:] if m.get("role") == "tool")
     return str(msgs[i0]["content"]), out
+
+
+def _user_message_with(route: respx.Route, text: str) -> str:
+    """The user message holding ``text`` in the last model request, or "" if none does.
+
+    A subagent's result can reach the parent during a Turn, after the user's message.
+    """
+    msgs = json.loads(route.calls[-1].request.content.decode())["messages"]
+    return next(
+        (
+            str(m["content"])
+            for m in reversed(msgs)
+            if m.get("role") == "user" and text in str(m.get("content", ""))
+        ),
+        "",
+    )
 
 
 def _rd_turns(
@@ -3727,7 +3753,6 @@ async def _gate_asking_on_resume(
     )
     from vibe.app_server._approval_prompts import ApprovalPrompts
     from vibe.app_server._earlier_inputs import EarlierInputs
-    from vibe.app_server._unified_history_projection import approval_call_display
     from vibe.app_server.approvals._tools import GatedTool, ToolGate
     from vibe.app_server.approvals.gate import RuleAnswer
     from vibe.app_server.models import (
@@ -3736,6 +3761,7 @@ async def _gate_asking_on_resume(
         OpenCallbackState,
         PublicEntryGenerationStatus,
     )
+    from vibe.utils.tool_presentation import EffectCallDisplay
 
     api_callback = ApiApprovalCallback(
         id="cb-resumed",
@@ -3758,7 +3784,14 @@ async def _gate_asking_on_resume(
             effect=GenericEffectDetail(
                 tool_name="bash",
                 input={"command": "echo hi"},
-                display=approval_call_display("bash"),
+                display=EffectCallDisplay(
+                    summary="bash: echo hi",
+                    verb="Running",
+                    message="echo hi",
+                    settled_verb="Ran",
+                    settled_message="echo hi",
+                    status_text="Running command",
+                ),
             ),
             choices=[ApprovalDecisionType.APPROVE, ApprovalDecisionType.DENY],
             reason="held",
@@ -6907,26 +6940,30 @@ async def test_a_shell_command_before_a_close_reaches_the_turn_after_a_reopen(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
-async def test_a_shell_command_while_a_turn_runs_is_a_turn_conflict(
-    vibe_client: AppServerClient, session_id: str, waiting_turn: tuple[str, str]
+async def test_a_shell_command_while_a_turn_runs_is_left_out_of_context(
+    vibe_client: AppServerClient,
+    session_id: str,
+    target_model: respx.Route,
+    waiting_turn: tuple[str, str],
 ) -> None:
     """As on the local runtime: the command runs, but its output reaches no model."""
     # Prepare
-    turn_id, _ = waiting_turn
+    _, callback_id = waiting_turn
 
     # Do
-    error = await refused(
-        vibe_client.request(
-            "session/shellCommand", _shell(session_id, "printf marker-1198")
-        )
+    response = await vibe_client.request(
+        "session/shellCommand", _shell(session_id, "printf marker-1198")
     )
+    await vibe_client.request(
+        "callback/result", _approval(session_id, callback_id, "approve")
+    )
+    await until_idle(vibe_client, session_id)
 
     # Assert
-    assert error.code is ProtocolErrorCode.CONFLICT
-    assert error.data == {
-        "harnessCode": "turn_conflict",
-        "details": {"active_turn_id": turn_id},
-    }
+    assert response["contextInjected"] is False
+    assert target_model.call_count == 2
+    for call in target_model.calls:
+        assert "marker-1198" not in call.request.content.decode()
 
 
 def _rows(read: SessionReadResponse) -> list[str]:
@@ -13796,7 +13833,10 @@ async def test_a_subagent_spawned_before_its_root_moves_provider_keeps_its_key(
         call.request
         for call in target_model.calls
         if not _is_child_call(call.request)
-        and "ask again" in call.request.content.decode()
+        and any(
+            message.get("role") == "user" and "ask again" in str(message.get("content"))
+            for message in json.loads(call.request.content)["messages"]
+        )
     ]
     assert {request.headers["authorization"] for request in root_calls} == {
         "Bearer other-key"
@@ -16212,7 +16252,7 @@ def _hook_notices_and_prompts(
 
 
 @pytest.mark.asyncio
-async def test_a_pre_agent_hook_notice_is_saved_before_its_prompt_and_kept_on_resume(
+async def test_a_pre_agent_hook_notice_is_saved_with_its_prompt_and_kept_on_resume(
     vibe_client: AppServerClient,
     workspace: Path,
     target_model: respx.Route,
@@ -16222,9 +16262,9 @@ async def test_a_pre_agent_hook_notice_is_saved_before_its_prompt_and_kept_on_re
     """*Prepare*: A target Session with a ``pre_agent`` hook that returns a
         ``system_message``.
     *Do*: Run a Turn, then resume the Session in another app server.
-    *Assert*: The hook's notices are in the Turn's history once, before its
-        prompt, as a local Session saves them, before and after the resume,
-        and no client gets them as a ``warning``.
+    *Assert*: The hook's notices are in the Turn's history once, after its
+        prompt, before and after the resume, and no client gets them as a
+        ``warning``.
     """
     # Prepare
     _write_hooks_toml(
@@ -16274,13 +16314,19 @@ async def test_a_pre_agent_hook_notice_is_saved_before_its_prompt_and_kept_on_re
 
     # Assert
     expected = [
+        ("user", "hello"),
         ("hook_run_started", "pre_agent", "", "", "info", "Running hooks"),
         ("hook_completed", "pre_agent", "note", "NOTE", "info", "NOTE"),
         ("hook_run_completed", "pre_agent", "", "", "info", "Hooks completed"),
-        ("user", "hello"),
     ]
     assert _hook_notices_and_prompts(live, turn_id) == expected
     assert _hook_notices_and_prompts(resumed, turn_id) == expected
+    for read in (live, resumed):
+        assert [
+            entry.source
+            for entry in read.state.history or []
+            if isinstance(entry, PublicMessageEntry) and entry.role == "user"
+        ] == ["turn_start"]
     assert not [
         w
         for w in warnings
@@ -16307,7 +16353,7 @@ async def _start_in(client: AppServerClient, workspace: Path) -> str:
 
 
 @pytest.mark.asyncio
-async def test_two_pre_agent_hooks_each_save_their_own_notices_before_the_prompt(
+async def test_two_pre_agent_hooks_each_save_their_own_notices_with_the_prompt(
     vibe_client: AppServerClient,
     workspace: Path,
     target_model: respx.Route,
@@ -16318,7 +16364,7 @@ async def test_two_pre_agent_hooks_each_save_their_own_notices_before_the_prompt
         its own ``system_message``.
     *Do*: Run a Turn, then resume the Session in another app server.
     *Assert*: Each hook's run is saved as its own started, completed and
-        run completed notices, in the hooks' order and before the prompt,
+        run completed notices, in the hooks' order after the prompt,
         before and after the resume.
     """
     # Prepare
@@ -16354,13 +16400,13 @@ async def test_two_pre_agent_hooks_each_save_their_own_notices_before_the_prompt
 
     # Assert
     expected = [
+        ("user", "hello"),
         ("hook_run_started", "pre_agent", "", "", "info", "Running hooks"),
         ("hook_completed", "pre_agent", "pa-one", "ONE", "info", "ONE"),
         ("hook_run_completed", "pre_agent", "", "", "info", "Hooks completed"),
         ("hook_run_started", "pre_agent", "", "", "info", "Running hooks"),
         ("hook_completed", "pre_agent", "pa-two", "TWO", "info", "TWO"),
         ("hook_run_completed", "pre_agent", "", "", "info", "Hooks completed"),
-        ("user", "hello"),
     ]
     assert _hook_notices_and_prompts(live, turn_id) == expected
     assert _hook_notices_and_prompts(resumed, turn_id) == expected
@@ -16603,7 +16649,7 @@ async def test_a_client_hook_notice_is_saved_on_a_target_session(
     """*Prepare*: A client that declares a ``pre_agent`` client hook and answers
         it with a ``systemMessage``.
     *Do*: Start a target Session with that client and run a Turn.
-    *Assert*: The hook's notices are saved in the Turn's history before its
+    *Assert*: The hook's notices are saved in the Turn's history after its
         prompt, and the client gets none of them as a ``warning``.
     """
     # Prepare
@@ -16652,10 +16698,10 @@ async def test_a_client_hook_notice_is_saved_on_a_target_session(
     # Assert
     assert len(invoked) == 1
     assert _hook_notices_and_prompts(read, turn_id) == [
+        ("user", "hello"),
         ("hook_run_started", "pre_agent", "", "", "info", "Running hooks"),
         ("hook_completed", "pre_agent", "gate", "CLIENT-NOTE", "info", "CLIENT-NOTE"),
         ("hook_run_completed", "pre_agent", "", "", "info", "Hooks completed"),
-        ("user", "hello"),
     ]
     assert not _hook_warnings(warnings)
 
@@ -19814,6 +19860,7 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
     fake_tmp.mkdir()
     monkeypatch.setattr(path_policy, "_TEMPORARY_PATH", fake_tmp)
     ok = '{"safe":true,"risk_level":"low","user_authorization":"high","reason":"ok"}'
+    ask = '{"safe":false,"risk_level":"high","user_authorization":"high","reason":"no"}'
     _repository_with_instructions(workspace)
     sub = (workspace / "sub").resolve()
     w, nar, fr = [(tmp_path / n).resolve() for n in ("widened", "narrow", "froot")]
@@ -19825,11 +19872,18 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
 
     r, g = backend_contract_mistral_response, backend_contract_gated_mistral_response
     c_go, c_rel, r_go, r_rel, cmp_go, cmp_rel = (asyncio.Event() for _ in range(6))
+    # The child's answer and the parent's bash call are held, so the child's result reaches
+    # the parent between two model calls of the "write widened" Turn.
+    answer_go, answer_rel, sh_go, sh_rel = (asyncio.Event() for _ in range(4))
     fn = {"name": "read_file", "arguments": json.dumps({"path": str(w / "w.txt")})}
     tc = [{"id": "c", "type": "function", "function": fn}]
-    c_it = iter([g("", started=c_go, release=c_rel, tool_calls=tc), r("c-ok")])
+    c_it = iter([
+        g("", started=c_go, release=c_rel, tool_calls=tc),
+        g("c-ok", started=answer_go, release=answer_rel),
+    ])
     wr = _tool_call(r, "write_file", {"path": str(w / "a.txt"), "content": "ok\n"})
-    sh = _bash_call(r, f"sh -c 'echo sh > {w / 'sh.txt'}'")
+    held_sh = partial(g, started=sh_go, release=sh_rel)
+    sh = _bash_call(held_sh, f"sh -c 'echo sh > {w / 'sh.txt'}'")
     wt, wf = _tool_call(r, "enter_worktree", {"name": "wt"}), (w / "w.txt",)
     mid = [
         *_rd_turns(r, wf),
@@ -19845,7 +19899,9 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
         body = json.loads(request.content)
         if (body.get("metadata") or {}).get("call_type") == "smart_approve":
             smart_approve_requests.append(body)
-            return r(ok)
+            # Outside-scope reads reach Smart Approve; decline them so fork
+            # root isolation is asserted via the approval callback denial.
+            return r(ask if "Tool: read_file" in str(body) else ok)
         return next(c_it if _is_child_call(request) else r_it)
 
     target_model.mock(side_effect=respond)
@@ -19856,7 +19912,7 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
         "agent_socket": None,
     }
     srv = asyncio.create_task(serve_with(transport, process_services, **kw))
-    mux = pm._Multiplex(peer)
+    mux = pm._Multiplex(peer, srv)
     rpc = lambda ch, m, **p: mux.request(ch, m, p)
     acfg = lambda *rs: {"cwd": cwd, "workspaceRoots": [cwd, *(str(p) for p in rs)]}
 
@@ -19912,17 +19968,28 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
         c_rel.set()
         r_rel.set()
         await run("2", sid, tid=t1)
-        await rpc("2", "session/subagents/wait", sessionId=sid, timeoutMs=10_000)
+        await answer_go.wait()
         assert any(
             _is_child_call(c.request) and b"live-widened" in c.request.content
             for c in target_model.calls
         )
 
-        await run("2", sid, f"write widened @{w / 'w.txt'}")
+        m1 = [{"type": "text", "text": f"write widened @{w / 'w.txt'}"}]
+        t2 = (await rpc("2", "turn/start", sessionId=sid, message=m1))["turn"]["id"]
+        await sh_go.wait()
+        answer_rel.set()
+        await rpc("2", "session/subagents/wait", sessionId=sid, timeoutMs=10_000)
+        while not any(
+            e["type"] == "agent_result"
+            for e in (await rpc("2", "session/read", sessionId=sid))["state"]["history"]
+        ):
+            await asyncio.sleep(0.02)
+        sh_rel.set()
+        await run("2", sid, tid=t2)
         assert (w / "a.txt").read_text() == "ok\n"
         assert (w / "sh.txt").read_text().strip() == "sh"
         assert any(f"- {w}" in str(req) for req in smart_approve_requests)
-        assert "live-widened" in _last_turn(target_model)[0]
+        assert "live-widened" in _user_message_with(target_model, "write widened")
 
         # Same-owner bare fork inherits widened roots; cross-owner and anonymous forks do not.
         bare = (await fork("2", sid))["id"]
@@ -19971,9 +20038,8 @@ async def test_live_widen_updates_subagent_approvals_forks_and_isolates_rewind_f
         wt_out = await run("3", bare, "source-isolated")
         assert denied in wt_out and "fork-secret" not in wt_out
     finally:
-        c_rel.set()
-        r_rel.set()
-        cmp_rel.set()
+        for held in (c_rel, r_rel, cmp_rel, answer_rel, sh_rel):
+            held.set()
         await mux.aclose()
         await srv
 
@@ -20547,3 +20613,97 @@ async def test_resident_resume_with_client_environments_applies_new_client_hooks
     assert after_b
     assert any(_is_child_call(req) for req in after_b)
     assert {req.headers["authorization"] for req in after_b} == {"Bearer key-b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("backend_contract_persistent_config", "other_provider_model")
+async def test_target_max_images_lifecycle_and_local_unchanged(
+    config_dir: Path,
+    workspace: Path,
+    target_model: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def configure(default: int | None, sub: int | None, compact: int | None) -> None:
+        def entry(
+            name: str, alias: str, limit: int | None = None, provider: str = "mistral"
+        ) -> dict[str, Any]:
+            extra = {} if limit is None else {"max_images": limit}
+            return {"name": name, "provider": provider, "alias": alias, **extra}
+
+        _configure(
+            config_dir,
+            active_model="default",
+            compaction_model=entry("summary-model", "summary", compact),
+            models=[
+                entry("mistral-medium-latest", "default", default),
+                entry("mistral-medium-latest", "dup", 9),
+                entry("mistral-large-latest", "alternate"),
+                entry("mistral-small-latest", "sub-model", sub),
+                entry("other-vision-model", "other-vision", 5, provider="other"),
+            ],
+        )
+
+    def limits(cfg: TargetAgentConfig) -> tuple[object, ...]:
+        comp, sub = cfg.compaction_completion, cfg.subagents["reviewer"].completion
+        assert comp is not None and sub is not None
+        assert cfg.subagents["helper"].completion is None
+        return tuple(c.get("max_images", ...) for c in (cfg.completion, comp, sub))
+
+    (agents := config_dir / "agents").mkdir(exist_ok=True)
+    for name, extra in (("reviewer", 'active_model = "sub-model"'), ("helper", "")):
+        (agents / f"{name}.toml").write_text(
+            f'agent_type = "subagent"\ndescription = "{name}"\n'
+            f'instructions = "{name}."\n{extra}\n',
+            encoding="utf-8",
+        )
+    configure(3, 4, 2)
+    recorded: list[TargetAgentConfig] = []
+    original = LocalManagerAttachment.request
+
+    async def spy(self: Any, method: str, params: Any, response_type: Any) -> Any:
+        result = await original(self, method, params, response_type)
+        if method in {"app_server/session/start", "app_server/session/config/write"}:
+            recorded.append(getattr(params, "agent_config", None) or params.config)
+        return result
+
+    monkeypatch.setattr(LocalManagerAttachment, "request", spy)
+    target_model.mock(return_value=backend_contract_mistral_response("Done"))
+
+    # Start + duplicate-alias, unset same-provider, and cross-provider switches
+    async with _another_client(process_services) as client:
+        session_id = await _start_auto_approved(client, workspace)
+        await _run_turn(client, session_id, "hello")
+        assert limits(recorded[0]) == (3, 2, 4)
+        for alias, expected in (
+            ("dup", (9, 2, 4)),
+            ("alternate", (..., 2, 4)),
+            ("other-vision", (5, 5, 4)),
+        ):
+            recorded.clear()
+            await _pick_model(client, session_id, alias, session_only=True)
+            assert limits(recorded[-1]) == expected
+        await _pick_model(client, session_id, "default", session_only=True)
+        await stop_session(client, session_id)
+
+    # Resume: update main & subagent while unsetting compaction, then unset all
+    for default, sub, compact, expected in (
+        (6, 7, None, (6, ..., 7)),
+        (None, None, None, (..., ..., ...)),
+    ):
+        configure(default, sub, compact)
+        recorded.clear()
+        async with _another_client(process_services) as client:
+            await _resume(client, session_id)
+            assert limits(recorded[-1]) == expected
+            await stop_session(client, session_id)
+
+    # Local Session unchanged with the same config and subagents
+    recorded.clear()
+    _use_runtime(monkeypatch, "local")
+    async with _another_client(process_services) as client:
+        local_id = await _start_auto_approved(client, workspace)
+        await _run_turn(client, local_id, "hello")
+        assert recorded == []
+        await stop_session(client, local_id)

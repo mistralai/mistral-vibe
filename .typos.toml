@@ -8,6 +8,9 @@
 # pydantic-core's schema builders, used in the Harness session_api, are named
 # "*_ser_schema" ("plain_serializer_function_ser_schema"); "ser" is short for
 # serialization, not a misspelling of "set".
+# Harness Core test name in harness/core/src/core/prompt/system.rs
+# ("a_parent_reads_that_a_childs_message_is_not_its_result"): "childs" is the
+# possessive "child's" in an identifier, not a misspelling of "children".
 extend-ignore-re = [
   "(?m)^.*(#|//)\\s*typos:disable-line$",
   "datas",
@@ -15,6 +18,7 @@ extend-ignore-re = [
   "\\[[^\\]]+\\]lient\\.ecko",
   "inventory\\.delte_item",
   "\\b\\w+_ser_schema\\b",
+  "a_childs_message",
 ]
 
 [default.extend-words]

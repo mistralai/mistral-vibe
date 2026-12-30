@@ -208,9 +208,11 @@ fn compaction_requests() {
         StoredMessage::visible(Message::assistant(vec![
             AssistantPart::Content(ContentBlock::text("Renamed it in src/config.rs.")),
             AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                unknown: Default::default(),
                 id: "call-1".to_string(),
                 name: "run_tests".to_string(),
                 arguments: ToolArguments::Json {
+                    unknown: Default::default(),
                     raw: "{}".to_string(),
                     value: json!({}),
                 },
@@ -256,6 +258,7 @@ fn compaction_requests() {
             messages.clone(),
             1,
             CompactionPhase::CutOffRetry {
+                unknown: Default::default(),
                 attempt: 1,
                 partial: None,
             },

@@ -38,7 +38,7 @@ const PRIVATE_SPAWNS: [(&str, &str, &str); 8] = [
     ),
     (
         "setup/mod.rs",
-        "Client::spawn",
+        "shared_server::spawn_private(",
         "the wizard after a missing-key answer",
     ),
     (

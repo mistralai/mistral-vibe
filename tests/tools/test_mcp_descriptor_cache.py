@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
+import tempfile
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -304,3 +305,78 @@ async def test_legacy_registry_serves_the_discovered_schemas_from_the_cache(
         await second.get_tools_async([server])
 
     assert second.descriptors_for(server.name) == (descriptor,)
+
+
+def test_replace_does_not_double_close_fd_when_os_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = LegacyMCPDescriptorCache(tmp_path)
+    cache._ensure_root()
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_bytes(b"alive")
+    created_fds: list[int] = []
+    explicit_close_fds: list[int] = []
+    reused_fd: int | None = None
+    real_mkstemp = tempfile.mkstemp
+    real_close = os.close
+
+    def tracking_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+        fd, name = real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
+        created_fds.append(fd)
+        return fd, name
+
+    def tracking_close(fd: int) -> None:
+        explicit_close_fds.append(fd)
+        real_close(fd)
+
+    def failing_replace(_src: Path, _dst: Path) -> None:
+        nonlocal reused_fd
+        reused_fd = os.open(sentinel, os.O_RDONLY)
+        raise OSError("simulated rename failure")
+
+    monkeypatch.setattr(
+        "vibe.core.tools.mcp.descriptor_cache.tempfile.mkstemp", tracking_mkstemp
+    )
+    monkeypatch.setattr("vibe.core.tools.mcp.descriptor_cache.os.close", tracking_close)
+    monkeypatch.setattr(
+        "vibe.core.tools.mcp.descriptor_cache.os.replace", failing_replace
+    )
+
+    try:
+        with pytest.raises(OSError, match="simulated rename failure"):
+            cache._replace(tmp_path / "entry.json", b"{}")
+        assert len(created_fds) == 1
+        assert created_fds[0] not in explicit_close_fds
+        assert reused_fd is not None
+        assert os.read(reused_fd, 5) == b"alive"
+        assert list(tmp_path.glob("*.tmp")) == []
+    finally:
+        if reused_fd is not None:
+            real_close(reused_fd)
+
+
+def test_replace_closes_raw_fd_when_fdopen_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = LegacyMCPDescriptorCache(tmp_path)
+    cache._ensure_root()
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def failing_fdopen(_fd: int, *_args: object, **_kwargs: object) -> object:
+        raise OSError("simulated fdopen failure")
+
+    monkeypatch.setattr("vibe.core.tools.mcp.descriptor_cache.os.close", tracking_close)
+    monkeypatch.setattr(
+        "vibe.core.tools.mcp.descriptor_cache.os.fdopen", failing_fdopen
+    )
+
+    with pytest.raises(OSError, match="simulated fdopen failure"):
+        cache._replace(tmp_path / "entry.json", b"{}")
+
+    assert len(closed_fds) == 1
+    assert list(tmp_path.glob("*.tmp")) == []

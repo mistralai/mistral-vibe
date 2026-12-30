@@ -398,6 +398,14 @@ impl SynchronousRuntime {
             .rewind_conversation(serde_json::from_value(cut).expect("a valid conversation cut"))
     }
 
+    /// Omits the older images of Core's conversation, as a Runtime does before it saves a
+    /// state over its host's size limit.
+    pub(super) fn omit_older_images(&mut self, keep_latest: usize) -> usize {
+        self.session
+            .omit_older_images(keep_latest)
+            .expect("the older images are omitted")
+    }
+
     pub(super) fn new_with_conversation(config: HarnessConfig, seed: Value) -> Self {
         let mut runtime = Self::new(config.clone());
         runtime.session = HarnessSession::create_with_conversation(
@@ -416,8 +424,7 @@ impl SynchronousRuntime {
         encoded: &str,
         saved_actions: Vec<Value>,
     ) -> Self {
-        let checkpoint =
-            crate::core::decode_checkpoint(encoded).expect("frozen checkpoint decodes");
+        let checkpoint = crate::core::Checkpoint::load(encoded).expect("frozen checkpoint decodes");
         let session = HarnessSession::restore(config.clone(), checkpoint, 0)
             .expect("frozen checkpoint restores");
         let pending_actions = saved_actions
@@ -459,6 +466,16 @@ impl SynchronousRuntime {
         self.restore_checkpoint_value_moved_from(self.checkpoint_value(), config, Some(&previous));
     }
 
+    /// The current checkpoint with a field a newer build wrote on every object of its tool
+    /// batch, each under its own name.
+    pub(super) fn checkpoint_with_a_newer_field_on_every_batch_object(&self) -> Value {
+        let mut saved = self.checkpoint_value();
+        crate::core::testing::add_a_newer_field_to_every_object(
+            &mut saved["turn"]["phase"]["batch"],
+        );
+        saved
+    }
+
     /// Restores a serialized checkpoint, including accepted earlier V1 shapes.
     pub(super) fn restore_checkpoint_value(&mut self, checkpoint: Value, config: HarnessConfig) {
         self.restore_checkpoint_value_moved_from(checkpoint, config, None);
@@ -470,7 +487,7 @@ impl SynchronousRuntime {
         config: HarnessConfig,
         moved_from: Option<&ContextSettings>,
     ) {
-        let checkpoint = crate::core::decode_checkpoint(&checkpoint.to_string())
+        let checkpoint = crate::core::Checkpoint::load(&checkpoint.to_string())
             .expect("valid serialized checkpoint");
         self.hook_bindings = configured_hook_bindings(&config);
         self.session =

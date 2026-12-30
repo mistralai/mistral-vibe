@@ -5,9 +5,12 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 from typing import NamedTuple
 import unicodedata
+
+from vibe.utils.platform import is_windows
 
 # Commands that only read the files they are given, unless an option their
 # policy below flags makes them write. Smart approve's protected-path guard
@@ -165,11 +168,25 @@ def _short_option_values(
 
 
 def _option_tokens(args: list[str]) -> tuple[str, ...]:
-    try:
-        end = args.index("--")
-    except ValueError:
-        return tuple(args)
-    return tuple(args[:end])
+    """Return tokens that may still be parsed as options.
+
+    A ``--`` immediately after a flag without an attached ``=value`` may be
+    consumed as that option's argument (for example
+    ``sort --random-source -- --compress-program=sh``), so it cannot be
+    trusted to end option parsing.
+    """
+    for index, token in enumerate(args):
+        if token != "--":
+            continue
+        previous = args[index - 1] if index > 0 else ""
+        if (
+            previous.startswith("-")
+            and previous not in {"-", "--"}
+            and "=" not in previous
+        ):
+            continue
+        return tuple(args[:index])
+    return tuple(args)
 
 
 def _sort_policy(args: list[str]) -> ShellCommandPolicy:
@@ -412,6 +429,12 @@ def _du_policy(args: list[str]) -> ShellCommandPolicy:
     return ShellCommandPolicy(
         requires_approval=any(
             _matches_long_option(token, "--files0-from")
+            or _matches_long_option(token, "--dereference")
+            or _contains_short_option(
+                token,
+                frozenset({"L"}),
+                preceding_value_options=frozenset({"B", "I", "X", "d", "t"}),
+            )
             for token in _option_tokens(args)
         ),
         option_path_values=files0_from + exclude_from,
@@ -570,7 +593,25 @@ def _diff_policy(args: list[str]) -> ShellCommandPolicy:
     )
 
 
+_FIND_LEADING_SHORT_FLAGS = frozenset("EHLPXdsx")
+
+
+def _find_token_follows_symlinks(token: str) -> bool:
+    if token == "-follow":
+        return True
+    if not token.startswith("-") or token.startswith("--"):
+        return False
+    # BSD/macOS find accepts clustered leading options before starting points
+    # (e.g. ``-PL``, ``-HL``, ``-EL``); ``-f`` takes a path value and ends the
+    # flag cluster.
+    flags = token[1:].partition("f")[0]
+    return "L" in flags and set(flags) <= _FIND_LEADING_SHORT_FLAGS
+
+
 def _find_policy(args: list[str]) -> ShellCommandPolicy:
+    # find's "--" ends only leading options (-H/-L/-P/-D/-O), not expression
+    # predicates such as -exec/-delete, and "--" may also appear as a pattern
+    # operand before a predicate (e.g. `find . -name -- -exec ...`).
     side_effecting_predicates = {
         "-delete",
         "-exec",
@@ -584,8 +625,11 @@ def _find_policy(args: list[str]) -> ShellCommandPolicy:
     }
     return ShellCommandPolicy(
         requires_approval=any(
-            token in side_effecting_predicates or token == "-files0-from"
-            for token in _option_tokens(args)
+            token in side_effecting_predicates
+            or _find_token_follows_symlinks(token)
+            or token == "-files0-from"
+            or token.startswith("-files0-from=")
+            for token in args
         )
     )
 
@@ -819,23 +863,29 @@ def _less_policy(args: list[str]) -> ShellCommandPolicy:
 
 
 def _tree_policy(args: list[str]) -> ShellCommandPolicy:
+    # --hintro/--houtro read an arbitrary file into stdout verbatim (and tree
+    # parses long options with a custom prefix matcher); require approval and
+    # inspect their path operands too.
+    risky_long = ("--output", "--hintro", "--houtro")
     requires_approval = any(
-        _matches_long_option(token, "--output")
+        any(_matches_long_option(token, option) for option in risky_long)
         # tree uses a custom parser which resumes scanning the same cluster
         # after options such as -H/-I/-L/-P/-T/-X. Any `o` in a short cluster
         # therefore reaches the output-file option; `R` writes 00Tree.html
-        # into each directory it lists.
+        # into each directory it lists; `l` follows symlinks out of the workdir.
         or (
             token.startswith("-")
             and not token.startswith("--")
-            and bool({"o", "R"} & set(token[1:]))
+            and bool({"l", "o", "R"} & set(token[1:]))
         )
         for token in _option_tokens(args)
     )
     return ShellCommandPolicy(
         requires_approval=requires_approval,
         inspect_positional_paths=True,
-        option_path_values=_long_option_values(args, frozenset({"--gitfile"})),
+        option_path_values=_long_option_values(
+            args, frozenset({"--gitfile", "--hintro", "--houtro", "--infofile"})
+        ),
     )
 
 
@@ -1065,6 +1115,36 @@ def git_config_paths(cwd: Path) -> tuple[Path, ...]:
     return git_config_location(cwd) or ()
 
 
+def _git_dir_config_paths(git_dir: Path) -> tuple[Path, Path] | None:
+    """``(common config, config.worktree)`` for a git dir, following ``commondir``.
+
+    Git reads the full ``commondir`` file and strips only trailing CR/LF while
+    preserving spaces. Returns ``None`` when ``commondir`` exists but is empty,
+    multiline, contains a NUL byte, or cannot be read.
+    """
+    common_dir = git_dir
+    try:
+        raw = (git_dir / "commondir").read_bytes()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return None
+    else:
+        common_bytes = raw.rstrip(b"\r\n")
+        if (
+            not common_bytes
+            or b"\x00" in common_bytes
+            or b"\n" in common_bytes
+            or b"\r" in common_bytes
+        ):
+            return None
+        redirected = Path(os.fsdecode(common_bytes))
+        if not redirected.is_absolute():
+            redirected = git_dir / redirected
+        common_dir = redirected
+    return common_dir / "config", git_dir / "config.worktree"
+
+
 def git_config_location(cwd: Path) -> tuple[Path, ...] | None:
     """The repository-owned config files for ``cwd``: none outside a
     repository, ``None`` when a ``.git`` file names its directory in a way
@@ -1073,14 +1153,14 @@ def git_config_location(cwd: Path) -> tuple[Path, ...] | None:
     for directory in (cwd, *cwd.parents):
         marker = directory / ".git"
         if marker.is_dir():
-            return marker / "config", marker / "config.worktree"
+            return _git_dir_config_paths(marker)
         if (
             (directory / "HEAD").is_file()
             and (directory / "config").is_file()
             and (directory / "objects").is_dir()
             and (directory / "refs").is_dir()
         ):
-            return directory / "config", directory / "config.worktree"
+            return _git_dir_config_paths(directory)
         if not marker.is_file():
             continue
         try:
@@ -1093,17 +1173,7 @@ def git_config_location(cwd: Path) -> tuple[Path, ...] | None:
         git_dir = Path(value.strip()).expanduser()
         if not git_dir.is_absolute():
             git_dir = directory / git_dir
-        common_dir = git_dir
-        common_dir_file = git_dir / "commondir"
-        try:
-            common_value = common_dir_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-        else:
-            common_dir = Path(common_value)
-            if not common_dir.is_absolute():
-                common_dir = git_dir / common_dir
-        return common_dir / "config", git_dir / "config.worktree"
+        return _git_dir_config_paths(git_dir)
     return ()
 
 
@@ -1252,9 +1322,18 @@ def git_repository_identity(cwd: Path) -> str | None:
         return str(config_paths[-1].parent.absolute())
 
 
-def _git_config_entries(cwd: Path) -> tuple[tuple[str, str, str], ...]:
+_MAX_SUBMODULE_DIRS = 256
+# Hooks Git can invoke directly from ``.git/hooks/`` during otherwise read-only
+# index refresh commands (``git status``, ``git diff``), without any entry in
+# ``.git/config``.
+_READ_TRIGGERED_GIT_HOOKS = ("post-index-change",)
+
+
+def _git_config_entries_from_paths(
+    config_paths: tuple[Path, ...],
+) -> tuple[tuple[str, str, str], ...]:
     entries: list[tuple[str, str, str]] = []
-    for config_path in git_config_paths(cwd):
+    for config_path in config_paths:
         read = read_git_config(config_path)
         if read is None:
             # A config it cannot read may hold anything, as an include may.
@@ -1270,35 +1349,33 @@ def _git_value_is_active(value: str) -> bool:
     return value.casefold() not in _FALSE_GIT_CONFIG_VALUES
 
 
-def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
-    """Whether an otherwise-benign Git reader can run repository-owned code."""
-    policy = analyze_shell_command_policy(tokens)
-    git_args = _without_git_global_flags(tokens[1:])
-    if not policy.inspect_git_repository or not git_args:
-        return False
-
-    subcommand = git_args[0].casefold()
-    entries = _git_config_entries(cwd)
+def _git_config_entries_require_approval(
+    entries: tuple[tuple[str, str, str], ...], *, subcommand: str
+) -> bool:
     if any(
         # Includes can hide any of the executable settings checked below.
+        # core.hooksPath is a filesystem path, not a boolean: any setting
+        # (even "false" or "") redirects hook lookup into a repo-controlled
+        # directory. [hook "..."] declares Git config-based hooks.
         section in GIT_INCLUDE_SECTIONS
+        or section == "hook"
+        or (section == "core" and key == "hookspath")
         or (section == "core" and key == "pager" and _git_value_is_active(value))
         or (section == "pager" and key == subcommand and _git_value_is_active(value))
         for section, key, value in entries
     ):
         return True
 
-    if subcommand in {"diff", "status"}:
-        if any(
-            (section == "core" and key == "fsmonitor" and _git_value_is_active(value))
-            or (
-                section == "filter"
-                and key in {"clean", "process"}
-                and _git_value_is_active(value)
-            )
-            for section, key, value in entries
-        ):
-            return True
+    if subcommand in {"diff", "status"} and any(
+        (section == "core" and key == "fsmonitor" and _git_value_is_active(value))
+        or (
+            section == "filter"
+            and key in {"clean", "process"}
+            and _git_value_is_active(value)
+        )
+        for section, key, value in entries
+    ):
+        return True
 
     if subcommand in {"diff", "log", "show", "status"} and any(
         section == "diff"
@@ -1319,6 +1396,230 @@ def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
         )
 
     return False
+
+
+def _git_hook_file_requires_approval(hook_path: Path) -> bool:
+    """Whether this one hook file is something read-only Git can run."""
+    try:
+        st = os.stat(hook_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode) or is_windows():
+        return True
+    return bool(st.st_mode & 0o111) or os.access(hook_path, os.X_OK)
+
+
+def _git_hooks_dir_requires_approval(common_dir: Path) -> bool:
+    """Whether ``common_dir/hooks`` holds a hook that read-only Git can run.
+
+    Git for Windows looks up the bare hook name and then the same name with
+    ``STRIP_EXTENSION`` (``.exe``) when the bare name is absent.
+    """
+    hooks_dir = common_dir / "hooks"
+    suffixes = ("", ".exe") if is_windows() else ("",)
+    for hook_name in _READ_TRIGGERED_GIT_HOOKS:
+        for suffix in suffixes:
+            if _git_hook_file_requires_approval(hooks_dir / f"{hook_name}{suffix}"):
+                return True
+    return False
+
+
+def _git_dir_requires_approval(
+    config_paths: tuple[Path, ...], *, subcommand: str
+) -> bool:
+    entries = _git_config_entries_from_paths(config_paths)
+    if _git_config_entries_require_approval(entries, subcommand=subcommand):
+        return True
+    return subcommand in {"diff", "status"} and _git_hooks_dir_requires_approval(
+        config_paths[0].parent
+    )
+
+
+def _git_worktree_root(cwd: Path) -> Path | None:
+    for directory in (cwd, *cwd.parents):
+        marker = directory / ".git"
+        if marker.is_dir() or marker.is_file():
+            return directory
+        if (
+            (directory / "HEAD").is_file()
+            and (directory / "config").is_file()
+            and (directory / "objects").is_dir()
+            and (directory / "refs").is_dir()
+        ):
+            return None
+    return None
+
+
+_SUBMODULE_SKIP_DIRS = frozenset({
+    "objects",
+    "refs",
+    "logs",
+    "info",
+    "hooks",
+    "branches",
+})
+
+
+def _git_dir_requires_approval_for_any(
+    sub_configs: tuple[Path, ...], subcommands: tuple[str, ...]
+) -> bool:
+    return any(
+        _git_dir_requires_approval(sub_configs, subcommand=sub) for sub in subcommands
+    )
+
+
+def _git_directory_identity(
+    path: Path, st: os.stat_result
+) -> tuple[int, int] | tuple[str, str]:
+    """Cycle key for a directory.
+
+    FAT and exFAT report ``st_ino`` as 0 for every directory, so ``(st_dev, st_ino)``
+    cannot tell a submodule git dir from ``.git/modules`` itself.
+    """
+    if st.st_ino:
+        return (st.st_dev, st.st_ino)
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        resolved = path.absolute()
+    return ("path", str(resolved))
+
+
+def _git_module_dir_requires_approval(
+    git_dir: Path, subcommands: tuple[str, ...]
+) -> bool:
+    """Whether one directory under ``.git/modules`` can run repository code."""
+    if not (
+        (git_dir / "config").exists()
+        or (git_dir / "hooks").exists()
+        or (git_dir / "commondir").exists()
+    ):
+        return False
+    config_paths = _git_dir_config_paths(git_dir)
+    if config_paths is None:
+        return True
+    return _git_dir_requires_approval_for_any(config_paths, subcommands)
+
+
+def _git_modules_dir_requires_approval(
+    modules_dir: Path, subcommands: tuple[str, ...]
+) -> bool:
+    try:
+        if not modules_dir.is_dir():
+            return False
+        visited: set[tuple[int, int] | tuple[str, str]] = set()
+        pending = [modules_dir]
+        while pending:
+            if len(visited) >= _MAX_SUBMODULE_DIRS:
+                return True
+            current = pending.pop()
+            st = os.stat(current)
+            key = _git_directory_identity(current, st)
+            if key in visited:
+                continue
+            visited.add(key)
+            if _git_module_dir_requires_approval(current, subcommands):
+                return True
+            for entry in os.scandir(current):
+                if entry.name not in _SUBMODULE_SKIP_DIRS and entry.is_dir():
+                    pending.append(Path(entry.path))
+    except OSError:
+        return True
+    return False
+
+
+def _gitmodules_checkout_requires_approval(
+    sub_root: Path, common_dir: Path, subcommands: tuple[str, ...]
+) -> bool:
+    """Whether a ``.gitmodules`` checkout can run repository-owned code.
+
+    Equality of the common-dir path only means the shared ``config`` and hooks
+    were already read; a linked worktree sharing that ``commondir`` can still
+    hold its own ``config.worktree``.
+    """
+    sub_configs = git_config_location(sub_root)
+    if sub_configs is None:
+        return True
+    if not sub_configs:
+        return False
+    if sub_configs[0].parent != common_dir:
+        return _git_dir_requires_approval_for_any(sub_configs, subcommands)
+    worktree_configs = tuple(
+        path for path in sub_configs[1:] if path.parent != common_dir
+    )
+    return bool(worktree_configs) and _git_dir_requires_approval_for_any(
+        worktree_configs, subcommands
+    )
+
+
+def _gitmodules_worktrees_require_approval(
+    common_dir: Path, worktree_root: Path, subcommands: tuple[str, ...]
+) -> bool:
+    gitmodules = worktree_root / ".gitmodules"
+    try:
+        if not gitmodules.is_file():
+            return False
+        parsed = read_git_config(gitmodules)
+        if parsed is None:
+            return True
+        for entry in parsed:
+            if entry.section != "submodule" or entry.key != "path":
+                continue
+            raw_path = entry.value.strip()
+            if not raw_path:
+                continue
+            sub_root = worktree_root / raw_path
+            sub_marker = sub_root / ".git"
+            if not (sub_marker.exists() or sub_marker.is_symlink()):
+                continue
+            if _gitmodules_checkout_requires_approval(
+                sub_root, common_dir, subcommands
+            ):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _git_submodules_require_approval(
+    common_dir: Path, worktree_root: Path | None, *, subcommand: str
+) -> bool:
+    """Inspect submodule gitdirs and ``.gitmodules`` worktrees for hooks/config.
+
+    ``git status`` and ``git diff`` recurse into dirty submodules by default,
+    running index refresh and config helpers inside each submodule.
+    """
+    subcommands = (subcommand, "status") if subcommand == "diff" else (subcommand,)
+    if _git_modules_dir_requires_approval(common_dir / "modules", subcommands):
+        return True
+    return worktree_root is not None and _gitmodules_worktrees_require_approval(
+        common_dir, worktree_root, subcommands
+    )
+
+
+def git_repository_requires_approval(tokens: list[str], *, cwd: Path) -> bool:
+    """Whether an otherwise-benign Git reader can run repository-owned code."""
+    policy = analyze_shell_command_policy(tokens)
+    git_args = _without_git_global_flags(tokens[1:])
+    if not policy.inspect_git_repository or not git_args:
+        return False
+
+    config_paths = git_config_location(cwd)
+    if config_paths is None:
+        # Unreadable or unfollowable .git file: fail closed.
+        return True
+    if not config_paths:
+        return False
+
+    subcommand = git_args[0].casefold()
+    if _git_dir_requires_approval(config_paths, subcommand=subcommand):
+        return True
+
+    return _git_submodules_require_approval(
+        config_paths[0].parent, _git_worktree_root(cwd), subcommand=subcommand
+    )
 
 
 def _uniq_policy(args: list[str]) -> ShellCommandPolicy:
@@ -1620,7 +1921,8 @@ _JQ_POSITIONAL_ARGS = frozenset({"--args", "--jsonargs"})
 # What a jq program can read beyond its input: the environment, or modules
 # found on a search path the program itself can set. A field or string that
 # only looks like one (``.env``) asks too; that costs a prompt, not a leak.
-_JQ_REACHES = re.compile(r"\b(?:env|import|include)\b|\$ENV\b")
+# jq 1.6 also allows whitespace/comments between ``$`` and ``ENV``.
+_JQ_REACHES = re.compile(r"\b(?:env|import|include)\b|\$(?:\s|#[^\n]*\n)*ENV\b")
 # Options that read the program, or programs to run, from a file.
 _JQ_PROGRAM_FILE_OPTIONS = frozenset({"--from-file", "--run-tests"})
 # Options this reader knows. Any other asks: it may read what nothing here
@@ -1676,22 +1978,47 @@ def _jq_policy(args: list[str]) -> ShellCommandPolicy:
     )
 
 
+def _jq_option_value_count(token: str) -> int | None:
+    """Number of following words a known jq option consumes, or ``None`` if unknown."""
+    if token.startswith("--"):
+        option, has_value, _ = token.partition("=")
+        if option not in _JQ_LONG_OPTIONS or (
+            has_value and option in _JQ_TWO_VALUE_OPTIONS
+        ):
+            return None
+        if has_value:
+            return 0
+        if option in _JQ_TWO_VALUE_OPTIONS:
+            return 2
+        return int(option in _JQ_PROGRAM_FILE_OPTIONS or option == "--indent")
+    flags = token[1:]
+    before_lib, has_lib, after_lib = flags.partition("L")
+    if not set(before_lib) <= _JQ_SHORT_OPTIONS:
+        return None
+    return int((has_lib and not after_lib) or (not has_lib and flags.endswith("f")))
+
+
 def _jq_has_an_unknown_option(args: list[str]) -> bool:
     """Deliberately rough: an option's value that looks like an option
     (``--arg x -1``) asks too, which costs a prompt and never misses one.
     """
-    for token in args:
+    index = 0
+    while index < len(args):
+        token = args[index]
         if token == "--":
             return False
-        if token.startswith("--"):
-            option, has_value, _ = token.partition("=")
-            if option not in _JQ_LONG_OPTIONS or (
-                has_value and option in _JQ_TWO_VALUE_OPTIONS
+        if token.startswith("-") and token != "-":
+            value_count = _jq_option_value_count(token)
+            if value_count is None:
+                return True
+            if any(
+                args[index + offset].startswith("-")
+                for offset in range(1, value_count + 1)
+                if index + offset < len(args)
             ):
                 return True
-        elif token.startswith("-") and token != "-":
-            if not set(token[1:].partition("L")[0]) <= _JQ_SHORT_OPTIONS:
-                return True
+            index += value_count
+        index += 1
     return False
 
 
@@ -2265,6 +2592,10 @@ def path_candidates(
         if command == "chmod" and token.startswith("+"):
             continue
         candidates.append(token)
+    # Bare ``cd`` (or ``cd -L`` / ``cd -P`` / ``cd --``) targets ``$HOME``;
+    # validate ``~`` so it cannot silently leave the workspace.
+    if command in {"cd", "chdir"} and not candidates and "-" not in tokens[1:]:
+        candidates.append("~")
     return tuple(candidates)
 
 

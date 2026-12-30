@@ -1,5 +1,5 @@
 //! Process-private environment variables are scrubbed from the process and
-//! never reach the spawned app-server child.
+//! never reach the spawned app-server child, nor a mode the CLI did not set.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -97,4 +97,59 @@ async fn update_command_inherits_dotenv_proxy_settings() {
 
     std::env::remove_var("VIBE_TEST_PROXY_SETTING");
     std::env::remove_var("VIBE_HOME");
+}
+
+fn echo_launch() -> vibe_rs::server::Launch {
+    vibe_rs::server::Launch {
+        program: std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        args: vec![
+            "--ignored".into(),
+            "--exact".into(),
+            test_name!("child_env_echo_server"),
+            "--nocapture".into(),
+        ],
+        cwd: None,
+    }
+}
+
+async fn child_mode(mode: Option<&vibe_rs::shared_server::ServerMode>) -> (Value, Value) {
+    let (client, child, _notifications, _crash) = match mode {
+        Some(mode) => vibe_rs::shared_server::spawn_private(echo_launch(), mode).await,
+        None => vibe_rs::server::Client::spawn(echo_launch()).await,
+    }
+    .expect("spawn echo child");
+    let env = client
+        .request("test/env", json!({}))
+        .await
+        .expect("env echo")["env"]
+        .clone();
+    drop(child);
+    (
+        env["VIBE_APP_SERVER_MODE"].clone(),
+        env["VIBE_APP_SERVER_MODE_REASON"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn only_the_cli_tells_a_private_child_its_mode() {
+    std::env::set_var("VIBE_APP_SERVER_MODE", "private_fallback");
+    std::env::set_var("VIBE_APP_SERVER_MODE_REASON", "left_in_the_shell");
+
+    assert_eq!(child_mode(None).await, (Value::Null, Value::Null));
+    let gated = vibe_rs::shared_server::ServerMode::Private(Some("flag_off"));
+    assert_eq!(
+        child_mode(Some(&gated)).await,
+        (json!("private"), json!("flag_off"))
+    );
+    let ungated = vibe_rs::shared_server::ServerMode::default();
+    assert_eq!(
+        child_mode(Some(&ungated)).await,
+        (json!("private"), Value::Null)
+    );
+
+    std::env::remove_var("VIBE_APP_SERVER_MODE");
+    std::env::remove_var("VIBE_APP_SERVER_MODE_REASON");
 }

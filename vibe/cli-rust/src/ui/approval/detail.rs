@@ -1,6 +1,7 @@
 //! Tool-specific approval detail rendering.
 
 mod edit;
+mod read;
 mod window;
 
 use ratatui::text::{Line, Span};
@@ -20,6 +21,10 @@ pub(super) fn outside_header(detail: &ApprovalDetail, width: u16) -> Vec<Line<'s
         return Vec::new();
     }
     let mut rows = Builder::unbounded();
+    if detail.effect.kind == "file_read" {
+        read::push_target(&mut rows, detail, width);
+        return rows.finish().lines;
+    }
     push_wrapped(
         &mut rows,
         "Outside workspace (one-time approval only)",
@@ -29,9 +34,10 @@ pub(super) fn outside_header(detail: &ApprovalDetail, width: u16) -> Vec<Line<'s
     if let Some(resolved_path) = detail.resolved_path() {
         push_header_verbatim_wrapped(
             &mut rows,
-            &format_resolved_path(resolved_path),
+            &format!("Resolved path: {}", format_path(resolved_path)),
             width,
             theme::text(theme::warning()),
+            None,
         );
     }
     rows.finish().lines
@@ -40,6 +46,7 @@ pub(super) fn outside_header(detail: &ApprovalDetail, width: u16) -> Vec<Line<'s
 pub(super) fn window(
     detail: &ApprovalDetail,
     preview: Option<&FileEditEffectOutput>,
+    shell: &mut crate::approval::ShellPermissions,
     width: u16,
     start: usize,
     count: usize,
@@ -53,13 +60,7 @@ pub(super) fn window(
                 push_code(&mut rows, command, "bash", width);
             }
         }
-        "file_read" => push_fields(
-            &mut rows,
-            &effect.input,
-            &["filePath", "offset", "limit"],
-            false,
-            width,
-        ),
+        "file_read" => read::push(&mut rows, detail, width),
         "file_search" => push_fields(
             &mut rows,
             &effect.input,
@@ -78,10 +79,48 @@ pub(super) fn window(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .filter(|&s| {
+            effect.kind != "file_read" || s != "The agent requested permission to run this tool."
+        })
     {
         push_wrapped(&mut rows, note, width, theme::text(theme::warning()));
     }
+    let warning = theme::text(theme::warning());
+    for label in &shell.labels {
+        if rows.done() {
+            return rows.finish();
+        }
+        push_wrapped(&mut rows, &format_path(label), width, warning);
+    }
+    rows.indexed(
+        &mut shell.paths,
+        &mut shell.path_rows,
+        |rows, (path, sensitive)| {
+            let note = if *sensitive { " (sensitive)" } else { "" };
+            push_outside(rows, path, note, width);
+        },
+    );
+    rows.indexed(&mut shell.groups, &mut shell.group_rows, |rows, group| {
+        let kind = if group.images { "image paths" } else { "paths" };
+        let note = format!(" ({} {kind})", group.files.len());
+        push_outside(rows, &group.directory, &note, width);
+        if shell.expanded {
+            rows.indexed(&mut group.files, &mut group.file_rows, |rows, path| {
+                let line = format!("  {}", outside_path(path));
+                push_header_verbatim_wrapped(rows, &line, width, theme::muted_style(), None);
+            });
+        }
+    });
     rows.finish()
+}
+
+fn outside_path(path: &str) -> String {
+    format_path(&crate::utils::paths::collapse_home(path))
+}
+
+fn push_outside(rows: &mut Builder, path: &str, note: &str, width: u16) {
+    let line = format!("Outside workspace: {}{note}", outside_path(path));
+    push_header_verbatim_wrapped(rows, &line, width, theme::text(theme::warning()), None);
 }
 
 fn is_unsafe_display_char(ch: char) -> bool {
@@ -100,12 +139,12 @@ fn is_unsafe_display_char(ch: char) -> bool {
         )
 }
 
-fn format_resolved_path(path: &str) -> String {
+fn format_path(path: &str) -> String {
     if path.trim() == path && !path.chars().any(is_unsafe_display_char) {
-        return format!("Resolved path: {path}");
+        return path.to_owned();
     }
     let mut out = String::with_capacity(path.len() + 18);
-    out.push_str("Resolved path: \"");
+    out.push('"');
     for ch in path.chars() {
         if ch.is_control() || ch == '"' || ch == '\\' {
             out.extend(ch.escape_default());

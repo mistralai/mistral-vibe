@@ -383,7 +383,7 @@ pub(crate) struct ToolSettings {
     /// without its own; omitted, the schema states none and Core fills nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bash_timeout: Option<file_system::BashTimeoutSettings>,
-    /// Whether the bash input offers an optional user-facing `description`.
+    /// Whether the bash and `process.start` inputs offer an optional user-facing `description`.
     #[serde(default, skip_serializing_if = "file_system::BashSettings::is_default")]
     pub bash: file_system::BashSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]

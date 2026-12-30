@@ -61,6 +61,14 @@ pub fn next_run(seconds_left: f64) -> String {
     }
 }
 
+/// `paused`, or the loop's `next_run` at `now`.
+pub fn next(scheduled: &ScheduledLoop, now: f64) -> String {
+    match scheduled.paused {
+        true => "paused".into(),
+        false => next_run(scheduled.next_fire_at - now),
+    }
+}
+
 /// How long until `next_run`'s text changes, so an idle screen redraws then.
 pub fn next_change(seconds_left: f64) -> f64 {
     if seconds_left <= 0.0 {
@@ -98,6 +106,7 @@ fn boundary_below(seconds_left: f64) -> f64 {
 pub fn next_redraw(loops: &[ScheduledLoop], now: f64) -> f64 {
     loops
         .iter()
+        .filter(|scheduled| !scheduled.paused)
         .map(|scheduled| next_change(scheduled.next_fire_at - now))
         .fold(f64::INFINITY, f64::min)
 }

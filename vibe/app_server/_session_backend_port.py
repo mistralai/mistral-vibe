@@ -222,6 +222,8 @@ class ResolvedConnector:
 
 @dataclass(frozen=True, slots=True)
 class ResolvedConnectorCatalog:
+    """Nested schemas (`input_schema`) are shared between sessions and must be treated as read-only."""
+
     provider_fingerprint: str
     revision: str
     connectors: tuple[ResolvedConnector, ...]

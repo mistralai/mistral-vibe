@@ -44,7 +44,9 @@ pub fn shell_outcome(
         .entry_raw(operation_id)
         .and_then(|entry| entry.pointer("/state/status"))
         .and_then(serde_json::Value::as_str);
-    if app.session.shell_interrupt_requested || status == Some("cancelled") {
+    let interrupted = shell_index(app, operation_id)
+        .is_some_and(|index| app.session.shell_operations[index].interrupt_requested);
+    if interrupted || status == Some("cancelled") {
         return Some(ProgramState::Idle);
     }
     if failed || status == Some("failed") {
@@ -53,32 +55,64 @@ pub fn shell_outcome(
     (status == Some("completed")).then_some(ProgramState::Done)
 }
 
+fn shell_index(app: &crate::app::App, operation_id: &str) -> Option<usize> {
+    app.session
+        .shell_operations
+        .iter()
+        .position(|op| op.id == operation_id)
+}
+
 pub fn shell_completed(app: &mut crate::app::App, operation_id: &str, failed: bool) {
-    if app.session.shell_operation_id.as_deref() != Some(operation_id) {
-        return;
-    }
-    let Some(state) = shell_outcome(app, operation_id, failed) else {
-        if app.session.shell_entry_left_out && app.view.transcript.entry_raw(operation_id).is_none()
-        {
-            reset_shell(app);
-            return;
-        }
-        app.session.shell_rpc_completed = true;
+    let Some(index) = shell_index(app, operation_id) else {
         return;
     };
-    if state == ProgramState::Error {
-        let message = app
-            .view
-            .transcript
-            .entry_raw(operation_id)
-            .and_then(|entry| entry.pointer("/state/error/message"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Shell command failed")
-            .to_owned();
-        app.terminal_notifier.set_error_message(&message);
+    let Some(state) = shell_outcome(app, operation_id, failed) else {
+        let missing = app.view.transcript.entry_raw(operation_id).is_none();
+        let op = &mut app.session.shell_operations[index];
+        if op.entry_left_out && missing {
+            remove_shell(app, index);
+            return;
+        }
+        op.rpc_completed = true;
+        return;
+    };
+    if !superseded(app, index) {
+        if state == ProgramState::Error {
+            let message = app
+                .view
+                .transcript
+                .entry_raw(operation_id)
+                .and_then(|entry| entry.pointer("/state/error/message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Shell command failed")
+                .to_owned();
+            app.terminal_notifier.set_error_message(&message);
+        }
+        app.terminal_notifier.remember_completion(state);
     }
-    reset_shell(app);
-    app.terminal_notifier.remember_completion(state);
+    remove_shell(app, index);
+}
+
+/// A turn that started after the command began is a later job: its start cleared outcomes, so the command reports none.
+fn superseded(app: &crate::app::App, index: usize) -> bool {
+    let active = app.session.active_turn_id.as_deref();
+    active.is_some() && active != app.session.shell_operations[index].turn_id.as_deref()
+}
+
+fn remove_shell(app: &mut crate::app::App, index: usize) {
+    app.session.shell_operations.remove(index);
+    if app.session.shell_operations.is_empty() {
+        shells_ended(app);
+    }
+}
+
+/// The last `!` command ended: it hands the line back, and a busy state the queue held while it ran settles.
+fn shells_ended(app: &mut crate::app::App) {
+    app.view.command_loading = false;
+    // The next turn's start, not the command's end, makes the session busy again: the server may hold the queue instead.
+    if matches!(app.session.status, crate::app::Status::Generating { .. }) {
+        crate::message_queue::follow(app);
+    }
 }
 
 pub fn shell_completed_with_error(
@@ -86,9 +120,9 @@ pub fn shell_completed_with_error(
     operation_id: &str,
     error: Option<&str>,
 ) {
-    let current = app.session.shell_operation_id.as_deref() == Some(operation_id);
+    let reports = shell_index(app, operation_id).is_some_and(|index| !superseded(app, index));
     shell_completed(app, operation_id, error.is_some());
-    if current {
+    if reports {
         if let Some(error) = error {
             app.terminal_notifier.set_error_message(error);
         }
@@ -96,21 +130,22 @@ pub fn shell_completed_with_error(
 }
 
 pub fn reset_shell(app: &mut crate::app::App) {
-    if app.session.shell_operation_id.take().is_some() {
+    if !app.session.shell_operations.is_empty() {
         app.view.command_loading = false;
     }
-    app.session.shell_started_at = None;
-    app.session.shell_request_started = false;
-    app.session.shell_rpc_completed = false;
-    app.session.shell_entry_left_out = false;
-    app.session.shell_interrupt_requested = false;
+    app.session.shell_operations.clear();
 }
 
 pub fn shell_history_updated(app: &mut crate::app::App) {
-    if app.session.shell_rpc_completed {
-        if let Some(id) = app.session.shell_operation_id.clone() {
-            shell_completed(app, &id, false);
-        }
+    let answered: Vec<String> = app
+        .session
+        .shell_operations
+        .iter()
+        .filter(|op| op.rpc_completed)
+        .map(|op| op.id.clone())
+        .collect();
+    for id in answered {
+        shell_completed(app, &id, false);
     }
 }
 
@@ -119,16 +154,17 @@ pub fn shell_history_updated(app: &mut crate::app::App) {
 /// still running is not in the read either (the server reads only recorded entries), and its
 /// later updates patch an entry no row holds: its answer ends the loader.
 pub fn shell_left_out_of_read(app: &mut crate::app::App) {
-    let Some(id) = app.session.shell_operation_id.as_deref() else {
-        return;
-    };
-    if app.view.transcript.entry_raw(id).is_some() {
-        return;
-    }
-    if app.session.shell_rpc_completed {
-        reset_shell(app);
-    } else {
-        app.session.shell_entry_left_out = true;
+    let before = app.session.shell_operations.len();
+    let transcript = &app.view.transcript;
+    app.session.shell_operations.retain_mut(|op| {
+        if transcript.entry_raw(&op.id).is_some() {
+            return true;
+        }
+        op.entry_left_out = true;
+        !op.rpc_completed
+    });
+    if before > 0 && app.session.shell_operations.is_empty() {
+        shells_ended(app);
     }
 }
 

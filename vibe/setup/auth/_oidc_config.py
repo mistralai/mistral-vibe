@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
 import sys
@@ -15,17 +15,19 @@ _SSH_SESSION_ENV_VARS = ("SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT")
 def oidc_enabled(*, environ: Mapping[str, str] | None = None) -> bool:
     """Whether CLI OIDC has a client registration for the configured issuer.
 
-    Built-in SaaS issuers (``https://auth.mistral.ai`` and
-    ``https://auth.globalaegis.net``) carry dedicated CLI registrations so
-    OIDC is unconditionally enabled for them. A custom
-    ``VIBE_CLI_OIDC_ISSUER`` requires an explicit ``VIBE_CLI_OIDC_CLIENT_ID``.
+    The built-in issuer (``https://auth.mistral.ai``, however spelled) carries
+    a dedicated CLI registration, so OIDC is unconditionally enabled for it.
+    Any other ``VIBE_CLI_OIDC_ISSUER`` requires an explicit
+    ``VIBE_CLI_OIDC_CLIENT_ID``.
     """
     env = os.environ if environ is None else environ
     issuer = env.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
-    registration = _CLI_REGISTRATIONS.get(issuer)
+    try:
+        built_in = _built_in_registration(validate_oidc_url(issuer))
+    except OidcError:
+        built_in = None
     client_id = env.get(
-        "VIBE_CLI_OIDC_CLIENT_ID",
-        registration.client_id if registration is not None else "",
+        "VIBE_CLI_OIDC_CLIENT_ID", built_in[1].client_id if built_in is not None else ""
     )
     return bool(issuer and client_id)
 
@@ -38,6 +40,7 @@ type OidcFlowFallback = Literal[
 type OidcFlowFallbackReason = Literal["callback_bind_error"]
 _ASCII_PRINTABLE_MIN = 0x20
 _ASCII_DEL = 0x7F
+_HTTPS_PORT = 443
 
 
 def has_control_chars(value: str) -> bool:
@@ -70,22 +73,44 @@ class _CliRegistration:
     regional_api_origins: tuple[str, ...] = ()
 
 
-# Dedicated CLI registrations: sre-infra PR #10140, VIBE-5365.
+# Dedicated CLI registration: sre-infra PR #10140, VIBE-5365. Other
+# environments are configured through the VIBE_CLI_OIDC_* variables (CLI) or
+# declared by the client at ``initialize`` (Desktop).
 _CLI_REGISTRATIONS = {
-    "https://auth.globalaegis.net": _CliRegistration(
-        client_id="3484b11e-2029-4a52-b289-dc826fc03c00",
-        audience="https://api.globalaegis.net",
-        web_origins=("https://chat.globalaegis.net", "https://console.globalaegis.net"),
-        regional_api_origins=("https://api.eu.globalaegis.net",),
-    ),
     "https://auth.mistral.ai": _CliRegistration(
         client_id="829da7e7-628f-4795-829a-8cca609c76d4",
         audience="https://api.mistral.ai",
         web_origins=("https://chat.mistral.ai", "https://console.mistral.ai"),
         regional_api_origins=("https://api.eu.mistral.ai", "https://api.us.mistral.ai"),
-    ),
+    )
 }
 _DEFAULT_ISSUER = "https://auth.mistral.ai"
+
+
+def _issuer_key(issuer: str) -> tuple[str, str, int | None, str] | str:
+    try:
+        parsed = urlsplit(issuer.strip())
+        port = parsed.port
+    except ValueError:
+        return issuer
+    scheme = parsed.scheme.lower()
+    if port is None:
+        port = {"https": 443, "http": 80}.get(scheme)
+    return scheme, (parsed.hostname or "").rstrip("."), port, parsed.path.rstrip("/")
+
+
+_BUILT_IN_BY_KEY = {
+    _issuer_key(issuer): (issuer, registration)
+    for issuer, registration in _CLI_REGISTRATIONS.items()
+}
+
+
+def _built_in_registration(issuer: str) -> tuple[str, _CliRegistration] | None:
+    """The built-in issuer spelling (discovery compares the exact string) and
+    registration for ``issuer``, however spelled (scheme and host case,
+    default port, trailing slash), or ``None`` when none is built in.
+    """
+    return _BUILT_IN_BY_KEY.get(_issuer_key(issuer))
 
 
 type NormalizedOrigin = tuple[str, str, int]
@@ -114,9 +139,7 @@ def normalized_origin(
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
-    if bare_origin and (
-        parsed.path not in {"", "/"} or parsed.query or parsed.fragment
-    ):
+    if bare_origin and (parsed.path not in {"", "/"} or "?" in value or "#" in value):
         return None
     default_port = 80 if scheme == "http" else 443
     return scheme, parsed.hostname, port if port is not None else default_port
@@ -173,6 +196,9 @@ def _build_registered_primary_audiences() -> frozenset[NormalizedOrigin]:
 
 _REGISTERED_CONSOLE_ORIGINS = _build_registered_console_origins()
 _REGISTERED_PRIMARY_AUDIENCES = _build_registered_primary_audiences()
+_REGISTERED_ORIGINS = frozenset(_REGISTERED_AUDIENCE_ALIASES) | (
+    _REGISTERED_PRIMARY_AUDIENCES
+)
 
 
 def is_registered_console_origin(origin: str) -> bool:
@@ -187,15 +213,63 @@ def is_registered_primary_audience(origin: str) -> bool:
     return key is not None and key in _REGISTERED_PRIMARY_AUDIENCES
 
 
-def registered_audience_alias(origin: str) -> RegisteredAudienceAlias | None:
+type AudienceAliases = Mapping[NormalizedOrigin, RegisteredAudienceAlias]
+
+
+def registered_audience_alias(
+    origin: str, declared: AudienceAliases | None = None
+) -> RegisteredAudienceAlias | None:
     """The registration whose ID token ``origin`` (``scheme://host[:port]``)
     accepts as an alias for its primary audience (first-party web or regional
     API origin), or ``None`` otherwise (including for the primary audience).
+    ``declared`` adds the aliases a client declared for an issuer that has no
+    registration built in (``declared_audience_aliases``); built-in ones win.
     """
     normalized = normalized_origin(origin)
     if normalized is None:
         return None
-    return _REGISTERED_AUDIENCE_ALIASES.get(normalized)
+    alias = _REGISTERED_AUDIENCE_ALIASES.get(normalized)
+    if alias is None and declared:
+        alias = declared.get(normalized)
+    return alias
+
+
+def declared_audience_aliases(
+    issuer: str, audience: str, origins: Sequence[str]
+) -> dict[NormalizedOrigin, RegisteredAudienceAlias]:
+    """The aliases of a registration declared for an issuer that has none
+    built in: ``origins`` accept the ID token ``issuer`` issues for
+    ``audience``. Every URL must be HTTPS (``audience`` and ``origins`` bare
+    origins), and an origin of a built-in registration cannot be claimed.
+
+    Raises ``OidcError`` for a built-in issuer or an invalid URL.
+    """
+    if _built_in_registration(issuer) is not None:
+        raise OidcError("The issuer has a built-in registration")
+    validate_oidc_url(issuer)
+    _check_declared_origin(audience, _AUDIENCE_LABEL)
+    alias = RegisteredAudienceAlias(issuer=issuer, audience=audience)
+    return {_check_declared_origin(origin, _ALIAS_LABEL): alias for origin in origins}
+
+
+_AUDIENCE_LABEL = "The OIDC audience"
+_ALIAS_LABEL = "Each OIDC alias origin"
+
+
+def _check_declared_origin(value: str, label: str) -> NormalizedOrigin:
+    """``value`` as a bare HTTPS origin that no built-in registration names:
+    a declared audience or alias origin, which receives ID tokens.
+
+    Raises ``OidcError`` naming ``label`` otherwise.
+    """
+    key = normalized_origin(value)
+    # A trailing dot names the same DNS host under a key that the built-in
+    # origin check would not match.
+    if key is None or key[0] != "https" or key[1].endswith("."):
+        raise OidcError(f"{label} must be a bare HTTPS origin")
+    if key in _REGISTERED_ORIGINS:
+        raise OidcError(f"{label} must not be a built-in origin")
+    return key
 
 
 class OidcError(Exception):
@@ -208,7 +282,11 @@ class OidcError(Exception):
 
 def _oidc_config_from_env() -> OidcConfig:
     issuer = os.environ.get("VIBE_CLI_OIDC_ISSUER", _DEFAULT_ISSUER)
-    registration = _CLI_REGISTRATIONS.get(issuer)
+    registration: _CliRegistration | None = None
+    # Validated as typed: only then does a built-in issuer take its
+    # registration's spelling.
+    if issuer and (built_in := _built_in_registration(validate_oidc_url(issuer))):
+        issuer, registration = built_in
     client_id = os.environ.get(
         "VIBE_CLI_OIDC_CLIENT_ID",
         registration.client_id if registration is not None else "",
@@ -222,7 +300,6 @@ def _oidc_config_from_env() -> OidcConfig:
         "VIBE_CLI_OIDC_AUDIENCE",
         registration.audience if registration is not None else "",
     )
-    validate_oidc_url(issuer)
     validate_oidc_url(redirect, loopback=True)
     if audience:
         # The audience origin receives ID tokens: never over cleartext.
@@ -230,13 +307,54 @@ def _oidc_config_from_env() -> OidcConfig:
     scope = os.environ.get("VIBE_CLI_OIDC_SCOPE", "openid offline_access email profile")
     if "openid" not in scope.split():
         raise OidcError("OIDC scope must include openid")
+    web_origins = _origins_from_env("VIBE_CLI_OIDC_WEB_ORIGINS")
+    regional_api_origins = _origins_from_env("VIBE_CLI_OIDC_REGIONAL_API_ORIGINS")
+    if web_origins or regional_api_origins:
+        # Only for an issuer with no registration built in, with an audience
+        # that, like the origins, no built-in registration names.
+        if registration is not None:
+            raise OidcError(
+                "VIBE_CLI_OIDC_WEB_ORIGINS and VIBE_CLI_OIDC_REGIONAL_API_ORIGINS"
+                " apply only to an issuer with no built-in registration"
+            )
+        if not audience:
+            raise OidcError("Set VIBE_CLI_OIDC_AUDIENCE for the configured origins")
+        _check_declared_origin(audience, _AUDIENCE_LABEL)
+        web_origins = tuple(dict.fromkeys(map(_declared_origin_url, web_origins)))
+        regional_api_origins = tuple(
+            dict.fromkeys(map(_declared_origin_url, regional_api_origins))
+        )
     return OidcConfig(
         issuer=issuer,
         client_id=client_id,
         audience=audience,
         redirect_uri=redirect,
         scope=scope,
+        configured_web_origins=web_origins,
+        configured_regional_api_origins=regional_api_origins,
     )
+
+
+def _origins_from_env(name: str) -> tuple[str, ...]:
+    """The comma-separated values of ``name``, trimmed of ASCII spaces only.
+
+    Rejects control characters anywhere in the value so ``\\t``, ``\\r``,
+    ``\\n``, or NUL are never silently stripped away.
+    """
+    raw = os.environ.get(name, "")
+    if has_control_chars(raw):
+        raise OidcError(f"{name} must not contain control characters")
+    return tuple(value for part in raw.split(",") if (value := part.strip(" ")))
+
+
+def _declared_origin_url(value: str) -> str:
+    """``value`` as ``https://host[:port]`` once ``_check_declared_origin``
+    accepts it as an alias origin.
+    """
+    _, host, port = _check_declared_origin(value, _ALIAS_LABEL)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"https://{host}" if port == _HTTPS_PORT else f"https://{host}:{port}"
 
 
 def validate_oidc_url(
@@ -261,8 +379,8 @@ def validate_oidc_url(
     if (
         invalid_origin
         or invalid_scheme
-        or (parsed.query and not allow_query)
-        or parsed.fragment
+        or ("?" in value and not allow_query)
+        or "#" in value
     ):
         raise OidcError("OIDC URLs must use HTTPS (HTTP is allowed only on loopback)")
     if loopback and (not local or parsed.scheme != "http" or not port):
@@ -350,28 +468,35 @@ class OidcConfig:
     audience: str
     redirect_uri: str
     scope: str = "openid offline_access email profile"
+    # The first-party web and regional API origins that accept the ID token,
+    # for an issuer with no registration built in (VIBE_CLI_OIDC_WEB_ORIGINS,
+    # VIBE_CLI_OIDC_REGIONAL_API_ORIGINS). Rejected for a built-in issuer.
+    configured_web_origins: tuple[str, ...] = ()
+    configured_regional_api_origins: tuple[str, ...] = ()
 
-    def _matched_registration(self) -> _CliRegistration | None:
-        """The built-in registration matching both ``issuer`` and ``audience``."""
-        registration = _CLI_REGISTRATIONS.get(self.issuer)
-        if registration is None:
-            return None
+    def _alias_origins(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """The (web, regional API) origins that accept the ID token: the
+        configured ones for an issuer with no registration built in, else the
+        built-in registration's when ``audience`` is its audience, else none.
+        """
+        built_in = _built_in_registration(self.issuer)
+        if built_in is None:
+            return self.configured_web_origins, self.configured_regional_api_origins
+        _, registration = built_in
         audience_origin = normalized_origin(self.audience)
         if audience_origin is None or audience_origin != normalized_origin(
             registration.audience
         ):
-            return None
-        return registration
+            return (), ()
+        return registration.web_origins, registration.regional_api_origins
 
     @property
     def web_origins(self) -> tuple[str, ...]:
-        registration = self._matched_registration()
-        return registration.web_origins if registration is not None else ()
+        return self._alias_origins()[0]
 
     @property
     def regional_api_origins(self) -> tuple[str, ...]:
-        registration = self._matched_registration()
-        return registration.regional_api_origins if registration is not None else ()
+        return self._alias_origins()[1]
 
     @classmethod
     def from_env(cls) -> OidcConfig:

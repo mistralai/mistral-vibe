@@ -3,7 +3,6 @@ use serde_json::Value;
 use crate::core::step_protocol::{Observation, WarningCode};
 use crate::core::tools::external::ExternalToolCall;
 use crate::core::tools::result::is_model_visible;
-use crate::core::wire::content::ContentBlock;
 use crate::core::wire::tool::ToolResult;
 
 /// A `warning` when the post-tool-call hooks turned a tool result whose two
@@ -75,8 +74,8 @@ fn views_agree(result: &ToolResult) -> bool {
         .content()
         .iter()
         .filter(|block| is_model_visible(block))
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
+        .filter_map(|block| match block.block() {
+            rmcp::model::ContentBlock::Text(text) => Some(text.text.as_str()),
             _ => None,
         })
         .any(|text| {

@@ -133,7 +133,9 @@ fn a_click_on_the_model_opens_the_picker_while_a_turn_or_a_shell_command_runs() 
             since: vibe_rs::clock::now(),
         });
         if shell {
-            app.session.shell_operation_id = Some("shell-1".into());
+            app.session
+                .shell_operations
+                .push(vibe_rs::commands::shell::ShellOperation::new("shell-1"));
         }
 
         click(&mut app, x + 2, y);

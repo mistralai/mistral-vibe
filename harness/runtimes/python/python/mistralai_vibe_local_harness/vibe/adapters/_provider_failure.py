@@ -48,6 +48,7 @@ def read_provider_failure(error: BaseException) -> ProviderFailure:
         error_code=_provider_error_code(error),
         error_type=_provider_error_type(error),
         response=response,
+        body=_response_body(error),
     )
 
 
@@ -104,6 +105,8 @@ class ProviderFailure:
     """
     response: ProviderErrorResponse | None
     """The provider's error response, or ``None`` when it never answered."""
+    body: str | None = None
+    """The provider's error response body, when the adapter kept it."""
 
 
 @dataclass(frozen=True, slots=True)

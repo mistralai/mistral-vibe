@@ -14,10 +14,10 @@ use vibe_rs::shared_server::key::{logon_session_hex, rendezvous_key, KeyFields};
 use vibe_rs::shared_server::registry::LockState;
 use vibe_rs::shared_server::run_dir::Rendezvous;
 use vibe_rs::shared_server::spawn::{
-    after_suspended_start, spawn_failure_on, still_in_job, SuspendedStart,
+    after_suspended_start, spawn_failure_on, still_in_job, StillInJob, SuspendedStart,
 };
 use vibe_rs::shared_server::terminate::{filetime_to_unix_ms, force_check, ForceCheck};
-use vibe_rs::shared_server::{descends_from, FallbackReason, SharedEndpoint};
+use vibe_rs::shared_server::{descends_from, FallbackReason, SharedEndpoint, SpawnError};
 
 // Made-up SIDs: never a real account's.
 const USER: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
@@ -247,40 +247,54 @@ fn an_elevated_cli_or_one_whose_elevation_is_unknown_stays_private() {
 #[test]
 fn access_denied_names_the_job_only_when_the_job_refuses_breakaway() {
     let denied = std::io::Error::from_raw_os_error(5);
-    let FallbackReason::SpawnFailed(refused) = spawn_failure_on(&denied, true) else {
-        panic!("a failed start is spawn_failed");
+    let FallbackReason::SpawnFailed(refused, SpawnError::BreakawayDenied(5)) =
+        spawn_failure_on(&denied, true)
+    else {
+        panic!("a job that refuses breakaway is the cause");
     };
     assert!(refused.contains("job"));
-    // Not the job: a server binary this user cannot run keeps the system's message.
-    let FallbackReason::SpawnFailed(other) = spawn_failure_on(&denied, false) else {
-        panic!("a failed start is spawn_failed");
-    };
-    assert_eq!(other, denied.to_string());
+    // Not the job: a server binary this user cannot run keeps the system's message and code.
+    assert_eq!(
+        spawn_failure_on(&denied, false),
+        FallbackReason::SpawnFailed(denied.to_string(), SpawnError::Os(5))
+    );
     let missing = std::io::Error::from_raw_os_error(2);
     assert_eq!(
         spawn_failure_on(&missing, true),
-        FallbackReason::SpawnFailed(missing.to_string())
+        FallbackReason::SpawnFailed(missing.to_string(), SpawnError::Os(2))
     );
-    assert_eq!(FallbackReason::SpawnFailed(refused).code(), "spawn_failed");
+    assert_eq!(
+        FallbackReason::SpawnFailed(refused, SpawnError::BreakawayDenied(5)).code(),
+        "spawn_failed"
+    );
 }
 
 #[test]
 fn a_server_still_in_a_job_after_its_start_never_runs() {
     // Nested jobs: the immediate job let it break away, an outer one kept it.
-    assert_eq!(after_suspended_start(Ok(true)), SuspendedStart::Abandon);
+    assert_eq!(
+        after_suspended_start(Ok(true)),
+        SuspendedStart::Abandon(StillInJob::Held)
+    );
     assert_eq!(
         after_suspended_start(Err(std::io::Error::from_raw_os_error(6))),
-        SuspendedStart::Abandon
+        SuspendedStart::Abandon(StillInJob::Unknown(Some(6)))
     );
     assert_eq!(after_suspended_start(Ok(false)), SuspendedStart::Resume);
-    // Reported with D16's line, whatever this CLI's own job allows.
-    let held = spawn_failure_on(&still_in_job(), false);
+    // Reported with D16's line, whatever this CLI's own job allows, each with its own cause.
+    let held = spawn_failure_on(&still_in_job(StillInJob::Held), false);
+    let unknown = spawn_failure_on(&still_in_job(StillInJob::Unknown(Some(6))), false);
     let denied = spawn_failure_on(&std::io::Error::from_raw_os_error(5), true);
-    assert_eq!(held, denied);
-    let FallbackReason::SpawnFailed(line) = held else {
-        panic!("a failed start is spawn_failed");
+    assert_eq!(held.line(), denied.line());
+    assert_eq!(unknown.line(), denied.line());
+    let FallbackReason::SpawnFailed(line, SpawnError::HeldByJob) = held else {
+        panic!("an outer job held the server");
     };
     assert!(line.contains("break away"), "{line}");
+    assert!(matches!(
+        unknown,
+        FallbackReason::SpawnFailed(_, SpawnError::JobUnknown(Some(6)))
+    ));
 }
 
 /// Registered at 1 000 000 ms; the process opened for its pid started at `created`.
@@ -301,10 +315,15 @@ fn force_ends_this_users_process_that_started_before_its_held_registration() {
         check(USER, REGISTERED_MS + 900, LockState::Held),
         ForceCheck::End
     );
-    // A registration without `startedAt` goes by its lock and user.
+}
+
+#[test]
+fn force_ends_nothing_for_a_registration_without_a_start_time() {
+    // Every shared server writes `startedAt`: without it, the pid could name any process of the
+    // user, such as one a registration planted on Windows names.
     assert_eq!(
         force_check(USER, Ok(USER), Ok(REGISTERED_MS), None, &LockState::Held),
-        ForceCheck::End
+        ForceCheck::Refuse("its registration gives no start time to compare".to_owned())
     );
 }
 

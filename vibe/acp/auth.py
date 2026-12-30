@@ -13,6 +13,14 @@ from acp.schema import AuthenticateResponse, AuthMethodAgent
 import httpx2
 from keyring.errors import KeyringError
 
+from vibe.acp._dead_key_cleanup import (
+    DeadKeyCleanupContext,
+    OidcCustomerIdFetcher,
+    capture_rejected_api_key_fingerprint,
+    default_fetch_oidc_customer_id,
+    inspect_dead_legacy_api_key,
+    maybe_cleanup_dead_api_key,
+)
 from vibe.acp.exceptions import ConfigurationError, InternalError, InvalidRequestError
 from vibe.acp.oidc_setup import OidcPoll, OidcSetupError, OidcSetupPort
 from vibe.core.config import ProviderConfig
@@ -89,9 +97,9 @@ class ApiKeyPersister(Protocol):
     ) -> str: ...
 
 
+type ApiKeyRemover = Callable[[ProviderConfig], None]
 type OnboardingContextLoader = Callable[[], Awaitable[OnboardingContext]]
 type BrowserSignInServiceFactory = Callable[[ProviderConfig], BrowserSignInServicePort]
-type ApiKeyRemover = Callable[[ProviderConfig], None]
 type AuthMechanismLoader = Callable[[], AuthMechanism]
 type CredentialsPersister = Callable[
     [ProviderCredentialsPersistRequest], Awaitable[ProviderCredentialsPersistResult]
@@ -106,6 +114,12 @@ type CredentialsChangedHook = Callable[[], Awaitable[None]]
 class PendingBrowserSignIn:
     attempt: BrowserSignInAttempt
     provider: ProviderConfig
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingOidcSignIn:
+    provider: ProviderConfig
+    cleanup: DeadKeyCleanupContext | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +225,7 @@ class AcpAuthController:
         environ_before_dotenv_load: Mapping[str, str] | None = None,
         browser_opener: BrowserOpener = webbrowser.open,
         on_credentials_changed: CredentialsChangedHook | None = None,
+        oidc_customer_id_fetcher: OidcCustomerIdFetcher = default_fetch_oidc_customer_id,
         oidc_poll_interval: float = OIDC_POLL_SECONDS,
     ) -> None:
         self._load_context = context_loader
@@ -229,9 +244,102 @@ class AcpAuthController:
         self._pending: dict[str, PendingBrowserSignIn] = {}
         self._open_browser = browser_opener
         self._on_credentials_changed = on_credentials_changed
+        self._fetch_oidc_customer_id = oidc_customer_id_fetcher
         self._oidc_poll_interval = oidc_poll_interval
         # The app server runs one OIDC attempt at a time.
-        self._pending_oidc: dict[str, ProviderConfig] = {}
+        self._pending_oidc: dict[str, _PendingOidcSignIn] = {}
+        # Providers whose active credential was rejected (HTTP 401 /
+        # UNAUTHORIZED) on this connection so `authenticate("browser-auth")`
+        # runs re-auth instead of short-circuiting on the stale local credential.
+        self._reauth_required_providers: set[str | None] = set()
+        # Per-provider SHA-256 fingerprint of the active durable API key that
+        # failed with 401. Missing means the rejected key could not be
+        # identified (fail closed: dead-key cleanup leaves storage alone).
+        self._rejected_api_key_fingerprints: dict[str | None, bytes] = {}
+        self._auth_rejection_generation = 0
+
+    @property
+    def reauth_required(self) -> bool:
+        return bool(self._reauth_required_providers)
+
+    @property
+    def auth_rejection_generation(self) -> int:
+        return self._auth_rejection_generation
+
+    def note_auth_required(
+        self,
+        provider_name: str | None = None,
+        *,
+        rejected_api_key_fingerprint: bytes | None = None,
+    ) -> None:
+        self._reauth_required_providers.add(provider_name)
+        self._auth_rejection_generation += 1
+        if rejected_api_key_fingerprint is not None:
+            self._rejected_api_key_fingerprints[provider_name] = (
+                rejected_api_key_fingerprint
+            )
+        else:
+            self._rejected_api_key_fingerprints.pop(provider_name, None)
+
+    async def record_auth_required(self, provider_name: str | None = None) -> None:
+        self.note_auth_required(provider_name)
+        if provider_name is None:
+            return
+        generation = self._auth_rejection_generation
+        try:
+            context = await self._load_context()
+        except Exception:
+            return
+        if context.provider.name != provider_name:
+            return
+        fingerprint = await capture_rejected_api_key_fingerprint(
+            context,
+            initial_environment=self._initial_environment,
+            uses_oidc=self._uses_oidc(context),
+        )
+        if (
+            fingerprint is not None
+            and self._auth_rejection_generation == generation
+            and provider_name in self._reauth_required_providers
+        ):
+            self._rejected_api_key_fingerprints[provider_name] = fingerprint
+
+    def clear_auth_required(
+        self,
+        provider_name: str | None = None,
+        *,
+        clear_unspecified: bool = False,
+        expected_generation: int | None = None,
+    ) -> None:
+        if (
+            expected_generation is not None
+            and expected_generation != self._auth_rejection_generation
+        ):
+            return
+        if provider_name is None:
+            self._reauth_required_providers.clear()
+            self._rejected_api_key_fingerprints.clear()
+            return
+        self._reauth_required_providers.discard(provider_name)
+        self._rejected_api_key_fingerprints.pop(provider_name, None)
+        if clear_unspecified:
+            self._reauth_required_providers.discard(None)
+            self._rejected_api_key_fingerprints.pop(None, None)
+
+    def _needs_reauth(self, provider: ProviderConfig) -> bool:
+        return (
+            None in self._reauth_required_providers
+            or provider.name in self._reauth_required_providers
+        )
+
+    async def active_provider_name(self) -> str:
+        return (await self._load_context()).provider.name
+
+    async def can_skip_initial_auth(self) -> bool:
+        context = await self._load_context()
+        if self._needs_reauth(context.provider):
+            return False
+        return (await self._assess_state(context)).can_use_active_provider
 
     async def aclose(self) -> None:
         await self._cancel_pending_oidc()
@@ -375,6 +483,7 @@ class AcpAuthController:
                     )
                 except OSError as exc:
                     raise InternalError(f"Failed to sign out: {exc}") from exc
+            self.clear_auth_required()
         finally:
             await self._credentials_changed()
 
@@ -392,18 +501,24 @@ class AcpAuthController:
             raise InvalidRequestError(f"Unsupported browser auth action: {action}")
         context = await self._enabled_context()
         provider = self._resolve_sign_in_provider(arguments, context)
+        needs_reauth = self._needs_reauth(context.provider)
         # Some ACP clients call authenticate on every connection. The stored
         # credential belongs to the tenant configured on the active provider, so
-        # a request for that same tenant has nothing to sign in to. One context
-        # load backs the tenant check and the state assessment, so both describe
-        # the same config even if the files change mid-request.
+        # a request for that same tenant has nothing to sign in to unless that
+        # credential was rejected (HTTP 401 / UNAUTHORIZED) on this connection.
+        # One context load backs the tenant check and the state assessment, so
+        # both describe the same config even if the files change mid-request.
         if (
             is_same_tenant(provider, context.provider)
+            and not needs_reauth
             and (await self._assess_state(context)).can_use_active_provider
         ):
             return AuthenticateResponse()
         if self._signs_in_with_oidc(provider, context):
-            return await self._authenticate_browser_oidc(provider)
+            cleanup = await self._dead_key_cleanup_context(
+                context, provider, was_reauth_after_401=needs_reauth
+            )
+            return await self._authenticate_browser_oidc(provider, cleanup=cleanup)
         await self._cancel_pending_oidc()
         service = self._service_factory(provider)
         try:
@@ -433,7 +548,12 @@ class AcpAuthController:
         context = await self._enabled_context()
         provider = self._resolve_sign_in_provider(arguments, context)
         if self._signs_in_with_oidc(provider, context):
-            return await self._start_delegated_oidc(provider)
+            cleanup = await self._dead_key_cleanup_context(
+                context,
+                provider,
+                was_reauth_after_401=self._needs_reauth(context.provider),
+            )
+            return await self._start_delegated_oidc(provider, cleanup=cleanup)
         await self._cancel_pending_oidc()
         service = self._service_factory(provider)
         try:
@@ -459,9 +579,9 @@ class AcpAuthController:
         attempt_id = arguments.get("attemptId") or arguments.get("attempt_id")
         if not isinstance(attempt_id, str) or not attempt_id:
             raise InvalidRequestError("Missing browser sign-in attempt ID.")
-        oidc_provider = self._pending_oidc.get(attempt_id)
-        if oidc_provider is not None:
-            return await self._complete_delegated_oidc(attempt_id, oidc_provider)
+        pending_oidc = self._pending_oidc.get(attempt_id)
+        if pending_oidc is not None:
+            return await self._complete_delegated_oidc(attempt_id, pending_oidc)
         pending = self._pending.get(attempt_id)
         if pending is None:
             raise InvalidRequestError(f"Unknown browser sign-in attempt: {attempt_id}")
@@ -503,13 +623,14 @@ class AcpAuthController:
         )
 
     async def _authenticate_browser_oidc(
-        self, provider: ProviderConfig
+        self, provider: ProviderConfig, *, cleanup: DeadKeyCleanupContext | None = None
     ) -> AuthenticateResponse:
         self._pending.clear()
         # Non-delegated browser-auth opens the browser on this host directly,
         # with no client surface to display a device user code.
         attempt_id = await self._start_oidc(flow="browser")
-        self._pending_oidc = {attempt_id: provider}
+        pending = _PendingOidcSignIn(provider=provider, cleanup=cleanup)
+        self._pending_oidc = {attempt_id: pending}
         try:
             _poll, url = await self._oidc_sign_in_poll(attempt_id)
             self._open_browser_or_raise(url)
@@ -524,18 +645,20 @@ class AcpAuthController:
             raise
         if self._pending_oidc.pop(attempt_id, None) is None:
             raise InternalError("OIDC sign-in was cancelled.")
-        meta = await self._finish_oidc_sign_in(provider)
+        meta = await self._finish_oidc_sign_in(provider, cleanup=pending.cleanup)
         return AuthenticateResponse(
             field_meta={"browser-auth": {**meta, "status": "completed"}}
         )
 
     async def _start_delegated_oidc(
-        self, provider: ProviderConfig
+        self, provider: ProviderConfig, *, cleanup: DeadKeyCleanupContext | None = None
     ) -> AuthenticateResponse:
         self._pending.clear()
         started_at = datetime.now(UTC)
         attempt_id = await self._start_oidc(flow="auto", delegated=True)
-        self._pending_oidc = {attempt_id: provider}
+        self._pending_oidc = {
+            attempt_id: _PendingOidcSignIn(provider=provider, cleanup=cleanup)
+        }
         try:
             poll, url = await self._oidc_sign_in_poll(attempt_id)
         except OidcSetupError as exc:
@@ -572,7 +695,7 @@ class AcpAuthController:
         return AuthenticateResponse(field_meta={"browser-auth-delegated": meta})
 
     async def _complete_delegated_oidc(
-        self, attempt_id: str, provider: ProviderConfig
+        self, attempt_id: str, pending: _PendingOidcSignIn
     ) -> AuthenticateResponse:
         try:
             await self._poll_oidc(attempt_id, until_completed=True)
@@ -586,7 +709,9 @@ class AcpAuthController:
             raise
         if self._pending_oidc.pop(attempt_id, None) is None:
             raise InvalidRequestError("OIDC sign-in was cancelled.")
-        meta = await self._finish_oidc_sign_in(provider)
+        meta = await self._finish_oidc_sign_in(
+            pending.provider, cleanup=pending.cleanup
+        )
         return AuthenticateResponse(
             field_meta={
                 "browser-auth-delegated": {
@@ -595,6 +720,24 @@ class AcpAuthController:
                     "status": "completed",
                 }
             }
+        )
+
+    async def _dead_key_cleanup_context(
+        self,
+        context: OnboardingContext,
+        target_provider: ProviderConfig,
+        *,
+        was_reauth_after_401: bool,
+    ) -> DeadKeyCleanupContext | None:
+        return await inspect_dead_legacy_api_key(
+            context,
+            target_provider,
+            initial_environment=self._initial_environment,
+            uses_oidc=self._uses_oidc(context),
+            was_reauth_after_401=was_reauth_after_401,
+            rejected_key_fingerprint=self._rejected_api_key_fingerprints.get(
+                context.provider.name
+            ),
         )
 
     async def _start_oidc(
@@ -641,13 +784,19 @@ class AcpAuthController:
         if not opened:
             raise InternalError("Failed to open browser for sign-in.")
 
-    async def _finish_oidc_sign_in(self, provider: ProviderConfig) -> dict[str, str]:
+    async def _finish_oidc_sign_in(
+        self, provider: ProviderConfig, *, cleanup: DeadKeyCleanupContext | None = None
+    ) -> dict[str, str]:
         # Tokens and auth_mechanism.json are already stored once polling
-        # completes; rebind live connections even if persisting provider
-        # settings raises.
+        # completes; rebind live connections and clear re-auth state even if
+        # persisting provider settings raises.
         try:
+            await maybe_cleanup_dead_api_key(
+                cleanup, fetch_oidc_customer_id=self._fetch_oidc_customer_id
+            )
             return await self._persist_provider_settings(provider, api_key=None)
         finally:
+            self.clear_auth_required(provider.name, clear_unspecified=True)
             await self._credentials_changed()
 
     async def _credentials_changed(self) -> None:
@@ -668,6 +817,7 @@ class AcpAuthController:
         try:
             settings_meta = await self._persist_provider_settings(provider, api_key)
         finally:
+            self.clear_auth_required(provider.name, clear_unspecified=True)
             await self._credentials_changed()
         return {"persistResult": persist_result, **settings_meta}
 

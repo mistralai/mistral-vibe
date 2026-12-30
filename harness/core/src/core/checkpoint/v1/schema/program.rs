@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::core::features::programmatic_tool_calling::{ProgramFunctionRecord, ProgrammaticName};
+use crate::core::features::programmatic_tool_calling::{ProgrammaticName, ToolFunction};
 use crate::core::tools::external::{ExternalTool, RuntimeBuiltinToolName};
+use crate::core::wire::message::UnknownFields;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub(in crate::core::checkpoint::v1) enum CheckpointRuntimeBuiltinToolName {
@@ -139,27 +140,35 @@ impl CheckpointRuntimeBuiltinToolName {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub(in crate::core::checkpoint::v1) enum CheckpointExternalTool {
     RuntimeBuiltin {
         name: CheckpointRuntimeBuiltinToolName,
         arguments: Value,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
     Provided {
         group_name: String,
         tool_name: String,
         arguments: Value,
+        #[serde(flatten)]
+        unknown: UnknownFields,
     },
 }
 
 impl CheckpointExternalTool {
-    pub(in crate::core::checkpoint::v1) fn capture(tool: &ExternalTool) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(
+        tool: &ExternalTool,
+        kept: &UnknownFields,
+    ) -> Self {
         match tool {
             ExternalTool::RuntimeBuiltin {
                 name, arguments, ..
             } => Self::RuntimeBuiltin {
                 name: CheckpointRuntimeBuiltinToolName::capture(name),
                 arguments: arguments.clone(),
+                unknown: kept.clone(),
             },
             ExternalTool::Provided {
                 group_name,
@@ -170,74 +179,100 @@ impl CheckpointExternalTool {
                 group_name: group_name.clone(),
                 tool_name: tool_name.clone(),
                 arguments: arguments.clone(),
+                unknown: kept.clone(),
             },
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self, invocation_name: String) -> ExternalTool {
+    pub(in crate::core::checkpoint::v1) fn restore(
+        self,
+        invocation_name: String,
+    ) -> (ExternalTool, UnknownFields) {
         match self {
-            Self::RuntimeBuiltin { name, arguments } => ExternalTool::RuntimeBuiltin {
-                name: name.restore(&invocation_name),
-                invocation_name,
+            Self::RuntimeBuiltin {
+                name,
                 arguments,
-            },
+                unknown,
+            } => (
+                ExternalTool::RuntimeBuiltin {
+                    name: name.restore(&invocation_name),
+                    invocation_name,
+                    arguments,
+                },
+                unknown,
+            ),
             Self::Provided {
                 group_name,
                 tool_name,
                 arguments,
-            } => ExternalTool::Provided {
-                group_name,
-                tool_name,
-                invocation_name,
-                arguments,
-            },
+                unknown,
+            } => (
+                ExternalTool::Provided {
+                    group_name,
+                    tool_name,
+                    invocation_name,
+                    arguments,
+                },
+                unknown,
+            ),
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointProgramFunction {
     name: String,
     arguments: Value,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointProgramFunction {
-    pub(in crate::core::checkpoint::v1) fn capture(function: &ProgramFunctionRecord) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(function: &ToolFunction) -> Self {
         Self {
             name: function.name.clone(),
             arguments: function.arguments.clone(),
+            unknown: function.unknown.clone(),
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self) -> ProgramFunctionRecord {
-        ProgramFunctionRecord {
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> ToolFunction {
+        ToolFunction {
             name: self.name,
             arguments: self.arguments,
+            unknown: self.unknown,
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub(in crate::core::checkpoint::v1) struct CheckpointProgrammaticName {
     namespace: String,
     name: String,
+    #[serde(flatten)]
+    unknown: UnknownFields,
 }
 
 impl CheckpointProgrammaticName {
-    pub(in crate::core::checkpoint::v1) fn capture(name: &ProgrammaticName) -> Self {
+    pub(in crate::core::checkpoint::v1) fn capture(
+        name: &ProgrammaticName,
+        kept: &UnknownFields,
+    ) -> Self {
         Self {
             namespace: name.namespace.clone(),
             name: name.name.clone(),
+            unknown: kept.clone(),
         }
     }
 
-    pub(in crate::core::checkpoint::v1) fn restore(self) -> ProgrammaticName {
-        ProgrammaticName {
-            namespace: self.namespace,
-            name: self.name,
-        }
+    pub(in crate::core::checkpoint::v1) fn restore(self) -> (ProgrammaticName, UnknownFields) {
+        (
+            ProgrammaticName {
+                namespace: self.namespace,
+                name: self.name,
+            },
+            self.unknown,
+        )
     }
 }
 

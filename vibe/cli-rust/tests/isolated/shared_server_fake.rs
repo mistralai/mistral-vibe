@@ -10,21 +10,28 @@ use serde_json::{json, Value};
 use vibe_rs::server::Launch;
 use vibe_rs::shared_server::{rendezvous_for, resolved_vibe_home};
 
-/// What the fake does: `serve`, `slow_start`, `refuse`, `refuse_silent`, `hang`, `mismatch`,
-/// `drain_once`, `drain_always`, `init_error`.
-pub const MODE_ENV: &str = "FAKE_SHARED_MODE";
+/// What the fake does: `serve`, `slow_start`, `slow_answer`, `refuse`, `refuse_silent`, `hang`,
+/// `mismatch`, `drain_once`, `drain_always`, `init_error`, `lost_once`; after the first
+/// `session/resume` it answers, `close_after_resume` stops, `truncate_after_resume` dies
+/// mid-frame, `freeze_after_resume` hangs; `hold_resume` never answers a `session/resume` but
+/// keeps reading, so it sees the client hang up.
+/// A `VIBE_*` name: the server starts from an allow-list of this terminal's variables.
+pub const MODE_ENV: &str = "VIBE_TEST_FAKE_SHARED_MODE";
 const LIFETIME: Duration = Duration::from_secs(40);
 /// Longer than the hello timeout, between accepting and answering.
 pub const SLOW_START: Duration = Duration::from_secs(6);
+pub const SLOW_ANSWER: Duration = Duration::from_secs(13);
+const REPLACEMENT_BIND_DELAY: Duration = Duration::from_secs(1);
 
 /// The fake behind `sh`, which turns the server's `--shared --build B --run-dir D` into variables.
+/// `NEXTEST` is set again: the allow-list leaves it behind, and this binary refuses to run without.
 pub fn launch(helper: &str) -> Launch {
     let exe = std::env::current_exe()
         .unwrap()
         .to_string_lossy()
         .into_owned();
     let script = format!(
-        "FAKE_BUILD=\"$3\" FAKE_RUN_DIR=\"$5\" exec \"$0\" --ignored --exact {helper} --nocapture"
+        "NEXTEST=1 FAKE_BUILD=\"$3\" FAKE_RUN_DIR=\"$5\" exec \"$0\" --ignored --exact {helper} --nocapture"
     );
     Launch {
         program: "/bin/sh".into(),
@@ -85,14 +92,26 @@ pub fn serve() {
             std::process::exit(78);
         }
         "refuse_silent" => std::process::exit(78),
+        // The first replacement for a stuck server loses, as a real one can once it
+        // retires the holder but then fails its own checks: the second must retry past
+        // it, not dial the still-answering-nothing stuck server for a whole deadline.
+        "lost_once" if !vibe_home.join("lost-once").exists() => {
+            std::fs::write(vibe_home.join("lost-once"), "").unwrap();
+            std::process::exit(75);
+        }
         _ => {}
     }
-    let lock = std::fs::File::create(run_dir.join(format!("{}.lock", rendezvous.key))).unwrap();
+    let socket = run_dir.join(format!("{}.sock", rendezvous.key));
+    let lock_path = run_dir.join(format!("{}.lock", rendezvous.key));
+    retire_if_stuck(&socket, &lock_path);
+    let lock = std::fs::File::create(&lock_path).unwrap();
     // SAFETY: a descriptor this process owns.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         std::process::exit(75);
     }
-    let socket = run_dir.join(format!("{}.sock", rendezvous.key));
+    if std::env::var_os(vibe_rs::shared_server::spawn::REPLACE_STUCK_ENV).is_some() {
+        std::thread::sleep(REPLACEMENT_BIND_DELAY);
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).unwrap();
     // P2's server accepts as soon as it listens, but answers only once its services are up.
@@ -117,6 +136,19 @@ pub fn serve() {
     drop(lock);
 }
 
+fn retire_if_stuck(socket: &Path, lock: &Path) {
+    let Ok(millis) = std::env::var(vibe_rs::shared_server::spawn::REPLACE_STUCK_ENV) else {
+        return;
+    };
+    let stuck_after = Duration::from_millis(millis.parse().unwrap());
+    let endpoint = vibe_rs::shared_server::SharedEndpoint::Socket(socket.to_path_buf());
+    let now = std::time::SystemTime::now();
+    let untouched = vibe_rs::shared_server::heartbeat::untouched_for(&endpoint, now);
+    if vibe_rs::shared_server::heartbeat::is_stuck(untouched, stuck_after) {
+        let _ = std::fs::remove_file(lock);
+    }
+}
+
 fn answer(stream: UnixStream, vibe_home: &Path, socket: &Path) {
     let mut writer = stream.try_clone().unwrap();
     let mut lines = BufReader::new(stream).lines();
@@ -125,6 +157,9 @@ fn answer(stream: UnixStream, vibe_home: &Path, socket: &Path) {
     };
     let hello: Value = serde_json::from_str(&hello).unwrap();
     let mode = mode();
+    if mode == "slow_answer" {
+        std::thread::sleep(SLOW_ANSWER);
+    }
     match (mode.as_str(), hello["intent"].as_str()) {
         ("hang", _) => {
             std::thread::sleep(LIFETIME);
@@ -192,13 +227,73 @@ fn answer(stream: UnixStream, vibe_home: &Path, socket: &Path) {
             );
             continue;
         }
+        let method = request["method"].as_str().unwrap_or_default();
+        append(
+            &vibe_home.join("fake-requests"),
+            &format!(
+                "{}\n",
+                json!({"pid": std::process::id(), "method": method, "params": request["params"]})
+            ),
+        );
+        if mode == "hold_resume" && method == "session/resume" {
+            continue;
+        }
+        let result = match method {
+            "session/start" => json!({"state": {"session": {"id": "warm-up"}}}),
+            "session/resume" => {
+                json!({"state": {"session": {"id": request["params"]["sessionId"]}}})
+            }
+            _ => json!({}),
+        };
         line(
             &mut writer,
-            json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": id, "result": result}),
         );
+        if method == "session/resume" {
+            after_resume(&mode, &mut writer, vibe_home);
+        }
     }
     // The client hung up.
     append(&vibe_home.join("fake-closed"), "closed\n");
+}
+
+/// The first server to answer a resume ends as its mode says; the servers after it serve.
+fn after_resume(mode: &str, writer: &mut UnixStream, vibe_home: &Path) {
+    let once = vibe_home.join("ended-once");
+    if once.exists() {
+        return;
+    }
+    match mode {
+        "close_after_resume" => {
+            std::fs::write(once, "").unwrap();
+            let closing =
+                json!({"jsonrpc": "2.0", "method": "server/closing", "params": {"reason": "stop"}});
+            line(writer, closing);
+            std::process::exit(0);
+        }
+        "truncate_after_resume" => {
+            std::fs::write(once, "").unwrap();
+            let _ = writer.write_all(br#"{"jsonrpc":"2.0","method":"server/clos"#);
+            let _ = writer.flush();
+            std::process::exit(0);
+        }
+        "freeze_after_resume" => {
+            std::fs::write(once, "").unwrap();
+            std::thread::sleep(LIFETIME);
+        }
+        _ => {}
+    }
+}
+
+/// The requests the fake `pid` got for `method`, as their params.
+pub fn requests(vibe_home: &Path, pid: u32, method: &str) -> Vec<Value> {
+    std::fs::read_to_string(vibe_home.join("fake-requests"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|request| request["pid"] == pid && request["method"] == method)
+        .map(|request| request["params"].clone())
+        .collect()
 }
 
 fn line(writer: &mut UnixStream, value: Value) {

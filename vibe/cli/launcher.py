@@ -201,8 +201,9 @@ def _shared_build_env(env: dict[str, str], *, bundled: bool) -> dict[str, str]:
 
 def _flag_may_be_on(env: dict[str, str]) -> bool:
     """The variable, or the startup cache `vibe-rs` decides from, may turn
-    the shared server on. `vibe-rs` applies the real precedence; a wrong yes
-    here only costs the hash.
+    the shared server on: for any account the cache keeps, as only `vibe-rs`
+    knows which one this launch uses. `vibe-rs` applies the real precedence;
+    a wrong yes here only costs the hash.
     """
     if env.get(_FLAG_ENV, "").lower() in _TRUE:
         return True
@@ -214,10 +215,12 @@ def _flag_may_be_on(env: dict[str, str]) -> bool:
         return False
     key = b'"sharedAppServer"'
     start = cache.find(key)
-    if start < 0:
-        return False
-    rest = cache[start + len(key) :].lstrip()
-    return rest.startswith(b":") and rest[1:].lstrip().startswith(b"true")
+    while start >= 0:
+        rest = cache[start + len(key) :].lstrip()
+        if rest.startswith(b":") and rest[1:].lstrip().startswith(b"true"):
+            return True
+        start = cache.find(key, start + len(key))
+    return False
 
 
 def _build_release() -> None:

@@ -10,7 +10,7 @@ use crate::core::features::compaction::{
 };
 use crate::core::features::notifications::Notification;
 use crate::core::features::repeated_tool_failure::{ProgramCalls, ProgramLimit};
-use crate::core::features::usage::CommittedTokenUsage;
+use crate::core::features::usage::{CommittedTokenUsage, TokenTotal};
 use crate::core::hooks::HookPoint;
 use crate::core::hooks::HookToolKey;
 use crate::core::model_context::ModelContext;
@@ -31,7 +31,7 @@ use crate::core::tools::resolved::ResolvedTools;
 use crate::core::turn::PendingLifecycleHook;
 use crate::core::turn::TurnOutcome;
 use crate::core::wire::content::ContentBlock;
-use crate::core::wire::message::{Message, StoredMessage};
+use crate::core::wire::message::{Message, StoredMessage, UnknownFields};
 use crate::core::wire::user_message::OutputType;
 
 /// Private Core state.
@@ -46,6 +46,8 @@ pub(crate) struct HarnessState {
     pub(crate) compiled: Arc<CompiledConfig>,
     pub context: ModelContext,
     pub compaction_count: u64,
+    /// Fields a newer build wrote on the checkpoint root, written back as they were (ADR 0044).
+    pub(crate) unknown: crate::core::wire::message::UnknownFields,
     /// The provider-reported context size (input + output tokens) of the
     /// most recent agent completion, when the provider reported usage.
     ///
@@ -72,11 +74,11 @@ pub(crate) struct HarnessState {
     pub rebuilt_since_reply: bool,
     /// Tokens of the replies committed to the context and of successful
     /// compactions. `None` until a committed call reports usage.
-    pub committed_token_usage: Option<CommittedTokenUsage>,
+    pub committed_token_usage: Option<TokenTotal>,
     /// Tokens of the current or latest Turn's committed replies and of the
     /// automatic compactions inside it. `None` from the start of a Turn until
     /// one of its committed calls reports usage.
-    pub turn_token_usage: Option<CommittedTokenUsage>,
+    pub turn_token_usage: Option<TokenTotal>,
     pub turn: TurnState,
     /// The last turn to reach a terminal state.
     ///
@@ -273,7 +275,7 @@ impl HarnessState {
     pub(crate) fn active(&self) -> Option<&ActiveTurn> {
         match &self.turn {
             TurnState::Active(active) => Some(active),
-            TurnState::Idle
+            TurnState::Idle { .. }
             | TurnState::PostCompaction(_)
             | TurnState::Compacting { .. }
             | TurnState::Terminal { .. } => None,
@@ -283,7 +285,7 @@ impl HarnessState {
     pub(crate) fn active_mut(&mut self) -> Option<&mut ActiveTurn> {
         match &mut self.turn {
             TurnState::Active(active) => Some(active),
-            TurnState::Idle
+            TurnState::Idle { .. }
             | TurnState::PostCompaction(_)
             | TurnState::Compacting { .. }
             | TurnState::Terminal { .. } => None,
@@ -310,7 +312,7 @@ impl HarnessState {
 
     pub(crate) fn command_state(&self) -> CommandState {
         match self.turn {
-            TurnState::Idle | TurnState::Terminal { .. } => CommandState::Idle,
+            TurnState::Idle { .. } | TurnState::Terminal { .. } => CommandState::Idle,
             TurnState::PostCompaction(_) | TurnState::Compacting { .. } => CommandState::Compacting,
             TurnState::Active(_) => CommandState::Running,
         }
@@ -325,9 +327,9 @@ impl HarnessState {
 
     pub(crate) fn pending_actions(&self) -> Vec<Action> {
         match &self.turn {
-            TurnState::Idle | TurnState::Terminal { .. } => Vec::new(),
+            TurnState::Idle { .. } | TurnState::Terminal { .. } => Vec::new(),
             TurnState::PostCompaction(hook) => vec![hook.action(None)],
-            TurnState::Compacting { pending } => vec![completion_action(
+            TurnState::Compacting { pending, .. } => vec![completion_action(
                 self,
                 pending.action_id().to_string(),
                 None,
@@ -337,7 +339,7 @@ impl HarnessState {
             )],
             TurnState::Active(active) => match &active.phase {
                 ActivePhase::PostCompaction(hook) => vec![hook.action(Some(&active.turn_id))],
-                ActivePhase::AwaitingCompletion { action_id } => vec![completion_action(
+                ActivePhase::AwaitingCompletion { action_id, .. } => vec![completion_action(
                     self,
                     action_id.clone(),
                     Some(active.turn_id.clone()),
@@ -345,7 +347,7 @@ impl HarnessState {
                     active.iterations,
                     active.output_type.clone(),
                 )],
-                ActivePhase::AwaitingCompaction { pending } => vec![completion_action(
+                ActivePhase::AwaitingCompaction { pending, .. } => vec![completion_action(
                     self,
                     pending.action_id().to_string(),
                     Some(active.turn_id.clone()),
@@ -354,7 +356,7 @@ impl HarnessState {
                     // A compaction summary answers in its own text envelope.
                     None,
                 )],
-                ActivePhase::AwaitingHook { pending } => {
+                ActivePhase::AwaitingHook { pending, .. } => {
                     vec![pending.action(&active.turn_id)]
                 }
                 ActivePhase::AwaitingToolBatch { batch, .. } => {
@@ -366,13 +368,27 @@ impl HarnessState {
 
     pub(crate) fn pending_compaction(&self) -> Option<&PendingCompaction> {
         match &self.turn {
-            TurnState::Compacting { pending } => Some(pending),
+            TurnState::Compacting { pending, .. } => Some(pending),
             TurnState::Active(ActiveTurn {
-                phase: ActivePhase::AwaitingCompaction { pending },
+                phase: ActivePhase::AwaitingCompaction { pending, .. },
                 ..
             }) => Some(pending),
             TurnState::PostCompaction(_)
-            | TurnState::Idle
+            | TurnState::Idle { .. }
+            | TurnState::Active(_)
+            | TurnState::Terminal { .. } => None,
+        }
+    }
+
+    pub(crate) fn pending_compaction_mut(&mut self) -> Option<&mut PendingCompaction> {
+        match &mut self.turn {
+            TurnState::Compacting { pending, .. } => Some(pending),
+            TurnState::Active(ActiveTurn {
+                phase: ActivePhase::AwaitingCompaction { pending, .. },
+                ..
+            }) => Some(pending),
+            TurnState::PostCompaction(_)
+            | TurnState::Idle { .. }
             | TurnState::Active(_)
             | TurnState::Terminal { .. } => None,
         }
@@ -451,7 +467,7 @@ impl HarnessState {
 
     pub(crate) fn inspection(&self) -> StateInspection {
         let status = match &self.turn {
-            TurnState::Idle => SessionStatus::Idle,
+            TurnState::Idle { .. } => SessionStatus::Idle,
             TurnState::PostCompaction(_) | TurnState::Compacting { .. } => {
                 SessionStatus::Compacting
             }
@@ -531,9 +547,12 @@ impl HarnessState {
             last_turn_id: self.last_finished_turn_id.clone(),
             pending_actions,
             message_count: self.context.message_count(),
-            token_usage: self.committed_token_usage,
+            token_usage: self
+                .committed_token_usage
+                .as_ref()
+                .map(|total| total.counts),
             context_tokens: self.last_reported_context_tokens,
-            turn_token_usage: self.turn_token_usage,
+            turn_token_usage: self.turn_token_usage.as_ref().map(|total| total.counts),
         }
     }
 
@@ -546,28 +565,28 @@ impl HarnessState {
                 TurnState::PostCompaction(hook) => Ok(Turn::Compacting {
                     trigger: hook.input.trigger,
                 }),
-                TurnState::Compacting { pending } => Ok(Turn::Compacting {
+                TurnState::Compacting { pending, .. } => Ok(Turn::Compacting {
                     trigger: pending.trigger(),
                 }),
-                TurnState::Idle | TurnState::Terminal { .. } => Err(CoreError::invariant(
+                TurnState::Idle { .. } | TurnState::Terminal { .. } => Err(CoreError::invariant(
                     "session has pending actions but no pending turn state",
                 )),
             };
         }
         Ok(match &self.turn {
-            TurnState::Idle => Turn::Idle,
+            TurnState::Idle { .. } => Turn::Idle,
             TurnState::PostCompaction(hook) => Turn::Compacting {
                 trigger: hook.input.trigger,
             },
-            TurnState::Compacting { pending } => Turn::Compacting {
+            TurnState::Compacting { pending, .. } => Turn::Compacting {
                 trigger: pending.trigger(),
             },
             TurnState::Active(active) => Turn::Running {
                 turn_id: active.turn_id.clone(),
             },
-            TurnState::Terminal { turn_id, outcome } => {
-                terminal_turn(turn_id.clone(), outcome.clone())
-            }
+            TurnState::Terminal {
+                turn_id, outcome, ..
+            } => terminal_turn(turn_id.clone(), outcome.clone()),
         })
     }
 
@@ -577,32 +596,35 @@ impl HarnessState {
     /// already shown. A turn that ends before its next model call -- an
     /// interruption, a failure, or the iteration cap -- would otherwise drop it
     /// with the active turn, leaving the user looking at a message the model
-    /// never received. Committing it here keeps model context consistent with
-    /// the history the user sees, so the next turn's model call carries it.
-    /// Pending context follows the same rule.
+    /// never received. Committing any undelivered user steering (and context
+    /// before it) to the ended turn keeps model context consistent with user
+    /// history, while trailing undelivered context waits ahead of the next turn
+    /// so its pre-agent hook and idle context turns see it.
     ///
     /// A turn that ends while its pre-agent hook decides never committed its own
-    /// user message, so the steering it took ends with that message.
+    /// user message, so the steering it took ends with that message while its
+    /// pending context still waits ahead of the next turn.
     pub(crate) fn finish_turn(&mut self, outcome: TurnOutcome) -> Result<String, CoreError> {
-        let turn_id = match std::mem::replace(&mut self.turn, TurnState::Idle) {
+        let turn_id = match std::mem::replace(&mut self.turn, TurnState::idle()) {
             TurnState::Active(mut active) => {
                 let awaiting_hook = active.is_awaiting_pre_agent_hook();
-                let context = std::mem::take(&mut active.pending_context);
-                if !context.is_empty() {
-                    if awaiting_hook {
-                        // The turn ends before its message enters the model
-                        // context, so its context precedes the next turn instead.
-                        self.ensure_system_prompt();
-                        for message in context {
-                            self.context.push_before_next_turn(message)?;
-                        }
-                    } else {
-                        self.context.extend_current_turn(context);
-                    }
-                }
+                let mut trailing_context = std::mem::take(&mut active.pending_context);
                 let steering = self.pending_input.take_steering();
                 if !awaiting_hook {
-                    self.context.extend_current_turn(steering);
+                    trailing_context.extend(steering);
+                    if let Some(last_visible) = trailing_context
+                        .iter()
+                        .rposition(|message| !message.is_injected())
+                    {
+                        self.context
+                            .extend_current_turn(trailing_context.drain(..=last_visible));
+                    }
+                }
+                if !trailing_context.is_empty() {
+                    self.ensure_system_prompt();
+                    for message in trailing_context {
+                        self.context.push_before_next_turn(message)?;
+                    }
                 }
                 active.turn_id
             }
@@ -616,6 +638,7 @@ impl HarnessState {
         self.context.end_turn_input();
         self.last_finished_turn_id = Some(turn_id.clone());
         self.turn = TurnState::Terminal {
+            unknown: Default::default(),
             turn_id: turn_id.clone(),
             outcome,
         };
@@ -625,13 +648,13 @@ impl HarnessState {
 
 fn terminal_turn(turn_id: String, outcome: TurnOutcome) -> Turn {
     match outcome {
-        TurnOutcome::Completed { output } => Turn::Completed { turn_id, output },
-        TurnOutcome::Rejected { reason } => Turn::Completed {
+        TurnOutcome::Completed { output, .. } => Turn::Completed { turn_id, output },
+        TurnOutcome::Rejected { reason, .. } => Turn::Completed {
             turn_id,
             output: vec![ContentBlock::text(reason)],
         },
-        TurnOutcome::Failed { error } => Turn::Failed { turn_id, error },
-        TurnOutcome::Interrupted { reason } => Turn::Interrupted { turn_id, reason },
+        TurnOutcome::Failed { error, .. } => Turn::Failed { turn_id, error },
+        TurnOutcome::Interrupted { reason, .. } => Turn::Interrupted { turn_id, reason },
     }
 }
 
@@ -671,15 +694,36 @@ fn completion_action(
 #[allow(clippy::large_enum_variant)] // One state per Session; boxing would only add indirection.
 pub(crate) enum TurnState {
     PostCompaction(Box<crate::core::hooks::PendingPostCompaction>),
-    Idle,
+    Idle {
+        unknown: UnknownFields,
+    },
     Compacting {
         pending: PendingCompaction,
+        unknown: UnknownFields,
     },
     Active(ActiveTurn),
     Terminal {
         turn_id: String,
         outcome: TurnOutcome,
+        unknown: UnknownFields,
     },
+}
+
+impl TurnState {
+    /// An idle Session's turn state, with no keys beyond its tag.
+    pub(crate) fn idle() -> Self {
+        Self::Idle {
+            unknown: UnknownFields::new(),
+        }
+    }
+
+    /// Leaves the Session idle. An idle turn stays as it is, with the fields a newer build
+    /// saved on it (ADR 0044).
+    pub(crate) fn become_idle(&mut self) {
+        if !matches!(self, Self::Idle { .. }) {
+            *self = Self::idle();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -706,6 +750,8 @@ pub(crate) struct ActiveTurn {
     /// started it. Every agent completion of this Turn, and only of this Turn,
     /// asks for it.
     pub output_type: Option<OutputType>,
+    /// Keys a newer build wrote on the `output_type` object; they travel with it.
+    pub output_type_unknown: UnknownFields,
     /// User steering messages this turn added to the model context, not counting
     /// context messages. They follow the turn's input, so a checkpoint whose model
     /// context does not record the input finds it before them.
@@ -716,6 +762,10 @@ pub(crate) struct ActiveTurn {
     pub input_reduced: bool,
     /// Failing calls of this turn's programs that the identical-failure count still reads.
     pub program_calls: Vec<ProgramCalls>,
+    /// Keys a newer build wrote on the Active object itself; they travel with it.
+    pub unknown: UnknownFields,
+    /// Keys a newer build wrote on the `queued` object. An empty queue keeps them.
+    pub queued_unknown: UnknownFields,
     /// The connectors whose guidance a tool search of this turn printed; later searches of the
     /// turn leave it out. At most one entry per connector, saved in the checkpoint, and cleared
     /// when a compaction rebuilds the history. Entries are connector names, so when a capability
@@ -733,10 +783,22 @@ pub(crate) struct ActiveTurn {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ActivePhase {
     PostCompaction(Box<crate::core::hooks::PendingPostCompaction>),
-    AwaitingCompletion { action_id: String },
-    AwaitingCompaction { pending: PendingCompaction },
-    AwaitingToolBatch { batch: ToolBatch },
-    AwaitingHook { pending: PendingLifecycleHook },
+    AwaitingCompletion {
+        action_id: String,
+        unknown: UnknownFields,
+    },
+    AwaitingCompaction {
+        pending: PendingCompaction,
+        unknown: UnknownFields,
+    },
+    AwaitingToolBatch {
+        batch: ToolBatch,
+        unknown: UnknownFields,
+    },
+    AwaitingHook {
+        pending: PendingLifecycleHook,
+        unknown: UnknownFields,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -753,7 +815,8 @@ impl ActiveTurn {
         matches!(
             &self.phase,
             ActivePhase::AwaitingHook {
-                pending: PendingLifecycleHook::PreAgentTurn { .. }
+                pending: PendingLifecycleHook::PreAgentTurn { .. },
+                ..
             }
         )
     }
@@ -775,7 +838,7 @@ impl ActivePhase {
         determinism: DeterminismContext,
     ) -> Result<InterruptionResolution, CoreError> {
         match self {
-            Self::AwaitingCompletion { action_id } => {
+            Self::AwaitingCompletion { action_id, .. } => {
                 Ok(InterruptionResolution::DiscardCompletion {
                     action_id: action_id.clone(),
                 })
@@ -793,12 +856,14 @@ impl ActivePhase {
                     )?,
                 })
             }
-            Self::AwaitingHook { pending } => match pending.interrupted_completion_action_id() {
-                Some(action_id) => Ok(InterruptionResolution::DiscardCompletion {
-                    action_id: action_id.to_string(),
-                }),
-                None => Ok(InterruptionResolution::Quiet),
-            },
+            Self::AwaitingHook { pending, .. } => {
+                match pending.interrupted_completion_action_id() {
+                    Some(action_id) => Ok(InterruptionResolution::DiscardCompletion {
+                        action_id: action_id.to_string(),
+                    }),
+                    None => Ok(InterruptionResolution::Quiet),
+                }
+            }
         }
     }
 }

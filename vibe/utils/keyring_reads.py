@@ -183,7 +183,9 @@ class KeyringReads:
                 name, loop, _EntryRead(fill or _answering(read), remember_failure)
             )
             if wait is not None:
-                wait.started.setdefault(name, started)
+                # The latest read decides whether this key still has an
+                # unanswered read after an action runs again.
+                wait.started[name] = started
         return answer
 
     def on_its_loop(self) -> bool:
@@ -290,9 +292,10 @@ def _fill_api_key(env_key: str) -> ReadOutcome:
 async def after_keyring_reads[T](
     action: Callable[[], T], *, timeout: float = SETTLE_TIMEOUT_SECONDS
 ) -> T:
-    """``action()``, for a path that needs the key to act: when it started
-    keyring reads off the loop, they are awaited (up to ``timeout``) and
-    ``action`` runs again, its answer or exception then standing.
+    """``action()``, for a path that needs the key to act: reads it starts are
+    awaited and it runs again until one run starts no read, up to one shared
+    ``timeout`` beginning with the first read. The action must be a pure read:
+    it may run more than twice. The final answer or exception then stands.
     """
     result, _wait = await traced_after_keyring_reads(action, timeout=timeout)
     return result
@@ -307,20 +310,43 @@ async def traced_after_keyring_reads[T](
     """
     wait = KeyringWait()
     token = _keyring_wait.set(wait)
+    loop = asyncio.get_running_loop()
+    deadline: float | None = None
+
+    def started_since(previous: dict[str, Future[None]]) -> list[Future[None]]:
+        return [
+            read
+            for name, read in wait.started.items()
+            if previous.get(name) is not read
+        ]
+
     try:
-        try:
-            result = action()
-        except Exception:
-            if not wait.started:
-                raise
-        else:
-            if not wait.started:
-                return result, wait
-        await asyncio.wait(
-            [asyncio.wrap_future(read) for read in wait.started.values()],
-            timeout=timeout,
-        )
-        return action(), wait
+        while True:
+            previous = dict(wait.started)
+            try:
+                result = action()
+            except Exception:
+                if not started_since(previous):
+                    raise
+            else:
+                if not started_since(previous):
+                    return result, wait
+            if deadline is None:
+                deadline = loop.time() + timeout
+            pending = [read for read in wait.started.values() if not read.done()]
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return action(), wait
+            if pending:
+                await asyncio.wait(
+                    [asyncio.wrap_future(read) for read in pending], timeout=remaining
+                )
+            else:
+                # A read that finished during the action still requires a fresh
+                # answer; yield before running it again.
+                await asyncio.sleep(0)
+            if loop.time() >= deadline:
+                return action(), wait
     finally:
         _keyring_wait.reset(token)
 

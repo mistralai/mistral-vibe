@@ -35,6 +35,9 @@ class SlowOidcKeyring:
         clear_oidc_token_cache()
         return self
 
+    def store(self, tokens: OidcTokens) -> None:
+        self._raw = tokens.model_dump_json()
+
     def _read(self, service: str, username: str) -> str | None:
         self.read_threads.append(threading.current_thread())
         time.sleep(self._delay_s)

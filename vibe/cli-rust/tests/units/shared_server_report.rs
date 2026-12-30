@@ -76,6 +76,22 @@ fn a_session_line_shows_what_is_known_and_a_session_no_client_holds() {
 }
 
 #[test]
+fn a_session_line_drops_control_characters_a_session_may_have_set() {
+    let session = SharedSession {
+        id: "s\u{1b}1".into(),
+        title: Some("\u{1b}]0;pwned\u{7}Fix\u{1b}[2J it".into()),
+        cwd: Some("/w\r\n".into()),
+        state: "idle".into(),
+        held: true,
+    };
+    assert_eq!(
+        session_line(&session),
+        "  idle              s1  ]0;pwnedFix[2J it  /w"
+    );
+    assert_eq!(resume_line(&session), "  vibe --resume s1");
+}
+
+#[test]
 fn a_refusal_names_the_error_and_its_reason() {
     let answer = HelloAnswer {
         error: Some("not_allowed".into()),
@@ -103,25 +119,66 @@ fn status_offers_force_only_for_a_server_stop_can_signal() {
 fn a_pipe_that_stays_busy_reads_as_not_answering_not_as_starting() {
     // A stuck server's last pipe instance is taken by the first hello: the next ones see Busy.
     assert_eq!(
-        not_taking_connections(&entry(), &HelloFailure::Busy),
+        not_taking_connections(&entry(), &HelloFailure::Busy, STARTING),
         "Shared app server 3.2.0+r.abc (pid 5151) is not answering (every instance of its pipe stayed busy: it takes no connection)."
     );
     let gone = HelloFailure::Io(std::io::ErrorKind::NotFound.into());
     assert_eq!(
-        not_taking_connections(&entry(), &gone),
+        not_taking_connections(&entry(), &gone, STARTING),
         "Shared app server 3.2.0+r.abc (pid 5151) is not taking connections: it is starting or stopping."
     );
     // `vibe status` offers to end it, as for a hello that times out.
     assert_eq!(
-        status_failure_line(&entry(), &HelloFailure::Busy),
+        status_failure_line(&entry(), &HelloFailure::Busy, STARTING),
         "Shared app server 3.2.0+r.abc (pid 5151) is not answering (every instance of its pipe stayed busy: it takes no connection). Run `vibe stop --force` to end it."
     );
     assert_eq!(
-        status_failure_line(&entry(), &HelloFailure::TimedOut),
+        status_failure_line(&entry(), &HelloFailure::TimedOut, STARTING),
         unanswered_status(&entry(), &HelloFailure::TimedOut)
     );
     assert_eq!(
-        status_failure_line(&entry(), &gone),
-        not_taking_connections(&entry(), &gone)
+        status_failure_line(&entry(), &gone, STARTING),
+        not_taking_connections(&entry(), &gone, STARTING)
     );
+}
+
+/// Within the spawn deadline of `entry()`'s start.
+const STARTING: i64 = 29_000;
+
+#[test]
+fn a_server_without_its_socket_long_after_its_start_reads_as_stopping_or_draining() {
+    // A server winding down, or a build that removed its socket after an update, days ago.
+    let gone = HelloFailure::Io(std::io::ErrorKind::NotFound.into());
+    let two_days = 1_000 + (2 * 24 + 3) * 3_600_000;
+    assert_eq!(
+        status_failure_line(&entry(), &gone, two_days),
+        "Shared app server 3.2.0+r.abc (pid 5151), up 2d 3h, is not taking connections: it is \
+         stopping, or draining until its clients leave. Its sessions cannot be listed."
+    );
+    let unknown_start = SharedServerEntry {
+        started_at: None,
+        ..entry()
+    };
+    assert!(
+        not_taking_connections(&unknown_start, &gone, two_days).ends_with("starting or stopping.")
+    );
+}
+
+#[test]
+fn a_server_line_says_why_the_server_drains() {
+    let mut answer = HelloAnswer {
+        ok: true,
+        started_at: Some(0),
+        clients: Some(3),
+        draining: Some("install_changed".into()),
+        ..HelloAnswer::default()
+    };
+    assert_eq!(
+        server_line(&entry(), &answer, 10_000),
+        "Shared app server 3.2.0+r.abc (pid 5151), up 10s, 3 clients, draining after an update: \
+         takes no new client, stops once idle"
+    );
+    answer.draining = Some("a_later_reason".into());
+    assert!(server_line(&entry(), &answer, 10_000)
+        .ends_with(", 3 clients, draining: takes no new client, stops once idle"));
 }

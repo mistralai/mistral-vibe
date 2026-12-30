@@ -54,7 +54,7 @@ pub fn sync_wait_target(app: &mut App) {
 
 /// Whether the running turn only waits for its background work; a program's sleep does not count.
 pub fn only_waiting(app: &App) -> bool {
-    app.session.shell_operation_id.is_none()
+    app.session.shell_operations.is_empty()
         && app
             .session
             .active_turn_id

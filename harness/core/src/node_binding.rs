@@ -233,7 +233,7 @@ impl Task for CreateSessionTask {
                 let config = serde_json::from_str(config_json)
                     .map_err(|error| node_error(format!("invalid harness config JSON: {error}")))?;
                 let checkpoint =
-                    crate::core::decode_checkpoint(checkpoint_json).map_err(node_error)?;
+                    crate::core::Checkpoint::load(checkpoint_json).map_err(node_error)?;
                 let resume_input_id = u64::try_from(resume_input_id.unwrap_or(0))
                     .map_err(|_| node_error("resumed input ID must not be negative".to_string()))?;
                 self.engine
@@ -283,7 +283,7 @@ impl Task for SessionOperationTask {
             }
             SessionOperation::Checkpoint => {
                 let checkpoint = self.engine.checkpoint(self.handle).map_err(node_error)?;
-                serde_json::to_string(&checkpoint).map_err(|error| node_error(error.to_string()))
+                checkpoint.save().map_err(node_error)
             }
             SessionOperation::PendingModelInput => {
                 let messages = self

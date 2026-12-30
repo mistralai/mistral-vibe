@@ -18,6 +18,7 @@ pub enum KeyAction {
     NavigateDown,
     ScrollUp,
     ScrollDown,
+    TogglePaths,
     Submit,
     Choose(usize),
     Decide(ApprovalDecisionType),
@@ -30,6 +31,26 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         Some(KeyAction::ScrollUp) => scroll_detail(app, false, app.approval.detail_viewport.max(1)),
         Some(KeyAction::ScrollDown) => {
             scroll_detail(app, true, app.approval.detail_viewport.max(1))
+        }
+        Some(KeyAction::TogglePaths) => {
+            let state = &mut app.approval;
+            if state.review_visible == Some(true) && !state.shell.groups.is_empty() {
+                if state.shell.expanded {
+                    state.detail_scroll = state.shell.collapsed_scroll;
+                } else {
+                    state.shell.collapsed_scroll = state.detail_scroll;
+                    state.shell.collapsed_scrollbar = state.detail_rows > state.detail_viewport;
+                }
+                state.shell.expanded = !state.shell.expanded;
+                state.list.cancel();
+                crate::telemetry::record(
+                    app,
+                    crate::telemetry::event::APPROVAL_PATHS_TOGGLED,
+                    crate::telemetry::bmap(
+                        serde_json::json!({"expanded": app.approval.shell.expanded}),
+                    ),
+                );
+            }
         }
         Some(KeyAction::Submit) => choose(app, client, app.approval.list.selected()),
         Some(KeyAction::Choose(option)) => choose(app, client, option),
@@ -52,6 +73,7 @@ pub fn key_action(key: &KeyEvent) -> Option<KeyAction> {
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => Some(KeyAction::NavigateUp),
         KeyCode::Down | KeyCode::Char('j') => Some(KeyAction::NavigateDown),
+        KeyCode::Char('p') => Some(KeyAction::TogglePaths),
         KeyCode::PageUp => Some(KeyAction::ScrollUp),
         KeyCode::PageDown => Some(KeyAction::ScrollDown),
         KeyCode::Enter => Some(KeyAction::Submit),

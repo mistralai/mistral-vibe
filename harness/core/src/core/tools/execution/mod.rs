@@ -13,25 +13,36 @@ use crate::core::step_protocol::{Action, DeterminismContext};
 use crate::core::tools::context::ToolContext;
 use crate::core::tools::external::ExternalToolCall;
 use crate::core::wire::content::text_content;
-use crate::core::wire::message::Message;
+use crate::core::wire::message::{Message, UnknownFields};
 use crate::core::wire::tool::ToolCall;
 
 use self::external_call::PendingExternalCall;
 
+/// The state of one tool execution. Each state holds the fields a newer build wrote on its
+/// saved objects (ADR 0044 rule 7), so a new state starts with none.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ToolExecutionState {
+    /// The execution object is the call's stage object, which holds its own fields.
     Direct(PendingExternalCall),
     ProgramPending {
         execution: ProgramExecution,
+        /// Fields a newer build wrote on the execution object.
+        unknown: UnknownFields,
     },
     AwaitingLargeOutputWrite {
         action_id: String,
         source: LargeOutputSource,
         pending: PendingWrite,
+        /// Fields a newer build wrote on the execution object.
+        unknown: UnknownFields,
     },
     Completed {
         message: Message,
+        /// Fields a newer build wrote on the execution object.
+        unknown: UnknownFields,
+        /// Fields a newer build wrote on the completed result object.
+        result_unknown: UnknownFields,
     },
 }
 
@@ -40,10 +51,55 @@ pub(crate) enum ToolExecutionState {
 pub(crate) enum LargeOutputSource {
     Direct {
         call: ExternalToolCall,
+        /// Fields a newer build wrote on the call object.
+        call_unknown: UnknownFields,
         /// How long the tool ran, when it ran.
         duration_ms: Option<u64>,
+        /// Fields a newer build wrote on the source object.
+        unknown: UnknownFields,
     },
-    RunTypescript,
+    RunTypescript {
+        /// Fields a newer build wrote on the source object.
+        unknown: UnknownFields,
+    },
+}
+
+impl LargeOutputSource {
+    pub(crate) fn run_typescript() -> Self {
+        Self::RunTypescript {
+            unknown: UnknownFields::new(),
+        }
+    }
+}
+
+impl ToolExecutionState {
+    pub(crate) fn program_pending(execution: ProgramExecution) -> Self {
+        Self::ProgramPending {
+            execution,
+            unknown: UnknownFields::new(),
+        }
+    }
+
+    pub(crate) fn awaiting_large_output_write(
+        action_id: String,
+        source: LargeOutputSource,
+        pending: PendingWrite,
+    ) -> Self {
+        Self::AwaitingLargeOutputWrite {
+            action_id,
+            source,
+            pending,
+            unknown: UnknownFields::new(),
+        }
+    }
+
+    pub(crate) fn completed(message: Message) -> Self {
+        Self::Completed {
+            message,
+            unknown: UnknownFields::new(),
+            result_unknown: UnknownFields::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +111,8 @@ pub(crate) struct ToolExecution {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ToolBatch {
     pub(crate) executions: Vec<ToolExecution>,
+    /// Keys the batch object carries beyond `executions`.
+    pub(crate) unknown: UnknownFields,
 }
 
 impl ToolBatch {
@@ -64,7 +122,7 @@ impl ToolBatch {
         self.executions
             .iter()
             .filter_map(|execution| match &execution.state {
-                ToolExecutionState::Completed { message } => Some(message),
+                ToolExecutionState::Completed { message, .. } => Some(message),
                 _ => None,
             })
             .collect()
@@ -77,9 +135,9 @@ impl ToolBatch {
             .executions
             .iter()
             .find_map(|execution| match &execution.state {
-                ToolExecutionState::ProgramPending { execution: program }
-                    if program.handles_tool_action(action.action_id()) =>
-                {
+                ToolExecutionState::ProgramPending {
+                    execution: program, ..
+                } if program.handles_tool_action(action.action_id()) => {
                     Some(execution.call.id.as_str())
                 }
                 _ => None,
@@ -95,7 +153,9 @@ impl ToolBatch {
             .iter()
             .flat_map(|execution| match &execution.state {
                 ToolExecutionState::Direct(pending) => vec![pending.action(turn_id)],
-                ToolExecutionState::ProgramPending { execution: program } => program
+                ToolExecutionState::ProgramPending {
+                    execution: program, ..
+                } => program
                     .pending_actions(turn_id)
                     .into_iter()
                     .map(|action| action.issued_by_program(&execution.call.id))
@@ -125,7 +185,7 @@ impl ToolBatch {
         self.executions
             .iter()
             .map(|execution| {
-                if let ToolExecutionState::Completed { message } = &execution.state {
+                if let ToolExecutionState::Completed { message, .. } = &execution.state {
                     return Ok(message.clone());
                 }
                 let mut content = text_content(
@@ -137,7 +197,9 @@ impl ToolBatch {
                     }))
                     .map_err(|error| CoreError::invariant(error.to_string()))?,
                 );
-                if let ToolExecutionState::ProgramPending { execution: program } = &execution.state
+                if let ToolExecutionState::ProgramPending {
+                    execution: program, ..
+                } = &execution.state
                 {
                     content.extend(tools.with_program_context(|context| {
                         interrupted_program_content(
@@ -214,14 +276,14 @@ mod tests {
             ))
         };
         let content = vec![
-            ContentBlock::Image(
+            rmcp::model::ContentBlock::Image(
                 ImageContent::new("user-image", "image/png")
                     .with_annotations(
                         annotations(vec![ContentRole::User]).expect("annotations exist"),
                     )
                     .with_meta(metadata().expect("metadata exists")),
             ),
-            ContentBlock::Resource(
+            rmcp::model::ContentBlock::Resource(
                 EmbeddedResource::new(ResourceContents::TextResourceContents {
                     uri: "resource://assistant".to_string(),
                     mime_type: Some("text/plain".to_string()),
@@ -240,7 +302,7 @@ mod tests {
             ),
         ];
         let result = ToolResult::Success {
-            content: content.clone(),
+            content: content.iter().cloned().map(ContentBlock::from).collect(),
             structured_content: StructuredContent::Absent,
             meta: Some(
                 json!({"result": true})
@@ -257,20 +319,20 @@ mod tests {
         // Assert
         assert_eq!(
             message_content(&message),
-            vec![ContentBlock::Resource(EmbeddedResource::new(
-                ResourceContents::TextResourceContents {
+            vec![ContentBlock::from(rmcp::model::ContentBlock::Resource(
+                EmbeddedResource::new(ResourceContents::TextResourceContents {
                     uri: "resource://assistant".to_string(),
                     mime_type: Some("text/plain".to_string()),
                     text: "assistant resource".to_string(),
                     meta: None,
-                },
+                },)
             ))]
         );
         assert!(matches!(message, Message::Tool { meta: None, .. }));
         assert_eq!(
             result,
             ToolResult::Success {
-                content,
+                content: content.into_iter().map(ContentBlock::from).collect(),
                 structured_content: StructuredContent::Absent,
                 meta: Some(
                     json!({"result": true})

@@ -398,6 +398,40 @@ async def test_loop_update_rpc_rejects_invalid_edits_without_mutating(
 
 @pytest.mark.both_paths
 @pytest.mark.asyncio
+async def test_a_loop_pauses_and_resumes_over_rpc(
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A session with one 10m loop.
+    *Do*: Pause it, try to run it, then resume it.
+    *Assert*: The list shows it paused, run is refused, and resuming schedules
+    its next run 10m from now.
+    """
+    # Prepare
+    session = backend_contract_session
+    client = backend_contract_connection.client
+    loop = await session.resources.loops.create("10m", "watch the job")
+    params = {"sessionId": session.session_id, "loopId": loop.id}
+
+    # Do
+    paused = await client.request("loops/pause", params)
+    listed = await session.resources.loops.list()
+    with pytest.raises(AppServerResponseError) as refused:
+        await client.request("loops/run", params)
+    before_resume = time.time()
+    resumed = await client.request("loops/resume", params)
+
+    # Assert
+    assert paused["loop"]["paused"] is True
+    assert [item.paused for item in listed] == [True]
+    assert refused.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert resumed["loop"]["paused"] is False
+    assert resumed["loop"]["nextFireAt"] >= before_resume + 600
+    assert [item.paused for item in await session.resources.loops.list()] == [False]
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["loops/update", "loops/delete", "loops/run"])
 async def test_a_loop_removed_meanwhile_is_not_found(
     backend_contract_connection: BackendContractConnection,

@@ -1,12 +1,13 @@
 use serde_json::{Value, json};
 
 use super::cases::*;
-use crate::core::checkpoint::{Checkpoint, decode_checkpoint};
+use crate::core::checkpoint::Checkpoint;
 use crate::core::hooks::{HookCall, HookPoint};
 use crate::core::pending_input::PendingEntry;
 use crate::core::step_protocol::Action;
 use crate::core::testing::{
-    add_always_hook, advance_llm, assistant_text, config, started_with, with_threshold,
+    add_always_hook, advance_llm, advance_tool, assistant_text, assistant_tool, awaiting_action_id,
+    config, started, started_with, with_threshold,
 };
 use crate::core::{Message, StoredMessage, TurnState};
 
@@ -29,7 +30,7 @@ fn checkpoint_serializes_as_a_flat_v1_document() {
             "notifications": []
         })
     );
-    assert_eq!(decode_checkpoint(&encoded.to_string()).unwrap(), checkpoint);
+    assert_eq!(Checkpoint::load(&encoded.to_string()).unwrap(), checkpoint);
 }
 
 /// *Prepare*: Encode an earlier capture that keeps steering on the Turn and a model-ready notification that recorded no steering before it.
@@ -87,7 +88,7 @@ fn earlier_pending_steering_and_ready_notifications_restore_into_one_queue() {
     ]);
 
     // Do
-    let restored = decode_checkpoint(&checkpoint.to_string())
+    let restored = Checkpoint::load(&checkpoint.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -98,12 +99,13 @@ fn earlier_pending_steering_and_ready_notifications_restore_into_one_queue() {
         panic!("expected active checkpoint");
     };
     assert!(active.model_input_ready);
-    let PendingEntry::Notification(notification) = &restored.pending_input.entries()[0] else {
+    let PendingEntry::Notification(notification) = restored.pending_input.entries()[0].entry()
+    else {
         panic!("expected notification before steering");
     };
     assert_eq!(notification.id, "notification-ready");
     assert_eq!(
-        restored.pending_input.entries()[1],
+        *restored.pending_input.entries()[1].entry(),
         PendingEntry::Steering(StoredMessage::visible(Message::user_text(
             "steer after the hook"
         )))
@@ -192,7 +194,7 @@ fn older_checkpoint_messages_restore_into_turn_groups() {
     ]);
 
     // Do
-    let restored = decode_checkpoint(&checkpoint.to_string())
+    let restored = Checkpoint::load(&checkpoint.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -219,7 +221,7 @@ fn derived_identities_are_absent_from_json_and_reconstructed_exactly() {
     assert!(direct_state_json["call"].get("action_id").is_none());
     assert!(direct_state_json["call"].get("call_id").is_none());
 
-    let direct_state = decode_checkpoint(&direct_json.to_string())
+    let direct_state = Checkpoint::load(&direct_json.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -262,7 +264,7 @@ fn derived_identities_are_absent_from_json_and_reconstructed_exactly() {
     assert!(program_execution_json["call"].get("action_id").is_none());
     assert!(program_execution_json["call"].get("call_id").is_none());
 
-    let program_state = decode_checkpoint(&program_json.to_string())
+    let program_state = Checkpoint::load(&program_json.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -272,7 +274,8 @@ fn derived_identities_are_absent_from_json_and_reconstructed_exactly() {
     let crate::core::ActivePhase::AwaitingToolBatch { batch, .. } = &active.phase else {
         panic!("expected program tool batch");
     };
-    let crate::core::ToolExecutionState::ProgramPending { execution } = &batch.executions[0].state
+    let crate::core::ToolExecutionState::ProgramPending { execution, .. } =
+        &batch.executions[0].state
     else {
         panic!("expected pending program execution");
     };
@@ -281,7 +284,7 @@ fn derived_identities_are_absent_from_json_and_reconstructed_exactly() {
         id,
         pending,
         ..
-    } = &capture.operations()[0]
+    } = &capture.operations()[0].record
     else {
         panic!("expected pending external program operation");
     };
@@ -345,7 +348,7 @@ fn programmatic_calls_validate_against_canonical_runtime_names() {
         operation["function"]["arguments"] = arguments;
         operation["execution"]["call"] = call;
 
-        let decoded = decode_checkpoint(&checkpoint.to_string()).unwrap();
+        let decoded = Checkpoint::load(&checkpoint.to_string()).unwrap();
         let restored = decoded
             .restore(config())
             .unwrap_or_else(|error| panic!("failed to restore {label}: {error}"));
@@ -366,14 +369,14 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
             .get("action_id")
             .is_none()
     );
-    let post_llm_state = decode_checkpoint(&post_llm_json.to_string())
+    let post_llm_state = Checkpoint::load(&post_llm_json.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
     let crate::core::TurnState::Active(active) = &post_llm_state.turn else {
         panic!("expected active lifecycle-hook checkpoint");
     };
-    let crate::core::ActivePhase::AwaitingHook { pending } = &active.phase else {
+    let crate::core::ActivePhase::AwaitingHook { pending, .. } = &active.phase else {
         panic!("expected pending lifecycle hook");
     };
     let crate::core::PendingLifecycleHook::PostLlmCall {
@@ -403,6 +406,7 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
     };
     let crate::core::ActivePhase::AwaitingHook {
         pending: crate::core::PendingLifecycleHook::PostLlmCall { action_id, .. },
+        ..
     } = &mut active.phase
     else {
         panic!("expected post-LLM hook");
@@ -427,7 +431,7 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
         "pending_steer": [],
         "model_input_ready": false
     }));
-    let pre_agent_state = decode_checkpoint(&pre_agent_json.to_string())
+    let pre_agent_state = Checkpoint::load(&pre_agent_json.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -439,6 +443,7 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
             crate::core::PendingLifecycleHook::PreAgentTurn {
                 action_id, turn_id, ..
             },
+        ..
     } = &active.phase
     else {
         panic!("expected pre-agent hook");
@@ -462,7 +467,7 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
     let mut legacy_completion_id = restorable_active_candidate_checkpoint();
     legacy_completion_id["turn"]["phase"]["pending"]["completion_action_id"] =
         json!("completion:task:0:1");
-    let restored = decode_checkpoint(&legacy_completion_id.to_string())
+    let restored = Checkpoint::load(&legacy_completion_id.to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -474,7 +479,7 @@ fn lifecycle_hook_identities_are_reconstructed_from_their_parent() {
 
 #[test]
 fn capture_rejects_noncanonical_derived_tool_identities() {
-    let state = decode_checkpoint(&restorable_active_tool_checkpoint().to_string())
+    let state = Checkpoint::load(&restorable_active_tool_checkpoint().to_string())
         .unwrap()
         .restore(config())
         .unwrap();
@@ -523,6 +528,74 @@ fn capture_rejects_noncanonical_derived_tool_identities() {
     assert!(Checkpoint::capture(&wrong_hook_action_id).is_err());
 }
 
+/// *Prepare*: Take a checkpoint of an active tool batch and add a field a newer build wrote on its first execution.
+/// *Do*: Load and restore it, then capture it again.
+/// *Assert*: The field comes back on the same execution, and nothing else changes (ADR 0044).
+#[test]
+fn a_tool_execution_keeps_the_fields_a_newer_build_wrote_on_it() {
+    let mut saved = restorable_active_tool_checkpoint();
+    saved["turn"]["phase"]["batch"]["executions"][0]["attempt"] = json!(2);
+
+    let restored = Checkpoint::load(&saved.to_string())
+        .expect("a newer field on an execution loads")
+        .restore(config())
+        .expect("the batch restores");
+    let crate::core::TurnState::Active(active) = &restored.turn else {
+        panic!("expected active checkpoint");
+    };
+    let crate::core::ActivePhase::AwaitingToolBatch { batch, .. } = &active.phase else {
+        panic!("expected tool batch");
+    };
+    let crate::core::ToolExecutionState::Direct(pending) = &batch.executions[0].state else {
+        panic!("expected a direct call");
+    };
+    assert_eq!(
+        *pending.stage.unknown(),
+        std::collections::BTreeMap::from([("attempt".to_string(), json!(2))]),
+        "the execution keeps exactly the field a newer build wrote"
+    );
+    assert_eq!(
+        serde_json::to_value(Checkpoint::capture(&restored).unwrap()).unwrap(),
+        saved
+    );
+}
+
+/// *Prepare*: Take a checkpoint of a tool waiting for its post-hook, with the time the tool ran
+/// and a field a newer build wrote on the same execution.
+/// *Do*: Load and restore it, then capture it again.
+/// *Assert*: The run time is read as a known field, only the newer field is kept as unknown, and
+/// both are written back once.
+#[test]
+fn a_tool_execution_keeps_its_run_time_apart_from_the_fields_a_newer_build_wrote() {
+    let mut saved = restorable_active_tool_checkpoint();
+    let execution = &mut saved["turn"]["phase"]["batch"]["executions"][0];
+    execution["duration_ms"] = json!(42);
+    execution["attempt"] = json!(2);
+
+    let restored = Checkpoint::load(&saved.to_string())
+        .expect("a run time and a newer field on an execution load")
+        .restore(config())
+        .expect("the batch restores");
+    let crate::core::TurnState::Active(active) = &restored.turn else {
+        panic!("expected active checkpoint");
+    };
+    let crate::core::ActivePhase::AwaitingToolBatch { batch, .. } = &active.phase else {
+        panic!("expected tool batch");
+    };
+    let crate::core::ToolExecutionState::Direct(pending) = &batch.executions[0].state else {
+        panic!("expected a direct call");
+    };
+    assert_eq!(
+        *pending.stage.unknown(),
+        std::collections::BTreeMap::from([("attempt".to_string(), json!(2))]),
+        "the run time is a known field, not one a newer build wrote"
+    );
+    assert_eq!(
+        serde_json::to_value(Checkpoint::capture(&restored).unwrap()).unwrap(),
+        saved
+    );
+}
+
 /// *Prepare*: Automatic compaction, and a hook reading the reply at `post_llm_call` or
 /// `post_agent_turn`; a Turn waiting on that hook after a reply reporting its usage.
 /// *Do*: Checkpoint, encode, decode and restore under the same configuration.
@@ -555,7 +628,7 @@ fn a_restored_reply_hook_reads_the_context_it_was_dispatched_with() {
 
         // Do
         let encoded = serde_json::to_value(Checkpoint::capture(&step.state).unwrap()).unwrap();
-        let restored = decode_checkpoint(&encoded.to_string())
+        let restored = Checkpoint::load(&encoded.to_string())
             .unwrap()
             .restore(config)
             .expect("the checkpoint restores");
@@ -568,4 +641,41 @@ fn a_restored_reply_hook_reads_the_context_it_was_dispatched_with() {
         );
         assert_eq!(restored.pending_actions(), vec![dispatched], "{point:?}");
     }
+}
+
+/// *Prepare*: A program with two calls waits for its first; its checkpoint gets a field a newer
+/// build wrote on the program object.
+/// *Do*: Restore it, settle the first call so the program runs its next round, and capture again.
+/// *Assert*: The next round's checkpoint still holds the field (ADR 0044).
+#[test]
+fn a_program_keeps_the_fields_a_newer_build_wrote_on_it_across_rounds() {
+    // Prepare
+    let code = "async function main() { const first = await tools.file_system.read_file({ path: 'first.txt' }); const second = await tools.file_system.read_file({ path: 'second.txt' }); return { first, second }; }";
+    let first = advance_llm(
+        started(),
+        assistant_tool("run_typescript", json!({ "code": code })),
+    );
+    let mut saved = serde_json::to_value(Checkpoint::capture(&first.state).unwrap()).unwrap();
+    saved["turn"]["phase"]["batch"]["executions"][0]["execution"]["saved_by_newer_build"] =
+        json!(1);
+    let restored = Checkpoint::load(&saved.to_string())
+        .expect("a newer field on a program loads")
+        .restore(config())
+        .expect("the program restores");
+    let action_id = awaiting_action_id(&restored);
+
+    // Do
+    let second = advance_tool(restored, action_id, json!({ "content": "first" }), None);
+
+    // Assert
+    assert!(matches!(
+        second.effect,
+        Some(Action::RuntimeBuiltinTool { ref call, .. }) if call.arguments["path"] == "second.txt"
+    ));
+    let recaptured = serde_json::to_value(Checkpoint::capture(&second.state).unwrap()).unwrap();
+    assert_eq!(
+        recaptured["turn"]["phase"]["batch"]["executions"][0]["execution"]["saved_by_newer_build"],
+        json!(1),
+        "the program keeps the field a newer build wrote on it"
+    );
 }

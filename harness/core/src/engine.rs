@@ -106,6 +106,19 @@ impl HarnessEngine {
         self.with_session(handle, |session| session.rewind_conversation(cut))?
     }
 
+    pub(crate) fn omit_older_images(
+        &self,
+        handle: SessionHandle,
+        keep_latest: usize,
+    ) -> Result<usize, String> {
+        self.with_session(handle, |session| session.omit_older_images(keep_latest))?
+    }
+
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn held_image_count(&self, handle: SessionHandle) -> Result<usize, String> {
+        self.with_session(handle, |session| session.held_image_count())
+    }
+
     pub(crate) fn restore(
         &self,
         config: HarnessConfig,

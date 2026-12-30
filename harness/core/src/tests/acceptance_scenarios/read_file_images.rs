@@ -8,7 +8,7 @@ use super::turn_lifecycle::{
 use super::*;
 use crate::core::testing::{AssistantPart, ContentBlock, Message};
 
-const READ_FILE_TEXT_DESCRIPTION: &str = "Read a text file with optional zero-indexed line offset and limit. When `was_truncated` is true, read on from `next_offset`. An offset past the end of the file is an error. A directory reads as a listing of its entries, one per line with `/` after each subdirectory, at most 500 at a time.";
+const READ_FILE_TEXT_DESCRIPTION: &str = "Read a text file with optional zero-based line `offset` and line `limit`. If `was_truncated` is true, continue at `next_offset` if numeric, stop if null, or use `offset + lines_read` if the field is absent. Advancing skips the rest of a cut line. Past EOF, expect empty text or an error. Some runtimes reject directories; others list up to 500 entries per call, marking subdirectories with `/`.";
 const READ_FILE_DOCUMENTS: &str =
     "PDF, Word, PowerPoint, and email files return their extracted text.";
 /// The note Core keeps in place of an image the provider rejected.
@@ -565,4 +565,200 @@ fn ac7_programmatic_read_file_describes_the_image_media_type_and_size() {
             ),
         )
     );
+}
+
+/// The note Core keeps in place of an older image read from a file that it omits to fit a
+/// host's size limit.
+const OLDER_FILE_IMAGE_NOTE: &str = "[Image omitted: an older image was dropped to keep the conversation small. Read the file again to see it.]";
+
+/// Runs the turn `turn_id`, whose model reads the picture at `path` and then answers
+/// `answer`. The session's first turn when `first`. Returns the model's `read_file` call.
+fn run_read_picture_turn(
+    runtime: &mut SynchronousRuntime,
+    turn_id: &str,
+    first: bool,
+    path: &str,
+    answer: &str,
+) -> Vec<Value> {
+    let request = format!("look at {path}");
+    let completion = if first {
+        runtime.start_turn(turn_id, &request)
+    } else {
+        runtime
+            .apply(
+                user_message(turn_id, &request, "queue"),
+                running(turn_id)
+                    .dispatch(llm_call(0))
+                    .observe(turn_started(turn_id, &request)),
+            )
+            .only_action()
+    };
+    let calls = vec![tool_call(
+        &format!("call-read-{path}"),
+        "read_file",
+        json!({"path": path}),
+    )];
+    let read = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &completion,
+            &calls,
+            [runtime_tool("file_system.read_file", json!({"path": path}))],
+        )
+        .only_action();
+    let result = image_read_result(&read, path);
+    let completion = runtime
+        .apply(
+            result.clone(),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe_completed_tool_result(&read, &result, 1),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(turn_id, &completion, answer);
+    calls
+}
+
+/// The model messages of a turn `run_read_picture_turn` ran, its tool result holding
+/// `read_content`.
+fn read_picture_turn_messages(
+    path: &str,
+    calls: &[Value],
+    read_content: Value,
+    answer: &str,
+) -> [Value; 4] {
+    [
+        model_user_text(&format!("look at {path}")),
+        model_assistant_tool_calls(calls),
+        json!({
+            "role": "tool",
+            "tool_call_id": format!("call-read-{path}"),
+            "name": "read_file",
+            "outcome": "success",
+            "content": read_content,
+        }),
+        model_assistant_text(answer),
+    ]
+}
+
+/// The content of an image read whose image Core omitted.
+fn omitted_read_content(path: &str) -> Value {
+    json!([
+        {"type": "text", "text": image_output(path).to_string()},
+        {"type": "text", "text": OLDER_FILE_IMAGE_NOTE},
+    ])
+}
+
+///
+/// *Prepare*: A session's model read `first.png` in one turn and `second.png` in the next.
+/// *Do*: The Runtime omits the older images keeping the newest one, as it does before it saves
+/// a state over its host's size limit, then restores the checkpoint and the user sends
+/// another message.
+/// *Assert*: One image was omitted, and the checkpoint holds the image bytes once. The next
+/// request replaces the conversation: a note stands in place of the first picture, after its
+/// metadata, and the second picture stays.
+///
+#[test]
+fn omitting_older_images_keeps_the_newest_and_replaces_the_rest_with_a_note() {
+    // Prepare
+    let mut runtime = SynchronousRuntime::new(with_read_file(json!({"images": "native"})));
+    let first_calls = run_read_picture_turn(
+        &mut runtime,
+        "turn-first-picture",
+        true,
+        "first.png",
+        "a cat",
+    );
+    let second_calls = run_read_picture_turn(
+        &mut runtime,
+        "turn-second-picture",
+        false,
+        "second.png",
+        "a dog",
+    );
+    let image_copies = |checkpoint: &Value| checkpoint.to_string().matches(PNG_BASE64).count();
+    assert_eq!(image_copies(&runtime.checkpoint_value()), 2);
+
+    // Do
+    let omitted = runtime.omit_older_images(1);
+    let checkpoint = runtime.checkpoint_value();
+    runtime.restart_from_checkpoint();
+    let next = runtime
+        .apply(
+            user_message("turn-after-omission", "compare them", "queue"),
+            running("turn-after-omission")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-after-omission", "compare them")),
+        )
+        .only_action();
+
+    // Assert
+    assert_eq!(omitted, 1);
+    assert_eq!(image_copies(&checkpoint), 1);
+    let mut expected = vec![model_system()];
+    expected.extend(read_picture_turn_messages(
+        "first.png",
+        &first_calls,
+        omitted_read_content("first.png"),
+        "a cat",
+    ));
+    expected.extend(read_picture_turn_messages(
+        "second.png",
+        &second_calls,
+        image_content("second.png"),
+        "a dog",
+    ));
+    expected.push(model_user_text("compare them"));
+    runtime.assert_last_model_message_update(&next, "replace", &expected);
+}
+
+///
+/// *Prepare*: A session's model read `first.png` in a turn, then a context message brought a
+/// picture while the session is idle: it waits for the next turn.
+/// *Do*: The Runtime omits every older image, keeping none, then restores the checkpoint and
+/// the user sends another message.
+/// *Assert*: Only the read picture was omitted. The waiting context keeps its picture, which a
+/// restore finds again by its content, and it reaches the next request.
+///
+#[test]
+fn omitting_older_images_keeps_the_context_waiting_for_the_next_turn() {
+    // Prepare
+    let mut runtime = SynchronousRuntime::new(with_read_file(json!({"images": "native"})));
+    let calls = run_read_picture_turn(
+        &mut runtime,
+        "turn-read-picture",
+        true,
+        "first.png",
+        "a cat",
+    );
+    let waiting_picture = json!([{"type": "image", "data": PNG_BASE64, "mimeType": "image/png"}]);
+    runtime.apply(
+        json!({"type": "context_message", "content": waiting_picture}),
+        idle(),
+    );
+
+    // Do
+    let omitted = runtime.omit_older_images(0);
+    runtime.restart_from_checkpoint();
+    let next = runtime
+        .apply(
+            user_message("turn-after-omission", "and this one?", "queue"),
+            running("turn-after-omission")
+                .dispatch(llm_call(0))
+                .observe(turn_started("turn-after-omission", "and this one?")),
+        )
+        .only_action();
+
+    // Assert
+    assert_eq!(omitted, 1);
+    let mut expected = vec![model_system()];
+    expected.extend(read_picture_turn_messages(
+        "first.png",
+        &calls,
+        omitted_read_content("first.png"),
+        "a cat",
+    ));
+    expected.push(json!({"role": "user", "content": waiting_picture, "context": true}));
+    expected.push(model_user_text("and this one?"));
+    runtime.assert_last_model_message_update(&next, "replace", &expected);
 }

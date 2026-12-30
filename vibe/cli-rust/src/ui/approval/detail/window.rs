@@ -1,6 +1,6 @@
 //! Bounded collection of one visible approval-detail window.
 
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
@@ -68,6 +68,33 @@ impl Builder {
         self.known_total.is_some() && self.seen >= self.end
     }
 
+    /// Index wrapped rows in blocks during measurement; seek to the viewport on redraw.
+    pub fn indexed<T>(
+        &mut self,
+        items: &mut [T],
+        offsets: &mut Vec<usize>,
+        mut draw: impl FnMut(&mut Self, &mut T),
+    ) {
+        const BLOCK: usize = 64;
+        let measuring = self.known_total.is_none();
+        if measuring {
+            offsets.clear();
+        }
+        let first = offsets.partition_point(|&row| row <= self.start);
+        if first > 0 {
+            self.seen = offsets[first - 1];
+        }
+        for (i, item) in items.iter_mut().enumerate().skip(first * BLOCK) {
+            if self.done() {
+                return;
+            }
+            if measuring && i != 0 && i.is_multiple_of(BLOCK) {
+                offsets.push(self.seen);
+            }
+            draw(self, item);
+        }
+    }
+
     pub fn finish(self) -> Rows {
         Rows {
             lines: self.lines,
@@ -89,13 +116,29 @@ pub(super) fn push_header_verbatim_wrapped(
     text: &str,
     width: u16,
     style: Style,
+    bold_from: Option<usize>,
 ) {
     let max_width = usize::from(width.max(1));
     let mut remaining = text;
     loop {
         let (head, tail, _) = split_at_width(remaining, max_width);
-        builder.push_text(head, style);
-        if tail.is_empty() {
+        builder.push_with(|| {
+            let offset = text.len() - remaining.len();
+            let split = bold_from
+                .unwrap_or(text.len())
+                .saturating_sub(offset)
+                .min(head.len());
+            let (plain, bold) = head.split_at(split);
+            let mut line = Line::from(Span::styled(plain.to_owned(), style));
+            if !bold.is_empty() {
+                line.push_span(Span::styled(
+                    bold.to_owned(),
+                    style.add_modifier(Modifier::BOLD),
+                ));
+            }
+            line
+        });
+        if tail.is_empty() || builder.done() {
             return;
         }
         remaining = tail;

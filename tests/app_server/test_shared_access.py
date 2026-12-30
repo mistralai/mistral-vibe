@@ -9,6 +9,7 @@ import asyncio
 from collections.abc import Iterator
 import contextlib
 import functools
+import logging
 import os
 from pathlib import Path
 import signal
@@ -82,6 +83,239 @@ def test_a_process_the_server_started_is_refused(
 
     assert checks.before_hello(command) == "started_by_a_session"
     assert checks.before_hello(os.getpid()) == "started_by_a_session"
+
+
+def test_a_refusal_logs_which_check_refused(
+    binaries: Path, run: list[subprocess.Popen[bytes]], caplog: pytest.LogCaptureFixture
+) -> None:
+    checks = AccessChecks(server_pid=os.getpid(), cli=FileId.of(binaries / "vibe-rs"))
+    command = _start(run, binaries / "vibe-rs")
+
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        assert checks.before_hello(command) == "started_by_a_session"
+
+    [refusal] = [r for r in caplog.records if f"Pid {command} " in r.getMessage()]
+    assert refusal.getMessage() == (
+        f"Pid {command} fails the shared app server's started_by_a_session "
+        "check: it descends from the server"
+    )
+
+
+_SERVER = 100
+_PEER = 200
+_LEADER = 300
+
+
+@pytest.mark.parametrize(
+    ("server_cgroup", "peer_cgroup", "descends", "sessions", "why"),
+    [
+        ("/u/vibe-app-server-100", None, {}, {}, "its cgroup cannot be read"),
+        (
+            "/u/vibe-app-server-100",
+            "/u/vibe-app-server-100/x",
+            {},
+            {},
+            "it is in the server's cgroup",
+        ),
+        (None, None, {_PEER: None}, {}, "its parent chain cannot be read"),
+        (None, None, {_PEER: True}, {}, "it descends from the server"),
+        (None, None, {}, {_PEER: None}, "its session cannot be read"),
+        (None, None, {}, {_PEER: 0}, "its session began in another PID namespace"),
+        (None, None, {}, {_PEER: _SERVER}, "it is in the server's session"),
+        (
+            None,
+            None,
+            {},
+            {_PEER: _LEADER, _LEADER: None},
+            f"the first process of its session, {_LEADER}, has exited, as one a "
+            "command starts in a session of its own does",
+        ),
+        (
+            None,
+            None,
+            {_LEADER: None},
+            {_PEER: _LEADER, _LEADER: _LEADER},
+            f"the parent chain of its session's first process, {_LEADER}, cannot be read",
+        ),
+        (
+            None,
+            None,
+            {_LEADER: True},
+            {_PEER: _LEADER, _LEADER: _LEADER},
+            f"its session was made by {_LEADER}, a process of the server",
+        ),
+        (None, None, {}, {_PEER: _LEADER, _LEADER: _LEADER}, None),
+        (None, None, {}, {_PEER: _PEER}, None),
+    ],
+)
+def test_each_posix_refusal_logs_its_own_cause_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    server_cgroup: str | None,
+    peer_cgroup: str | None,
+    descends: dict[int, bool | None],
+    sessions: dict[int, int | None],
+    why: str | None,
+) -> None:
+    monkeypatch.setattr(_shared_access, "cgroup", lambda pid: peer_cgroup)
+    monkeypatch.setattr(
+        _shared_access, "is_descendant", lambda pid, ancestor: descends.get(pid, False)
+    )
+    monkeypatch.setattr(_shared_access, "session_id", lambda pid: sessions.get(pid))
+    checks = AccessChecks(
+        server_pid=_SERVER, cli=None, cgroup=server_cgroup, windows=False
+    )
+
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        reason = checks.before_hello(_PEER)
+
+    if why is None:
+        assert reason is None
+        assert caplog.records == []
+        return
+    assert reason == "started_by_a_session"
+    [refusal] = caplog.records
+    assert refusal.getMessage() == (
+        f"Pid {_PEER} fails the shared app server's started_by_a_session check: {why}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("job", "in_job", "why"),
+    [
+        (None, False, "the server has no job to tell its processes by"),
+        (7, None, "its job cannot be read"),
+        (7, True, "it is in the server's job"),
+        (7, False, None),
+    ],
+)
+def test_each_windows_refusal_logs_its_own_cause_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    job: int | None,
+    in_job: bool | None,
+    why: str | None,
+) -> None:
+    monkeypatch.setattr(_shared_access, "windows_in_job", lambda pid, job: in_job)
+    checks = AccessChecks(server_pid=_SERVER, cli=None, windows=True, job=job)
+
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        reason = checks.before_hello(_PEER)
+
+    if why is None:
+        assert reason is None
+        assert caplog.records == []
+        return
+    assert reason == "started_by_a_session"
+    [refusal] = caplog.records
+    assert refusal.getMessage() == (
+        f"Pid {_PEER} fails the shared app server's started_by_a_session check: {why}"
+    )
+
+
+_THIS_CLI = FileId(1, 1)
+_OTHER_CLI = FileId(1, 2)
+
+
+@pytest.mark.parametrize(
+    ("intent", "peer_cli", "path", "why"),
+    [
+        ("connect", None, None, "its executable cannot be read"),
+        ("connect", _THIS_CLI, None, None),
+        ("connect", _OTHER_CLI, "/x/vibe-rs", "it does not run this build's vibe-rs"),
+        ("status", _OTHER_CLI, None, "the path of its executable cannot be read"),
+        ("status", _OTHER_CLI, "/x/not-vibe", "it does not run a vibe-rs"),
+        ("stop", _OTHER_CLI, "/x/vibe-rs", None),
+    ],
+)
+def test_each_executable_refusal_logs_its_own_cause_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    intent: HelloIntent,
+    peer_cli: FileId | None,
+    path: str | None,
+    why: str | None,
+) -> None:
+    monkeypatch.setattr(_shared_access, "executable_id", lambda pid: peer_cli)
+    monkeypatch.setattr(
+        _shared_access, "executable", lambda pid: None if path is None else Path(path)
+    )
+    checks = AccessChecks(server_pid=_SERVER, cli=_THIS_CLI, windows=False)
+
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        reason = checks.for_intent(_PEER, intent)
+
+    if why is None:
+        assert reason is None
+        assert caplog.records == []
+        return
+    assert reason == "not_vibe_cli"
+    [refusal] = caplog.records
+    assert refusal.getMessage() == (
+        f"Pid {_PEER} fails the shared app server's not_vibe_cli check: {why}"
+    )
+
+
+def _connected(peer: ConnectedPeer | None) -> HelloPeer:
+    """A peer whose connection names ``peer``, as a named pipe's does."""
+    return HelloPeer(pid=None, connected=lambda: contextlib.nullcontext(peer))
+
+
+@pytest.mark.parametrize(
+    ("peer", "descends", "reason", "logged"),
+    [
+        (
+            None,
+            False,
+            "started_by_a_session",
+            "A peer fails the shared app server's started_by_a_session check: the "
+            "server cannot tell who connected (it may have hung up already)",
+        ),
+        (
+            ConnectedPeer(_PEER, lambda: False),
+            False,
+            "started_by_a_session",
+            f"Pid {_PEER} fails the shared app server's started_by_a_session check: "
+            "it exited while it was checked",
+        ),
+        # The check logged its own cause: the exit adds no second line.
+        (
+            ConnectedPeer(_PEER, lambda: False),
+            True,
+            "started_by_a_session",
+            f"Pid {_PEER} fails the shared app server's started_by_a_session check: "
+            "it descends from the server",
+        ),
+        (
+            ConnectedPeer(_PEER, lambda: True),
+            True,
+            "started_by_a_session",
+            f"Pid {_PEER} fails the shared app server's started_by_a_session check: "
+            "it descends from the server",
+        ),
+        (ConnectedPeer(_PEER, lambda: True), False, None, None),
+    ],
+    ids=["cannot tell who", "exited", "refused then exited", "refused", "passes"],
+)
+@pytest.mark.asyncio
+async def test_each_connection_refusal_logs_its_own_cause_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    peer: ConnectedPeer | None,
+    descends: bool,
+    reason: str | None,
+    logged: str | None,
+) -> None:
+    monkeypatch.setattr(_shared_access, "is_descendant", lambda pid, ancestor: descends)
+    monkeypatch.setattr(_shared_access, "session_id", lambda pid: pid)
+    checks = SharedPeerChecks(AccessChecks(server_pid=_SERVER, cli=None, windows=False))
+
+    with caplog.at_level(logging.WARNING, logger="vibe"):
+        assert await checks.before_hello(_connected(peer)) == reason
+
+    assert [record.getMessage() for record in caplog.records] == (
+        [] if logged is None else [logged]
+    )
 
 
 def test_a_process_the_server_did_not_start_passes(

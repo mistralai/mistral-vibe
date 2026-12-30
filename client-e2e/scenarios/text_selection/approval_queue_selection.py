@@ -16,7 +16,7 @@ env = {
     "SSH_TTY": "/dev/pts/0",
 }
 handshake = {"callback/result": {"accepted": True}}
-expected_clipboard = "Permission for the bash tool"
+expected_clipboard = "Allow Vibe to run this command?"
 screen_contains = ("echo second",)
 
 _FIRST = {"command": "echo first"}

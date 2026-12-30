@@ -6,6 +6,7 @@ use tokio::io::BufReader;
 
 use super::attempt::{self, Attempt};
 use super::endpoint::{SharedEndpoint, SharedStream};
+use super::heartbeat;
 use super::hello::{HELLO_TIMEOUT, OVERLOADED};
 use super::outcome::{FallbackReason, Outcome};
 use super::run_dir::{self, Rendezvous, SpawnLock};
@@ -21,6 +22,12 @@ const POLL_MAX: Duration = Duration::from_millis(200);
 /// The pause before the one connect retried after `overloaded`, plus up to as much again at
 /// random, so the CLIs of one burst do not come back together.
 const OVERLOADED_RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// While a server judged stuck is being replaced (by this CLI, or by the one holding the spawn
+/// lock), the first hello wait. Each wait left unanswered doubles the next, up to
+/// `HELLO_TIMEOUT`, so a replacement whose checks are slow still gets its answer in; a dial that
+/// landed on the old, stuck server ends as soon as the replacement binds the path, whatever its
+/// wait.
+const STUCK_REPLACEMENT_HELLO_WAIT: Duration = Duration::from_secs(1);
 
 /// A hello `ok`, and whether this CLI started the server.
 pub struct Found {
@@ -57,6 +64,9 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
     let mut spawns = 0;
     let mut lost_at: Option<Instant> = None;
     let mut starting = false;
+    let mut replacing_stuck = false;
+    let mut waiting_on_stuck = false;
+    let mut stuck_wait = STUCK_REPLACEMENT_HELLO_WAIT;
     let mut retried_overloaded = false;
     // Set for the one attempt that follows the pause after `overloaded`.
     let mut after_overloaded = false;
@@ -68,13 +78,30 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
         let mut held_off = false;
         let retrying_overloaded = std::mem::take(&mut after_overloaded);
         // A later pass, such as the search again after an `ok` then end of stream, keeps the
-        // same deadline: the plain hello timeout never outlasts it.
-        let wait = if starting {
+        // same deadline: the plain hello timeout never outlasts it. Waiting on the replacement of
+        // a server judged stuck is the one case that waits less than that: the path may still be
+        // the stuck server's own socket, which accepts but never answers, until the replacement
+        // rebinds it.
+        let on_stuck = replacing_stuck || waiting_on_stuck;
+        let wait = if on_stuck {
+            stuck_wait.min(remaining(election.deadline))
+        } else if starting {
             remaining(election.deadline)
         } else {
             HELLO_TIMEOUT.min(remaining(election.deadline))
         };
-        match attempt::connect(election.address, election.build, wait).await {
+        let dialled = stuck::socket_identity(election.address);
+        let reached = attempt::connect(election.address, election.build, wait);
+        let reached = if on_stuck {
+            tokio::select! {
+                biased;
+                reached = reached => reached,
+                () = stuck::rebinding(dialled, election.address) => Attempt::Closed,
+            }
+        } else {
+            reached.await
+        };
+        match reached {
             Attempt::Accepted { stream, pid } => {
                 let spawned = started
                     .as_ref()
@@ -107,8 +134,10 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
             Attempt::WrongOwner => break Err(FallbackReason::WrongOwner),
             // The server is busy, not stuck: its queue still holds the retried hello when the
             // wait, cut short by the deadline, ends. A full hello timeout is past a busy
-            // server's worst answer: that one is stuck, and gets the usual no-answer path.
-            Attempt::NoAnswer if retrying_overloaded && wait < HELLO_TIMEOUT => {
+            // server's worst answer: that one is stuck, and gets the usual no-answer path. The
+            // short wait on a stuck server's replacement is not the deadline cutting it short, so
+            // it never means overloaded.
+            Attempt::NoAnswer if retrying_overloaded && wait < HELLO_TIMEOUT && !on_stuck => {
                 break Err(FallbackReason::HelloRefused(OVERLOADED.into()))
             }
             Attempt::NoAnswer if !starting => {
@@ -117,18 +146,37 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
                     Ok(None) => {
                         starting = true;
                         held_off = true;
+                        waiting_on_stuck = heartbeat::endpoint_is_stuck(election.address);
                     }
                     // Nobody is starting it: it was running already, and is stuck.
-                    Ok(Some(_)) => break Err(FallbackReason::NotResponding),
+                    Ok(Some(held)) => {
+                        if stuck::may_replace(election) {
+                            lock = Some(held);
+                            replacing_stuck = true;
+                        } else if stuck::rebound(dialled, election.address) {
+                            drop(held);
+                            held_off = true;
+                        } else {
+                            break Err(FallbackReason::NotResponding);
+                        }
+                    }
                     Err(error) => break Err(FallbackReason::RunDirRejected(error.to_string())),
                 }
             }
+            Attempt::NoAnswer if on_stuck => stuck_wait = (stuck_wait * 2).min(HELLO_TIMEOUT),
             Attempt::NoAnswer | Attempt::NoServer | Attempt::Closed => {}
         }
         if let Some(server) = started.as_mut() {
             match server.child.try_wait() {
                 Ok(None) => {}
                 Ok(Some(status)) if status.code() == Some(EXIT_LOST_ELECTION) => {
+                    if replacing_stuck {
+                        tracing::warn!(
+                            pid = server.child.id(),
+                            "the replacement for a stuck shared app server exited before \
+                             serving; retrying"
+                        );
+                    }
                     lost_at = Some(clock::real_now());
                     started = None;
                 }
@@ -159,7 +207,8 @@ pub async fn find_or_start(election: &Election<'_>) -> Result<Found, FallbackRea
             starting = true;
             if lock.is_some() {
                 let at = SystemTime::now();
-                match spawn::spawn_detached(&election.spawn) {
+                match spawn::spawn_replacing(&election.spawn, stuck::replace_after(replacing_stuck))
+                {
                     Ok(child) => {
                         tracing::info!(
                             pid = child.id(),
@@ -272,7 +321,7 @@ fn may_start(spawns: u32, lost_at: Option<Instant>) -> bool {
 
 /// A server-sent string, shown and logged: printable and bounded.
 pub fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(120).collect()
+    super::report::printable(text).chars().take(120).collect()
 }
 
 pub fn outcome(found: &Found) -> Outcome {
@@ -282,6 +331,8 @@ pub fn outcome(found: &Found) -> Outcome {
         Outcome::Connected
     }
 }
+
+mod stuck;
 
 // POSIX only: it prepares a socket run dir under `/tmp`.
 #[cfg(all(test, unix))]

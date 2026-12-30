@@ -39,6 +39,7 @@ from vibe.app_server._unified_tool_observability import add_unified_tool_project
 from vibe.app_server._unified_tool_projection import (
     is_large_output_receipt,
     project_unified_history_entry,
+    shell_approval_display,
     unified_tool_category,
 )
 from vibe.app_server.models import (
@@ -393,7 +394,9 @@ def with_approval_display[HistoryEntryT: PublicHistoryEntry](
         if effect.tool_name.startswith("browser.")
         else None
     )
-    display = approval_call_display(effect.tool_name, browser_origin=browser_origin)
+    display = shell_approval_display(effect) or approval_call_display(
+        effect.tool_name, browser_origin=browser_origin
+    )
     choices = (
         [choice for choice in entry.detail.choices if choice in _ONE_CALL_CHOICES]
         if effect.tool_name in _NEVER_REMEMBERED

@@ -5,11 +5,13 @@ from pathlib import Path
 import pexpect
 import pytest
 
-from tests.e2e.agent_loop_characterization.support import assert_tool_result_contains
+from tests.e2e.agent_loop_characterization.support import (
+    answer_approval,
+    assert_tool_result_contains,
+)
 from tests.e2e.common import (
     SpawnedVibeProcessFixture,
     send_ctrl_c_until_quit_confirmation,
-    wait_for_dialog_to_accept_keys,
     wait_for_rendered_text,
     wait_for_request_count_while_draining_child_output,
     wait_for_session_ready,
@@ -86,13 +88,7 @@ def test_spawn_cli_asks_bash_permission_and_shows_tool_output_after_approval(
             expected_count=1,
             timeout=10,
         )
-        # The unified runtime names builtins by their canonical route
-        # (``file_system.bash`` stands for Vibe's ``bash``).
-        wait_for_dialog_to_accept_keys(
-            child, captured, needle="Permission for the file_system.bash tool"
-        )
-        child.send("y")
-        child.send("\r")
+        answer_approval(child, captured, tool_name="file_system.bash", key="y")
         # The command on screen already shows PREDICTABLE_OUTPUT: wait for the
         # model's reply to the tool result instead.
         wait_for_rendered_text(

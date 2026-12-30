@@ -15,7 +15,7 @@ use vibe_rs::event_handler::apply_notification;
 use vibe_rs::server::{Client, Notification};
 use vibe_rs::ui_event::UiEvent;
 
-use crate::feedback_support::notice_text;
+use crate::feedback_support::{notice_text, warnings};
 use crate::support::{message, messages};
 
 const SESSION: &str = "s";
@@ -269,8 +269,11 @@ async fn a_turn_start_the_read_already_covers_is_not_replayed() {
 async fn a_shell_command_answered_during_the_pause_ends_on_the_read() {
     let mut cli = Harness::new(Status::Ready);
     // `!` ran while events were dropped: its answer came, its final entry did not.
-    cli.app.session.shell_operation_id = Some("op".into());
-    cli.app.session.shell_rpc_completed = true;
+    cli.app
+        .session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
+    cli.app.session.shell_operations[0].rpc_completed = true;
     cli.app.view.command_loading = true;
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
@@ -278,7 +281,7 @@ async fn a_shell_command_answered_during_the_pause_ends_on_the_read() {
     let shell = crate::common::entries::effect("op", "shell", "completed").json();
     cli.answer(&read, state(9, vec![shell])).await;
     cli.pump().await;
-    assert_eq!(cli.app.session.shell_operation_id, None);
+    assert!(cli.app.session.shell_operations.is_empty());
     assert!(!cli.app.view.command_loading);
 }
 
@@ -286,8 +289,11 @@ async fn a_shell_command_answered_during_the_pause_ends_on_the_read() {
 async fn a_shell_command_older_than_the_read_page_ends_on_the_read() {
     let mut cli = Harness::new(Status::Ready);
     // `!` was answered during the pause, and the session went on past the read's history page.
-    cli.app.session.shell_operation_id = Some("op".into());
-    cli.app.session.shell_rpc_completed = true;
+    cli.app
+        .session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
+    cli.app.session.shell_operations[0].rpc_completed = true;
     cli.app.view.command_loading = true;
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
@@ -295,15 +301,18 @@ async fn a_shell_command_older_than_the_read_page_ends_on_the_read() {
     cli.answer(&read, state(9, vec![message("m1", "user", "later")]))
         .await;
     cli.pump().await;
-    assert_eq!(cli.app.session.shell_operation_id, None);
+    assert!(cli.app.session.shell_operations.is_empty());
     assert!(!cli.app.view.command_loading);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_shell_command_still_running_in_the_read_keeps_its_loader() {
     let mut cli = Harness::new(Status::Ready);
-    cli.app.session.shell_operation_id = Some("op".into());
-    cli.app.session.shell_rpc_completed = true;
+    cli.app
+        .session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
+    cli.app.session.shell_operations[0].rpc_completed = true;
     cli.app.view.command_loading = true;
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
@@ -311,7 +320,7 @@ async fn a_shell_command_still_running_in_the_read_keeps_its_loader() {
     let shell = crate::common::entries::effect("op", "shell", "running").json();
     cli.answer(&read, state(9, vec![shell])).await;
     cli.pump().await;
-    assert_eq!(cli.app.session.shell_operation_id.as_deref(), Some("op"));
+    assert_eq!(cli.app.session.shell_operations[0].id, "op");
     assert!(cli.app.view.command_loading);
 }
 
@@ -321,8 +330,11 @@ async fn a_shell_command_final_entry_kept_beside_the_read_reports_its_outcome() 
     cli.app.terminal_notifier.configure(true, true);
     cli.app.terminal_notifier.enable_program_reports(true);
     // Answered during the pause; its final entry is newer than the read, so not in it.
-    cli.app.session.shell_operation_id = Some("op".into());
-    cli.app.session.shell_rpc_completed = true;
+    cli.app
+        .session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
+    cli.app.session.shell_operations[0].rpc_completed = true;
     cli.app.view.command_loading = true;
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
@@ -337,7 +349,7 @@ async fn a_shell_command_final_entry_kept_beside_the_read_reports_its_outcome() 
     cli.answer(&read, state(9, vec![message("m1", "user", "one")]))
         .await;
     cli.pump().await;
-    assert_eq!(cli.app.session.shell_operation_id, None);
+    assert!(cli.app.session.shell_operations.is_empty());
     assert!(!cli.app.view.command_loading);
     assert_eq!(
         vibe_rs::terminal_notifier::take_program_report(&mut cli.app),
@@ -353,7 +365,10 @@ async fn a_shell_command_running_at_the_read_ends_on_its_answer() {
     let mut cli = Harness::new(Status::Ready);
     // The server reads only recorded entries: the running `!` is not in the read, and its later
     // updates patch an entry no row holds.
-    cli.app.session.shell_operation_id = Some("op".into());
+    cli.app
+        .session
+        .shell_operations
+        .push(vibe_rs::commands::shell::ShellOperation::new("op"));
     cli.app.view.command_loading = true;
     cli.notify("connection/resync", json!({})).await;
     cli.pump().await;
@@ -363,7 +378,7 @@ async fn a_shell_command_running_at_the_read_ends_on_its_answer() {
     cli.pump().await;
     assert!(cli.app.view.command_loading);
     vibe_rs::program_status::shell_completed(&mut cli.app, "op", false);
-    assert_eq!(cli.app.session.shell_operation_id, None);
+    assert!(cli.app.session.shell_operations.is_empty());
     assert!(!cli.app.view.command_loading);
 }
 
@@ -595,6 +610,690 @@ async fn an_approval_sent_again_after_the_resync_shows_once() {
     cli.pump().await;
     let shown = cli.app.approval.pending_len() + usize::from(cli.app.approval.active.is_some());
     assert_eq!(shown, 1);
+}
+
+fn question(callback_id: &str) -> Value {
+    json!({
+        "id": callback_id,
+        "type": "callback",
+        "callbackId": callback_id,
+        "sessionId": SESSION,
+        "title": "Asking question",
+        "generationStatus": "in_progress",
+        "detail": {
+            "kind": "user_input",
+            "request": {"questions": [{"question": "Proceed?", "options": [{"label": "Yes"}]}]},
+        },
+        "state": {"status": "open"},
+    })
+}
+
+/// The server records the question in history at `event_id`, then delivers it.
+async fn ask(cli: &mut Harness, event_id: u64, callback_id: &str) {
+    let entry = question(callback_id);
+    let added = json!({"sessionId": SESSION, "eventId": event_id, "entry": entry.clone()});
+    cli.notify("history/entryAdded", added).await;
+    cli.notify("callback/call", json!({"callback": entry}))
+        .await;
+}
+
+fn open_question(app: &App) -> Option<&str> {
+    let vibe_rs::question_app::QuestionSource::Callback(address) =
+        app.question_app.source.as_ref()?;
+    app.question_app
+        .open
+        .then_some(address.callback_id.as_str())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_asked_during_the_read_stays_open_after_it() {
+    let mut cli = Harness::new(Status::Ready);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // Asked after the read took its state: the callback shows at once, its entry waits.
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_asked_before_the_read_and_missing_from_it_closes() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // Settled during the pause, its entry off the read's history page.
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_reusing_a_settled_id_asked_during_the_read_stays_open() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    let answered = json!({"status": "answered", "output": {"type": "user_input", "result": {"answers": [], "cancelled": false}}});
+    let patch = json!([{"op": "replace", "path": "/state", "value": answered.clone()}]);
+    let updated = json!({"sessionId": SESSION, "eventId": 3, "entryId": "q1", "patch": patch});
+    cli.notify("history/entryUpdated", updated).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // A follow-up question of the same turn, under the same id, asked after the read's state.
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    let mut settled = question("q1");
+    settled["generationStatus"] = json!("completed");
+    settled["state"] = answered;
+    let mut answer = state(4, vec![message("m1", "user", "one"), settled]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reopened_question_reusing_a_settled_id_asked_during_the_read_stays_open() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    let answered = json!({"status": "answered", "output": {"type": "user_input", "result": {"answers": [], "cancelled": false}}});
+    let patch = json!([{"op": "replace", "path": "/state", "value": answered.clone()}]);
+    let updated = json!({"sessionId": SESSION, "eventId": 3, "entryId": "q1", "patch": patch});
+    cli.notify("history/entryUpdated", updated).await;
+    cli.pump().await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // A follow-up question under the same id, asked after the read's state; its answer is refused.
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    cli.app.question_app.mount_time = None;
+    vibe_rs::question_app::select(&mut cli.app, &cli.client);
+    assert_eq!(open_question(&cli.app), None);
+    let result = cli.request("callback/result").await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    let mut settled = question("q1");
+    settled["generationStatus"] = json!("completed");
+    settled["state"] = answered;
+    let mut answer = state(4, vec![message("m1", "user", "one"), settled]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+}
+
+fn answered_patch(event_id: u64, callback_id: &str) -> Value {
+    let answered = json!({"status": "answered", "output": {"type": "user_input", "result": {"answers": [], "cancelled": false}}});
+    let patch = json!([{"op": "replace", "path": "/state", "value": answered}]);
+    json!({"sessionId": SESSION, "eventId": event_id, "entryId": callback_id, "patch": patch})
+}
+
+/// Answer the open question with its first option and return the `callback/result` request.
+async fn answer_locally(cli: &mut Harness) -> Value {
+    cli.app.question_app.mount_time = None;
+    vibe_rs::question_app::select(&mut cli.app, &cli.client);
+    assert_eq!(open_question(&cli.app), None);
+    cli.request("callback/result").await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_earlier_settlement_replayed_after_the_read_leaves_a_newer_question_under_its_id() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 1, "q1").await;
+    cli.pump().await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let result = answer_locally(&mut cli).await;
+    cli.answer(&result, Value::Null).await;
+    // The first q1's settlement waits behind the read; a new question under the same id follows.
+    cli.notify("history/entryUpdated", answered_patch(3, "q1"))
+        .await;
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    let mut answer = state(2, vec![message("m1", "user", "one"), question("q1")]);
+    answer["state"]["activeCallbacks"] = json!([question("q1")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_settled_while_its_answer_is_in_flight_is_not_reopened_by_a_failed_reply() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    let result = answer_locally(&mut cli).await;
+    cli.notify("history/entryUpdated", answered_patch(3, "q1"))
+        .await;
+    cli.pump().await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert!(cli.app.question_app.pending.is_empty());
+    assert!(cli.app.question_app.answering.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_late_reply_to_an_earlier_answer_leaves_a_later_answer_under_the_same_id() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    let first = answer_locally(&mut cli).await;
+    cli.notify("history/entryUpdated", answered_patch(3, "q1"))
+        .await;
+    // A follow-up question under the same id, answered before the first reply comes back.
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    let second = answer_locally(&mut cli).await;
+    cli.answer(&first, Value::Null).await;
+    cli.pump().await;
+    cli.fail(&second).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_reply_reopens_its_question_while_another_session_answers_under_its_id() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.notify("callback/call", child_question("q1", "child"))
+        .await;
+    cli.pump().await;
+    cli.app.question_app.mount_time = None;
+    vibe_rs::question_app::select(&mut cli.app, &cli.client);
+    let root = cli.request("callback/result").await;
+    // The subagent's question under the same id opens next and is answered too.
+    assert_eq!(questions(&cli.app), [("child".into(), "q1".into())]);
+    let child_answer = answer_locally(&mut cli).await;
+    cli.fail(&root).await;
+    cli.pump().await;
+    assert_eq!(questions(&cli.app), [(SESSION.into(), "q1".into())]);
+    cli.answer(&child_answer, Value::Null).await;
+    cli.pump().await;
+    assert!(cli.app.question_app.answering.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_reply_to_an_answer_still_open_reopens_the_question() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    let result = answer_locally(&mut cli).await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    assert!(cli.app.question_app.answering.is_empty());
+}
+
+fn child_question(callback_id: &str, child_id: &str) -> Value {
+    let mut entry = question(callback_id);
+    entry["sessionId"] = json!(child_id);
+    json!({"callback": entry})
+}
+
+fn child(child_id: &str, status: &str) -> Value {
+    json!({
+        "id": child_id, "name": "explore-1", "agentType": "explore",
+        "status": {"type": status}, "createdAt": 0, "updatedAt": 0,
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_showing_a_child_stopped_closes_its_question_with_the_subagent_notice() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    cli.notify("callback/call", child_question("cq", "child"))
+        .await;
+    cli.notify("callback/call", child_question("rq", "running"))
+        .await;
+    cli.pump().await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle"), child("running", "running")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("rq"));
+    assert!(cli.app.question_app.pending.is_empty());
+    assert_eq!(
+        warnings(&cli.app),
+        ["Question closed: the subagent stopped before you answered"]
+    );
+}
+
+/// The open and queued questions, as `(session id, callback id)`.
+fn questions(app: &App) -> Vec<(String, String)> {
+    let state = &app.question_app;
+    state
+        .source
+        .iter()
+        .filter(|_| state.open)
+        .chain(state.pending.iter().map(|(source, _)| source))
+        .map(|vibe_rs::question_app::QuestionSource::Callback(address)| {
+            let session = address.session_id.clone().unwrap_or_default();
+            (session, address.callback_id.clone())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_question_asked_during_the_read_outlives_only_that_read() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // No root event comes first: the child numbers its own events.
+    cli.notify("callback/call", child_question("cq", "child"))
+        .await;
+    cli.pump().await;
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    cli.answer(&read, answer.clone()).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+
+    // A read sent after the question came covers it.
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    answer["state"]["eventId"] = json!(6);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert_eq!(
+        warnings(&cli.app),
+        ["Question closed: the subagent stopped before you answered"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_question_asked_during_a_lossy_read_closes_with_the_read_sent_after_it() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let first = cli.request("session/read").await;
+    cli.notify("callback/call", child_question("cq", "child"))
+        .await;
+    cli.pump().await;
+    // Let go behind the first read, with the update saying the child stopped.
+    let events = vibe_rs::resync::MAX_HELD as u64 + 1;
+    burst(&mut cli, 1, events, "tick").await;
+    cli.answer(&first, state(3, vec![message("m1", "user", "one")]))
+        .await;
+    cli.pump().await;
+    let second = cli.request("session/read").await;
+    let mut answer = state(events + 1, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    cli.answer(&second, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert_eq!(
+        warnings(&cli.app),
+        ["Question closed: the subagent stopped before you answered"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_set_aside_state_older_than_a_child_question_leaves_it_open() {
+    let mut cli = Harness::new(Status::Ready);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let first = cli.request("session/read").await;
+    let events = vibe_rs::resync::MAX_HELD as u64 + 1;
+    burst(&mut cli, 1, events, "tick").await;
+    cli.notify("callback/call", child_question("cq", "child"))
+        .await;
+    cli.pump().await;
+    let mut answer = state(3, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    cli.answer(&first, answer).await;
+    cli.pump().await;
+    // The later reads fail: the first read's state, maybe older than the question, is adopted.
+    let second = cli.request("session/read").await;
+    cli.fail(&second).await;
+    cli.pump().await;
+    let third = cli.request("session/read").await;
+    cli.fail(&third).await;
+    cli.pump().await;
+    assert!(matches!(
+        cli.app.session.resync,
+        vibe_rs::resync::Gate::Caught { event_id: 3, .. }
+    ));
+    assert_eq!(open_question(&cli.app), Some("cq"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_reopened_child_question_leaves_the_order_of_a_root_question_under_its_id() {
+    let mut cli = Harness::new(Status::Ready);
+    cli.notify("callback/call", child_question("q1", "child"))
+        .await;
+    cli.pump().await;
+    let result = answer_locally(&mut cli).await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // A root question under the same id, asked after the read's state.
+    ask(&mut cli, 5, "q1").await;
+    cli.pump().await;
+    // The child's answer is refused: its question reopens with its own first ask.
+    cli.fail(&result).await;
+    cli.pump().await;
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    let asked = questions(&cli.app);
+    assert!(asked.contains(&(SESSION.into(), "q1".into())), "{asked:?}");
+    assert!(asked.contains(&("child".into(), "q1".into())), "{asked:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_earlier_child_settlement_replayed_after_the_read_leaves_a_newer_child_question_under_its_id(
+) {
+    let mut cli = Harness::new(Status::Ready);
+    let entry = child_question("q1", "child")["callback"].clone();
+    let added = |event_id: u64| json!({"sessionId": "child", "eventId": event_id, "entry": entry});
+    cli.notify("history/entryAdded", added(1)).await;
+    cli.notify("callback/call", child_question("q1", "child"))
+        .await;
+    cli.pump().await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let result = answer_locally(&mut cli).await;
+    cli.answer(&result, Value::Null).await;
+    // The first q1's settlement waits behind the read; the subagent asks again under the same id.
+    let mut settled = answered_patch(3, "q1");
+    settled["sessionId"] = json!("child");
+    cli.notify("history/entryUpdated", settled).await;
+    cli.notify("history/entryAdded", added(5)).await;
+    cli.notify("callback/call", child_question("q1", "child"))
+        .await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("q1"));
+    cli.answer(&read, state(2, vec![message("m1", "user", "one")]))
+        .await;
+    cli.pump().await;
+    assert_eq!(questions(&cli.app), [("child".into(), "q1".into())]);
+}
+
+/// A subagent's question, recorded in its history at `event_id` and then delivered.
+async fn ask_child(cli: &mut Harness, event_id: u64, callback_id: &str) {
+    let entry = child_question(callback_id, "child")["callback"].clone();
+    let added = json!({"sessionId": "child", "eventId": event_id, "entry": entry});
+    cli.notify("history/entryAdded", added).await;
+    cli.notify("callback/call", child_question(callback_id, "child"))
+        .await;
+    cli.pump().await;
+}
+
+async fn child_updated(cli: &mut Harness, event_id: u64, status: &str) {
+    let params =
+        json!({"sessionId": SESSION, "eventId": event_id, "childSession": child("child", status)});
+    cli.notify("session/childSessionUpdated", params).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_covering_snapshot_drops_an_answer_in_flight_so_its_failed_reply_reopens_nothing() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    let result = answer_locally(&mut cli).await;
+    // No settlement comes: only a snapshot after the ask, without the callback.
+    let mut snapshot = state(4, vec![message("m1", "user", "one")]);
+    snapshot["sessionId"] = json!(SESSION);
+    snapshot["eventId"] = json!(4);
+    snapshot["state"]["activeCallbacks"] = json!([]);
+    cli.notify("session/snapshot", snapshot).await;
+    cli.pump().await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert!(cli.app.question_app.answering.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_resync_read_without_the_callback_drops_an_answer_in_flight() {
+    let mut cli = Harness::new(Status::Ready);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    let result = answer_locally(&mut cli).await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let mut answer = state(6, vec![message("m1", "user", "one")]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_answer_in_flight_outlives_a_read_listing_its_callback_or_older_than_its_ask() {
+    for (event_id, listed) in [(6, true), (1, false)] {
+        let mut cli = Harness::new(Status::Ready);
+        ask(&mut cli, 2, "q1").await;
+        cli.pump().await;
+        let result = answer_locally(&mut cli).await;
+        cli.notify("connection/resync", json!({})).await;
+        cli.pump().await;
+        let read = cli.request("session/read").await;
+        let mut answer = state(event_id, vec![message("m1", "user", "one")]);
+        let active = if listed { vec![question("q1")] } else { vec![] };
+        answer["state"]["activeCallbacks"] = json!(active);
+        cli.answer(&read, answer).await;
+        cli.pump().await;
+        cli.fail(&result).await;
+        cli.pump().await;
+        assert_eq!(open_question(&cli.app), Some("q1"), "read at {event_id}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_showing_a_child_stopped_drops_its_answer_in_flight() {
+    let mut cli = Harness::new(Status::Ready);
+    ask_child(&mut cli, 21, "cq").await;
+    let result = answer_locally(&mut cli).await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let mut answer = state(6, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    cli.fail(&result).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn child_updates_held_behind_a_read_and_older_than_its_question_leave_it_open() {
+    let mut cli = Harness::new(Status::Ready);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    child_updated(&mut cli, 5, "idle").await;
+    child_updated(&mut cli, 6, "running").await;
+    ask_child(&mut cli, 21, "cq").await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "running")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_stop_the_read_covers_closes_a_question_asked_during_it() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    child_updated(&mut cli, 6, "running").await;
+    ask_child(&mut cli, 21, "cq").await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+    child_updated(&mut cli, 7, "idle").await;
+    cli.pump().await;
+    let mut answer = state(7, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert_eq!(
+        warnings(&cli.app),
+        ["Question closed: the subagent stopped before you answered"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_stopping_after_its_question_closes_it() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    child_updated(&mut cli, 5, "running").await;
+    ask_child(&mut cli, 21, "cq").await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+    child_updated(&mut cli, 6, "idle").await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert_eq!(
+        warnings(&cli.app),
+        ["Question closed: the subagent stopped before you answered"]
+    );
+}
+
+/// Fill the question backlog with another subagent's questions: the next `callback/call` is
+/// deferred, and no later notification is read until it is delivered.
+async fn fill_backlog(cli: &mut Harness) {
+    for index in 0..=vibe_rs::question_app::MAX_PENDING_QUESTIONS {
+        let call = child_question(&format!("q{index}"), "other");
+        cli.notify("callback/call", call).await;
+    }
+    cli.pump().await;
+    assert!(!vibe_rs::question_app::has_capacity(&cli.app));
+}
+
+/// Answer the open question, which opens the next one and makes room in the backlog.
+async fn make_room(cli: &mut Harness) {
+    cli.app.question_app.mount_time = None;
+    vibe_rs::question_app::select(&mut cli.app, &cli.client);
+    cli.request("callback/result").await;
+    assert!(vibe_rs::question_app::has_capacity(&cli.app));
+}
+
+fn has_child_question(app: &App) -> bool {
+    questions(app).contains(&("child".to_owned(), "cq".to_owned()))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_stop_received_before_a_deferred_question_leaves_it_open() {
+    let mut cli = Harness::new(Status::Ready);
+    fill_backlog(&mut cli).await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    child_updated(&mut cli, 5, "idle").await;
+    ask_child(&mut cli, 21, "cq").await;
+    assert!(cli.held.is_some());
+    make_room(&mut cli).await;
+    cli.pump().await;
+    assert!(has_child_question(&cli.app));
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "running")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert!(has_child_question(&cli.app));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_child_stop_sent_while_its_question_is_deferred_closes_it() {
+    let mut cli = Harness::new(Status::Ready);
+    fill_backlog(&mut cli).await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    ask_child(&mut cli, 21, "cq").await;
+    assert!(cli.held.is_some());
+    child_updated(&mut cli, 7, "idle").await;
+    make_room(&mut cli).await;
+    cli.pump().await;
+    // Delivered, then closed by the stop as it comes, while the read is in flight.
+    assert!(!has_child_question(&cli.app));
+    assert!(warnings(&cli.app)
+        .contains(&"Question closed: the subagent stopped before you answered".to_owned()));
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "running")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert!(!has_child_question(&cli.app));
+    assert!(warnings(&cli.app)
+        .contains(&"Question closed: the subagent stopped before you answered".to_owned()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_older_than_a_child_question_leaves_it_open() {
+    let mut cli = Harness::new(Status::Ready);
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    // The child ran again after the read's state: its question comes after a newer root event.
+    cli.added(6, "m2", "two").await;
+    cli.notify("callback/call", child_question("cq", "child"))
+        .await;
+    cli.pump().await;
+    let mut answer = state(4, vec![message("m1", "user", "one")]);
+    answer["state"]["childSessions"] = json!([child("child", "idle")]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), Some("cq"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_question_the_read_shows_cancelled_closes_with_its_notice_once() {
+    let mut cli = Harness::new(Status::Ready);
+    vibe_rs::notices::close_startup(&mut cli.app);
+    ask(&mut cli, 2, "q1").await;
+    cli.pump().await;
+    cli.notify("connection/resync", json!({})).await;
+    cli.pump().await;
+    let read = cli.request("session/read").await;
+    let cancelled = json!({"status": "cancelled", "reason": "Turn interrupted"});
+    // The settle the read covers, held behind it, then dropped.
+    let patch = json!([{"op": "replace", "path": "/state", "value": cancelled.clone()}]);
+    let updated = json!({"sessionId": SESSION, "eventId": 3, "entryId": "q1", "patch": patch});
+    cli.notify("history/entryUpdated", updated).await;
+    let mut settled = question("q1");
+    settled["state"] = cancelled;
+    let mut answer = state(4, vec![message("m1", "user", "one"), settled]);
+    answer["state"]["activeCallbacks"] = json!([]);
+    cli.answer(&read, answer).await;
+    cli.pump().await;
+    assert_eq!(open_question(&cli.app), None);
+    assert_eq!(warnings(&cli.app), ["Question closed before you answered"]);
 }
 
 #[tokio::test(flavor = "current_thread")]

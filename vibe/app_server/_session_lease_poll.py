@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, suppress
 import contextvars
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
 from vibe.app_server._process._posix_exit_descriptor import open_posix_exit_descriptor
@@ -114,7 +115,7 @@ async def watch_session_leases(
     storage_root: Path,
 ) -> AsyncGenerator[dict[str, LeaseHolder | None]]:
     wake = asyncio.Event()
-    exits = _HolderExits(asyncio.get_running_loop(), lambda _session_ids: wake.set())
+    exits = _HolderExits(asyncio.get_running_loop(), wake.set)
     try:
         failing = False
         try:
@@ -166,43 +167,46 @@ def _lease_changes(
 
 
 class _HolderExits:
+    """Calls ``on_exit`` when a process that holds a lease exits, so the poll
+    reads the leases again at once.
+
+    One exit descriptor per holder process, however many sessions it holds:
+    a long-lived shared server holds dozens, and a descriptor per session
+    (a kqueue on macOS) kept one file descriptor per open session of the
+    machine (VIBE-7853). None for this process, which never sees its own exit.
+    """
+
     def __init__(
-        self, loop: asyncio.AbstractEventLoop, on_exit: Callable[[Iterable[str]], None]
+        self, loop: asyncio.AbstractEventLoop, on_exit: Callable[[], None]
     ) -> None:
         self._loop = loop
         self._on_exit = on_exit
-        self._watched: dict[str, tuple[int, int, Callable[[], None]]] = {}
-        self._vanished: dict[str, int] = {}
+        self._own_pid = os.getpid()
+        self._watched: dict[int, tuple[int, Callable[[], None]]] = {}
+        self._vanished: set[int] = set()
 
     def follow(self, held: dict[str, LeaseHolder]) -> None:
-        for session_id, (pid, _descriptor, _close) in list(self._watched.items()):
-            holder = held.get(session_id)
-            if holder is None or holder.process_id != pid:
-                self._stop(session_id)
-        for session_id, pid in list(self._vanished.items()):
-            holder = held.get(session_id)
-            if holder is None or holder.process_id != pid:
-                del self._vanished[session_id]
-        for session_id, holder in held.items():
-            pid = holder.process_id
-            if (
-                pid is None
-                or session_id in self._watched
-                or self._vanished.get(session_id) == pid
-            ):
-                continue
-            self._watch(session_id, pid)
+        holders = {
+            holder.process_id
+            for holder in held.values()
+            if holder.process_id is not None and holder.process_id != self._own_pid
+        }
+        for pid in self._watched.keys() - holders:
+            self._stop(pid)
+        self._vanished &= holders
+        for pid in holders - self._watched.keys() - self._vanished:
+            self._watch(pid)
 
     def close(self) -> None:
-        for session_id in list(self._watched):
-            self._stop(session_id)
+        for pid in list(self._watched):
+            self._stop(pid)
 
-    def _watch(self, session_id: str, pid: int) -> None:
+    def _watch(self, pid: int) -> None:
         try:
             watched = _process_exit_descriptor(pid)
         except ProcessLookupError:
-            self._vanished[session_id] = pid
-            self._on_exit([session_id])
+            self._vanished.add(pid)
+            self._on_exit()
             return
         except OSError:
             return
@@ -210,21 +214,21 @@ class _HolderExits:
             return
         descriptor, close = watched
         try:
-            self._loop.add_reader(descriptor, self._exited, session_id)
+            self._loop.add_reader(descriptor, self._exited, pid)
         except NotImplementedError:
             close()
             return
-        self._watched[session_id] = (pid, descriptor, close)
+        self._watched[pid] = (descriptor, close)
 
-    def _exited(self, session_id: str) -> None:
-        self._stop(session_id)
-        self._on_exit([session_id])
+    def _exited(self, pid: int) -> None:
+        self._stop(pid)
+        self._on_exit()
 
-    def _stop(self, session_id: str) -> None:
-        watched = self._watched.pop(session_id, None)
+    def _stop(self, pid: int) -> None:
+        watched = self._watched.pop(pid, None)
         if watched is None:
             return
-        _pid, descriptor, close = watched
+        descriptor, close = watched
         self._loop.remove_reader(descriptor)
         close()
 

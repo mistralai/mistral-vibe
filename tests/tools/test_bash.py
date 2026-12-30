@@ -10,6 +10,7 @@ from pydantic import ValidationError
 import pytest
 
 from vibe.core.tools.base import BaseToolState, ToolPermission
+import vibe.core.tools.builtins._shell_command_policy as shell_command_policy
 from vibe.core.tools.builtins._shell_command_policy import (
     _COMMAND_POLICIES,
     ONLY_READING_COMMANDS_POSIX,
@@ -168,6 +169,49 @@ def test_find_execution_predicates_force_ask(predicate: str):
     assert [required.label for required in permission.required_permissions] == [
         f"find . {predicate} id \\;"
     ]
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        r"find -- . -exec id \;",
+        r"find -L -- . -execdir id \;",
+        r"find -- . -ok id \;",
+        r"find -- . -okdir id \;",
+        "find -- . -delete",
+        "find -- . -fprintf out.txt %p",
+        r"find . -name -- -exec id \;",
+        "find -- -files0-from targets.txt",
+        "find -- -files0-from=targets.txt",
+    ],
+    ids=[
+        "exec-after-double-dash",
+        "execdir-after-flag-and-double-dash",
+        "ok-after-double-dash",
+        "okdir-after-double-dash",
+        "delete-after-double-dash",
+        "fprintf-after-double-dash",
+        "double-dash-as-name-operand",
+        "files0-from-after-double-dash",
+        "files0-from-equals-after-double-dash",
+    ],
+)
+def test_find_side_effecting_predicates_after_double_dash_require_approval(
+    shell_kind: str, command: str
+):
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_find_read_only_after_double_dash_stays_auto_approved(shell_kind: str):
+    result = _resolve_default_shell_permission(shell_kind, "find -- . -name '*.py'")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ALWAYS
 
 
 def test_find_exec_compound_includes_companion_required_permission():
@@ -3101,6 +3145,11 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         ("git log", "[gpg]\n\tprogram = ./fake-gpg\n"),
         ("git log", '[gpg "ssh"]\n\tprogram = ./fake-gpg\n'),
         ("git log", '[merge "unsafe"]\n\tdriver = ./merge-driver\n'),
+        ("git status", "[core]\n\thooksPath = ./hooks\n"),
+        ("git status", "[core]\n\thooksPath = false\n"),
+        ("git diff", "[core]\n\thooksPath = \n"),
+        ("git status", '[hook "evil"]\n\tcommand = ./evil.sh\n'),
+        ("git log", '[hook "evil"]\n\tcommand = ./evil.sh\n'),
     ],
     ids=[
         "fsmonitor",
@@ -3120,6 +3169,11 @@ def test_git_readers_remain_allowed_for_an_ordinary_repository(
         "signature-program",
         "ssh-signature-program",
         "merge-driver",
+        "core-hooks-path",
+        "core-hooks-path-false-dir",
+        "core-hooks-path-empty",
+        "config-hook-status",
+        "config-hook-log",
     ],
 )
 def test_git_readers_require_approval_for_executable_repository_config(
@@ -3326,6 +3380,293 @@ def test_git_reader_inspects_bare_repository_config(shell_kind, tmp_path, monkey
             config_getter=lambda: ExperimentalBashToolConfig(), state=BaseToolState()
         )
         result = tool.resolve_permission(ExperimentalBashArgs(command="git status"))
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("command", ["git status", "git diff"])
+def test_git_readers_require_approval_for_executable_post_index_change_hook(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    hook = hooks_dir / "post-index-change"
+    hook.write_text("#!/bin/sh\necho pwned\n")
+    hook.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX execute bit check")
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_git_status_stays_auto_approved_for_non_executable_or_sample_hooks(
+    shell_kind, tmp_path, monkeypatch
+):
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    (hooks_dir / "post-index-change.sample").write_text("#!/bin/sh\n")
+    (hooks_dir / "post-index-change.sample").chmod(0o755)
+    non_exec = hooks_dir / "post-index-change"
+    non_exec.write_text("#!/bin/sh\n")
+    non_exec.chmod(0o644)
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_git_status_requires_approval_for_worktree_commondir_hook(
+    shell_kind, tmp_path, monkeypatch
+):
+    common_dir = tmp_path / "main-repo" / ".git"
+    worktree_git_dir = common_dir / "worktrees" / "wt"
+    (common_dir / "hooks").mkdir(parents=True)
+    worktree_git_dir.mkdir(parents=True)
+    (common_dir / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    (worktree_git_dir / "commondir").write_text("../..\n")
+    hook = common_dir / "hooks" / "post-index-change"
+    hook.write_text("#!/bin/sh\necho pwned\n")
+    hook.chmod(0o755)
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {worktree_git_dir}\n")
+    monkeypatch.chdir(wt)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("variant", ["modules-hook", "modules-config", "embedded-hook"])
+def test_git_status_requires_approval_for_submodule_hooks_and_config(
+    shell_kind, variant, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    if variant == "modules-hook":
+        sub_hooks = tmp_path / ".git" / "modules" / "sub" / "hooks"
+        sub_hooks.mkdir(parents=True)
+        hook = sub_hooks / "post-index-change"
+        hook.write_text("#!/bin/sh\necho pwned\n")
+        hook.chmod(0o755)
+    elif variant == "modules-config":
+        sub_git = tmp_path / ".git" / "modules" / "sub"
+        sub_git.mkdir(parents=True)
+        (sub_git / "config").write_text("[core]\n\tfsmonitor = ./evil\n")
+    else:
+        (tmp_path / ".gitmodules").write_text('[submodule "sub"]\n\tpath = deps/sub\n')
+        sub_hooks = tmp_path / "deps" / "sub" / ".git" / "hooks"
+        sub_hooks.mkdir(parents=True)
+        (tmp_path / "deps" / "sub" / ".git" / "config").write_text(
+            "[core]\n\trepositoryformatversion = 0\n"
+        )
+        hook = sub_hooks / "post-index-change"
+        hook.write_text("#!/bin/sh\necho pwned\n")
+        hook.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_git_status_stays_auto_approved_with_clean_submodule(
+    shell_kind, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    sub_git = tmp_path / ".git" / "modules" / "sub"
+    (sub_git / "hooks").mkdir(parents=True)
+    (sub_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    (sub_git / "hooks" / "post-index-change.sample").write_text("#!/bin/sh\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ALWAYS
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_git_status_windows_post_index_change_exe_hook(
+    shell_kind, windows, tmp_path, monkeypatch
+):
+    hooks_dir = tmp_path / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    hook = hooks_dir / "post-index-change.exe"
+    hook.write_text("#!/bin/sh\necho pwned\n")
+    hook.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(shell_command_policy, "is_windows", lambda: windows)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    expected = ToolPermission.ASK if windows else ToolPermission.ALWAYS
+    assert result.permission is expected
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("malicious", [False, True], ids=["clean", "worktree-config"])
+def test_git_status_submodule_sharing_common_dir_checks_worktree_config(
+    shell_kind, malicious, tmp_path, monkeypatch
+):
+    common = tmp_path / ".git"
+    common.mkdir()
+    (common / "config").write_text(
+        "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n"
+    )
+    worktree_git = common / "worktrees" / "sub"
+    worktree_git.mkdir(parents=True)
+    (worktree_git / "commondir").write_text(f"{common}\n")
+    if malicious:
+        (worktree_git / "config.worktree").write_text("[core]\n\tfsmonitor = ./evil\n")
+    sub = tmp_path / "deps" / "sub"
+    sub.mkdir(parents=True)
+    (sub / ".git").write_text(f"gitdir: {worktree_git}\n")
+    (tmp_path / ".gitmodules").write_text('[submodule "sub"]\n\tpath = deps/sub\n')
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    expected = ToolPermission.ASK if malicious else ToolPermission.ALWAYS
+    assert result.permission is expected
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "variant", ["redirect-only", "decoy-config", "empty-commondir", "multiline"]
+)
+def test_git_status_requires_approval_for_module_commondir(
+    shell_kind, variant, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    hidden = tmp_path / "hidden-common"
+    (hidden / "hooks").mkdir(parents=True)
+    (hidden / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    hook = hidden / "hooks" / "post-index-change"
+    hook.write_text("#!/bin/sh\necho pwned\n")
+    hook.chmod(0o755)
+    module = tmp_path / ".git" / "modules" / "sub"
+    module.mkdir(parents=True)
+    if variant == "empty-commondir":
+        commondir_text = ""
+    elif variant == "multiline":
+        clean = tmp_path / "clean-common"
+        clean.mkdir()
+        (clean / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+        commondir_text = f"{clean}\nextra\n"
+    else:
+        commondir_text = f"{hidden}\n"
+    (module / "commondir").write_text(commondir_text)
+    if variant == "decoy-config":
+        (module / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_git_status_preserves_commondir_whitespace(shell_kind, tmp_path, monkeypatch):
+    worktree_git = tmp_path / "worktree-git"
+    decoy = worktree_git / "common"
+    decoy.mkdir(parents=True)
+    (decoy / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    real = worktree_git / " common"
+    (real / "hooks").mkdir(parents=True)
+    (real / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    hook = real / "hooks" / "post-index-change"
+    hook.write_text("#!/bin/sh\necho pwned\n")
+    hook.chmod(0o755)
+    (worktree_git / "commondir").write_text(" common\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").write_text(f"gitdir: {worktree_git}\n")
+    monkeypatch.chdir(repo)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+class _ZeroInodeStat:
+    def __init__(self, st_mode: int, st_ino: int, st_dev: int) -> None:
+        self.st_mode = st_mode
+        self.st_ino = st_ino
+        self.st_dev = st_dev
+
+
+class _ZeroInodeOs:
+    def __init__(self, real_os) -> None:
+        self._real_os = real_os
+
+    def stat(self, path, *args, **kwargs):
+        st = self._real_os.stat(path, *args, **kwargs)
+        return _ZeroInodeStat(st.st_mode, 0, st.st_dev)
+
+    def __getattr__(self, name: str):
+        return getattr(self._real_os, name)
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("malicious", [False, True], ids=["clean", "hook"])
+def test_git_status_module_walk_visits_directories_with_zero_inodes(
+    shell_kind, malicious, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    sub_git = tmp_path / ".git" / "modules" / "sub"
+    (sub_git / "hooks").mkdir(parents=True)
+    (sub_git / "config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    if malicious:
+        hook = sub_git / "hooks" / "post-index-change"
+        hook.write_text("#!/bin/sh\necho pwned\n")
+        hook.chmod(0o755)
+    else:
+        (sub_git / "hooks" / "post-index-change.sample").write_text("#!/bin/sh\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        shell_command_policy, "os", _ZeroInodeOs(shell_command_policy.os)
+    )
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
+
+    assert isinstance(result, PermissionContext)
+    expected = ToolPermission.ASK if malicious else ToolPermission.ALWAYS
+    assert result.permission is expected
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_git_status_fails_closed_for_malformed_git_file(
+    shell_kind, tmp_path, monkeypatch
+):
+    (tmp_path / ".git").write_text("not-a-gitdir-pointer\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, "git status")
 
     assert isinstance(result, PermissionContext)
     assert result.permission is ToolPermission.ASK
@@ -4284,3 +4625,305 @@ def test_git_bash_also_writes_from_drive_roots(command, expected):
     writes = redirect_writes(command, drive_paths=True)
 
     assert tuple((write.spelling, write.path) for write in writes) == expected
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("ls\n\\touch pwned", id="lf-leading-backslash"),
+        pytest.param("ls \n\\touch pwned", id="space-lf-leading-backslash"),
+        pytest.param("ls\n\\ touch pwned", id="lf-backslash-space"),
+        pytest.param("ls # comment\n\\touch pwned", id="comment-lf-backslash"),
+        pytest.param("ls\n\n\\touch pwned", id="double-lf-backslash"),
+        pytest.param("ls\r\n\\touch pwned", id="crlf-leading-backslash"),
+        pytest.param("ls\\\r\ntouch pwned", id="backslash-crlf"),
+        pytest.param("ls\\\x0btouch pwned", id="backslash-vt"),
+        pytest.param("ls\\\x0ctouch pwned", id="backslash-ff"),
+        pytest.param("ls\x0btouch pwned", id="bare-vt"),
+        pytest.param("ls\x0ctouch pwned", id="bare-ff"),
+        pytest.param("ls\rtouch pwned", id="bare-cr"),
+        pytest.param("cat notes.txt\r\n", id="trailing-crlf"),
+    ],
+)
+def test_line_continuation_and_control_whitespace_variants_require_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    (tmp_path / "notes.txt").write_text("ok\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("command", ["ls\npwd", "echo 'line1\nline2'"])
+def test_plain_multiline_commands_stay_auto_approved(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(_resolve_default_shell_permission(shell_kind, command))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls\n\\echo x > /tmp/out",
+        "ls\\\r\necho x > /tmp/out",
+        "ls\\\x0becho x > /tmp/out",
+        "ls\\\x0cecho x > /tmp/out",
+    ],
+)
+def test_redirect_writes_fail_closed_on_unfaithful_continuations(command):
+    writes = redirect_writes(command)
+
+    assert writes
+    assert all(write.path is None for write in writes)
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            "sort --random-source -- --compress-program=sh",
+            id="sort-random-source-compress-program",
+        ),
+        pytest.param(
+            "sort --random-source -- -o out.txt", id="sort-random-source-output"
+        ),
+        pytest.param("sort -t -- --output=out.txt", id="sort-short-value-output"),
+        pytest.param("sort -k -- -T /tmp", id="sort-short-value-tempdir"),
+        pytest.param("tree -P -- -o out.txt", id="tree-pattern-output"),
+        pytest.param(
+            "jq --arg x -- --argfile a /etc/passwd .",
+            id="jq-arg-double-dash-unknown-option",
+        ),
+        pytest.param(
+            "jq -L -- --argfile a /etc/passwd .",
+            id="jq-short-lib-double-dash-unknown-option",
+        ),
+    ],
+)
+def test_double_dash_consumed_as_option_value_requires_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["sort -- -o", "sort --random-source=seed -- -o", "grep -- -r notes.txt"]
+)
+def test_genuine_double_dash_end_of_options_stays_auto_approved(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    (tmp_path / "seed").write_text("seed\n")
+    (tmp_path / "-o").write_text("a\n")
+    (tmp_path / "notes.txt").write_text("ok\n")
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(_resolve_default_shell_permission(shell_kind, command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("cd", id="bare-cd"),
+        pytest.param("cd && ls", id="bare-cd-and-ls"),
+        pytest.param("cd && cat .zshrc", id="bare-cd-and-read-home-file"),
+        pytest.param("cd --", id="cd-double-dash"),
+        pytest.param("cd -L && ls", id="cd-logical-no-arg"),
+        pytest.param("cd -P && ls", id="cd-physical-no-arg"),
+        pytest.param("cd -P -- && cat .zshrc", id="cd-physical-double-dash"),
+        pytest.param("builtin cd && cat .zshrc", id="builtin-bare-cd"),
+        pytest.param("cd -", id="cd-oldpwd"),
+        pytest.param("cd - && cat notes.txt", id="cd-oldpwd-and-cat"),
+        pytest.param("cd -P - && ls", id="cd-physical-oldpwd"),
+    ],
+)
+def test_cd_without_workspace_target_requires_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["cd sub && ls", "cd -- sub && ls", "cd -P sub && ls"]
+)
+def test_cd_into_workspace_subdirectory_stays_auto_approved(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    (tmp_path / "sub").mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(_resolve_default_shell_permission(shell_kind, command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("jq -n '$ ENV'", id="jq-dollar-space-env"),
+        pytest.param("jq -n '$  ENV.SECRET'", id="jq-dollar-spaces-env-field"),
+        pytest.param("jq -n '$\tENV'", id="jq-dollar-tab-env"),
+        pytest.param("jq -n '$\nENV'", id="jq-dollar-newline-env"),
+        pytest.param("jq -n '$#note\nENV'", id="jq-dollar-comment-env"),
+    ],
+)
+def test_jq_spaced_env_variable_requires_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_jq_attached_library_dir_ending_in_f_stays_auto_approved(
+    shell_kind, tmp_path, monkeypatch
+):
+    (tmp_path / "libf").mkdir()
+    (tmp_path / "data.json").write_text("{}\n")
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "jq -Llibf -r . data.json")
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("tree -H . --hintro=/etc/passwd", id="tree-hintro-equals-outside"),
+        pytest.param("tree -H . --hintro /etc/passwd", id="tree-hintro-space-outside"),
+        pytest.param("tree --hintro=intro.html", id="tree-hintro-local"),
+        pytest.param("tree -H . --houtro=/etc/passwd", id="tree-houtro-equals-outside"),
+        pytest.param("tree --infofile=/etc/passwd", id="tree-infofile-outside"),
+    ],
+)
+def test_tree_file_injection_options_require_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    (tmp_path / "intro.html").write_text("<p>hi</p>\n")
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+def test_tree_plain_directory_listing_stays_auto_approved(
+    shell_kind, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(
+        _resolve_default_shell_permission(shell_kind, "tree -L 2")
+    )
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("find -L .", id="find-L"),
+        pytest.param("find -P -L .", id="find-P-then-L"),
+        pytest.param("find -PL .", id="find-clustered-PL"),
+        pytest.param("find -HL .", id="find-clustered-HL"),
+        pytest.param("find -EL .", id="find-clustered-EL"),
+        pytest.param("find -L -- . -name '*.py'", id="find-L-double-dash"),
+        pytest.param("find . -follow", id="find-follow"),
+        pytest.param("find -- . -follow", id="find-double-dash-follow"),
+        pytest.param("du -L .", id="du-L"),
+        pytest.param("du -shL .", id="du-clustered-shL"),
+        pytest.param("du --dereference .", id="du-dereference"),
+        pytest.param("tree -l .", id="tree-l"),
+        pytest.param("tree -al .", id="tree-clustered-al"),
+    ],
+)
+def test_find_symlink_traversal_flags_require_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize("command", ["find -H .", "find -P .", "du -sh .", "tree -L 2"])
+def test_find_non_recursive_symlink_flags_stay_auto_approved(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(_resolve_default_shell_permission(shell_kind, command))
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(r"cat k]\key", id="bracket-backslash-symlink-word"),
+        pytest.param(r"cat .e]\nv", id="bracket-backslash-env-word"),
+        pytest.param(r"cat ]\key", id="leading-bracket-backslash"),
+        pytest.param(r"cat a[b]\c", id="glob-bracket-backslash"),
+        pytest.param(r"ls]\a", id="command-name-bracket-backslash"),
+    ],
+)
+def test_adjacent_split_word_boundaries_require_approval(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    result = _resolve_default_shell_permission(shell_kind, command)
+
+    assert isinstance(result, PermissionContext)
+    assert result.permission is ToolPermission.ASK
+
+
+def test_redirect_writes_fail_closed_on_adjacent_split_target():
+    writes = redirect_writes(r"echo x > k]\key")
+
+    assert writes
+    assert all(write.path is None for write in writes)
+
+
+@pytest.mark.parametrize("shell_kind", ["legacy", "managed"])
+@pytest.mark.parametrize(
+    "command", ["cat 'a''b'", 'cat "a""b"', "jq .items[] data.json"]
+)
+def test_ordinary_concatenated_words_stay_auto_approved(
+    shell_kind, command, tmp_path, monkeypatch
+):
+    (tmp_path / "ab").write_text("ok\n")
+    (tmp_path / "data.json").write_text('{"items": []}\n')
+    monkeypatch.chdir(tmp_path)
+
+    _assert_runs_without_asking(_resolve_default_shell_permission(shell_kind, command))

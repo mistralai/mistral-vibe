@@ -21,6 +21,7 @@ import uuid
 
 from vibe.app_server._connection_protocol import (
     PlatformCredentialsKind,
+    PlatformCredentialsRegistration,
     PlatformCredentialsResolveParams,
     PlatformCredentialsResolveResponse,
     PlatformCredentialsSnapshot,
@@ -36,8 +37,10 @@ from vibe.core.platform_auth import (
 )
 from vibe.observability.logging import logger
 from vibe.setup.auth._oidc_config import (
+    AudienceAliases,
     OidcError,
     RegisteredAudienceAlias,
+    declared_audience_aliases as _declared_audience_aliases,
     is_registered_console_origin,
     is_registered_primary_audience,
     normalized_origin,
@@ -86,9 +89,14 @@ class ConnectionPlatformCredentialProvider:
         kind: PlatformCredentialsKind = "oauth_access_token",
         audience: str | None = None,
         clock: Callable[[], float] = time.monotonic,
+        declared_aliases: AudienceAliases | None = None,
     ) -> None:
         self._resolver = resolver
         self._kind: PlatformCredentialsKind = kind
+        # Alias origins the client declared for an issuer with no registration
+        # built in (``aliases_from_declaration``); its token goes there only
+        # when its ``iss`` is that issuer (``_resolve``).
+        self._declared_aliases: AudienceAliases = dict(declared_aliases or {})
         # The server Desktop signed in to, when it named one: its API is the
         # token's audience, and its chat host accepts the same token.
         self._sign_in = SignInEndpoints.from_audience(audience)
@@ -242,7 +250,7 @@ class ConnectionPlatformCredentialProvider:
             sign_in_chat,
         }:
             return False
-        alias = registered_audience_alias(origin)
+        alias = registered_audience_alias(origin, self._declared_aliases)
         if alias is not None and normalized_origin(alias.audience) == sign_in_origin:
             return False
         if is_registered_console_origin(origin):
@@ -267,7 +275,7 @@ class ConnectionPlatformCredentialProvider:
         # that same token, so it is asked for the primary audience and sent
         # there by this server's rule.
         alias = (
-            registered_audience_alias(audience)
+            registered_audience_alias(audience, self._declared_aliases)
             if self._kind == "oidc_id_token" and target.audience is None
             else None
         )
@@ -658,6 +666,28 @@ def normalized_uuid(value: str | None) -> str | None:
         return value
 
 
+def aliases_from_declaration(
+    registration: PlatformCredentialsRegistration | None,
+) -> AudienceAliases:
+    """The alias origins a client declared for its own OIDC registration.
+
+    A declaration for an issuer built in, with a URL that is not HTTPS, or
+    claiming a built-in origin is logged and dropped rather than failing the
+    connection (the strict check, which raises, is ``_declared_audience_aliases``).
+    """
+    if registration is None:
+        return {}
+    try:
+        return _declared_audience_aliases(
+            registration.issuer,
+            registration.audience,
+            [*registration.web_origins, *registration.regional_api_origins],
+        )
+    except OidcError as exc:
+        logger.warning("Ignoring the declared OIDC registration: %s", exc)
+        return {}
+
+
 def _unverified_claims(token: str) -> dict[str, Any]:
     """The payload of a JWT Desktop just issued us; it is not a trust decision:
     the platform verifies the token, these claims only key the tenant cache.
@@ -689,5 +719,6 @@ __all__ = [
     "ConnectionPlatformCredentialProvider",
     "PlatformCredentialsResolver",
     "SnapshotOwner",
+    "aliases_from_declaration",
     "normalized_uuid",
 ]

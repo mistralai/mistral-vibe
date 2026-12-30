@@ -101,6 +101,10 @@ pub fn read_show_subagent_status_list(result: &Value) -> bool {
     config(result).show_subagent_status_list
 }
 
+pub fn read_sandbox_available(result: &Value) -> bool {
+    config(result).experimental_enable_sandbox
+}
+
 /// Whether `/pr` is offered (config `enable_pr_monitoring`).
 pub fn read_pr_monitoring(result: &Value) -> bool {
     config(result).enable_pr_monitoring

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -107,6 +108,7 @@ def _session_for_events() -> AcpSession:
         AcpSession,
         SimpleNamespace(
             id="session-id",
+            cwd=Path.cwd(),
             app_server=SimpleNamespace(
                 resources=SimpleNamespace(runtime=SimpleNamespace(mcp=_public_mcp()))
             ),

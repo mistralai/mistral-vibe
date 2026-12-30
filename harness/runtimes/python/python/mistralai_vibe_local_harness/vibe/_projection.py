@@ -71,6 +71,10 @@ from mistralai_vibe_local_harness.session_protocol import (
     TitleSource,
     TokenUsage,
 )
+from mistralai_vibe_local_harness.vibe._approval_records import (
+    UnprojectedApprovals,
+    approval_metadata,
+)
 from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder
 from mistralai_vibe_local_harness.vibe._history import (
     EditableHistory,
@@ -100,6 +104,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import (
     ToolOutputDelta,
 )
 from mistralai_vibe_local_harness.vibe._storage import (
+    ApprovalRecordV1,
     ProjectionDelta,
     ProjectionStateV1,
     SessionApiFactsV1,
@@ -115,17 +120,6 @@ _PREVIEW_MAX_CHARS = 200
 _UNMEASURED_CONTEXT = TokenUsage(
     input_tokens=0, output_tokens=0, total_tokens=0, cached_input_tokens=0
 )
-
-# _meta key a pre_tool_call hook uses to ride an approval note out on a tool result;
-# lifted here into the effect's ``display.warnings`` for the UI (never model-visible).
-APPROVAL_NOTE_META_KEY = "approval_note"
-
-# _meta key for the approval decision metadata (decision, approval_type,
-# approval_source) that the local actions gate records on the tool result;
-# lifted into the effect state for telemetry.
-APPROVAL_META_KEY = "approval"
-
-SMART_APPROVE_META_KEY = "smart_approve"
 
 # _meta keys a pre_agent hook leaves on the user message, so public history shows
 # what the user typed while the model reads the hook's version. A rewritten text
@@ -394,8 +388,11 @@ class SessionProjector:
         *,
         observed_at: int,
         routed_tool_name: Callable[[str], str] | None = None,
+        approvals: UnprojectedApprovals | None = None,
     ) -> ProjectionUpdate:
-        """``routed_tool_name`` names a model tool call by the tool Core routes it to."""
+        """``routed_tool_name`` names a model tool call by the tool Core routes it to;
+        ``approvals`` supplies the gate record for committed and interrupted calls.
+        """
         state = self._projection.snapshot
         entries = history_copy(state.history.entries)
         latest_turn = state.latest_turn
@@ -623,6 +620,11 @@ class SessionProjector:
                     input_entry_id=_active_input_entry_id(
                         latest_turn, observation.turn_id
                     ),
+                    approval_record=approvals.of(
+                        observation.turn_id, observation.action_id
+                    )
+                    if approvals is not None
+                    else None,
                 )
                 if not _replace_entry(entries, cast(str, entry["id"]), entry):
                     entries.append(entry)
@@ -773,6 +775,7 @@ class SessionProjector:
                     entries,
                     observation.turn_id,
                     observed_at,
+                    approvals=approvals,
                     cancelled=True,
                     reason=observation.reason or "Turn interrupted",
                 )
@@ -798,6 +801,7 @@ class SessionProjector:
                     entries,
                     observation.turn_id,
                     observed_at,
+                    approvals=approvals,
                     cancelled=False,
                     reason=observation.error.message,
                 )
@@ -2208,12 +2212,13 @@ def _completed_effect_entry(
     observed_at: int,
     *,
     input_entry_id: str | None,
+    approval_record: ApprovalRecordV1 | None,
 ) -> JsonObject:
     entry_id = effect_entry_id(entries, observation.action_id, observation.turn_id)
     existing = _find_entry(entries, entry_id)
     result = observation.result
-    serialized = _effect_output(result)
-    approval = _approval_meta(result)
+    serialized = _effect_output(result, approval_record)
+    # A legacy result and a tool can carry identical keys. Neither is a gate.
     if isinstance(result, RustToolFailureResult):
         effect_state = _failure_effect_state(result, serialized)
     else:
@@ -2221,14 +2226,11 @@ def _completed_effect_entry(
         message = _settled_message(existing) or f"{title} completed"
         output = serialized
         display: JsonObject = {"success": True, "message": message}
-        note = _approval_note(result)
-        if note is not None:
+        note = approval_record.note if approval_record is not None else None
+        if note:
             display["approvalNote"] = note
         effect_state = {"status": "completed", "output": output, "display": display}
-    if approval is not None:
-        effect_state["decision"] = approval["decision"]
-        effect_state["approvalType"] = approval["approvalType"]
-        effect_state["approvalSource"] = approval["approvalSource"]
+    _show_decision(effect_state, approval_record)
     if existing is not None:
         updated = dict(existing)
         detail = _completed_effect_detail(existing, result.meta)
@@ -2348,7 +2350,10 @@ def _call_input(call: RustModelToolCallPart) -> JsonObject:
     return {"arguments": arguments.value}
 
 
-def _effect_output(result: RustToolSuccessResult | RustToolFailureResult) -> JsonValue:
+def _effect_output(
+    result: RustToolSuccessResult | RustToolFailureResult,
+    approval: ApprovalRecordV1 | None = None,
+) -> JsonValue:
     """The tool result an effect entry keeps, without the bytes of its images.
 
     The Core history keeps the images the model reads. The entry is what
@@ -2361,48 +2366,17 @@ def _effect_output(result: RustToolSuccessResult | RustToolFailureResult) -> Jso
         else part
         for part in result.content
     ]
+    meta = result.meta
+    if shown := approval_metadata(approval):
+        meta = dict(meta or {})
+        for key, value in shown.items():
+            meta.setdefault(key, value)
     return cast(
         JsonValue,
-        result.model_copy(update={"content": content}).model_dump(
+        result.model_copy(update={"content": content, "meta": meta}).model_dump(
             mode="json", by_alias=True, exclude_none=True
         ),
     )
-
-
-def _approval_note(result: object) -> str | None:
-    if (
-        not isinstance(result, (RustToolSuccessResult, RustToolFailureResult))
-        or result.meta is None
-    ):
-        return None
-    note = result.meta.get(APPROVAL_NOTE_META_KEY)
-    return note if isinstance(note, str) and note else None
-
-
-def _approval_meta(result: object) -> JsonObject | None:
-    """Extract approval decision metadata from a tool result's ``_meta``."""
-    if (
-        not isinstance(result, (RustToolSuccessResult, RustToolFailureResult))
-        or result.meta is None
-    ):
-        return None
-    meta = result.meta.get(APPROVAL_META_KEY)
-    if not isinstance(meta, dict):
-        return None
-    decision = meta.get("decision")
-    approval_type = meta.get("approvalType")
-    approval_source = meta.get("approvalSource")
-    if not (
-        isinstance(decision, str)
-        and isinstance(approval_type, str)
-        and isinstance(approval_source, str)
-    ):
-        return None
-    return {
-        "decision": decision,
-        "approvalType": approval_type,
-        "approvalSource": approval_source,
-    }
 
 
 def _completed_tool_discovery_effect_entry(
@@ -2461,7 +2435,17 @@ def _settle_open_effects(
     *,
     cancelled: bool,
     reason: str,
+    approvals: UnprojectedApprovals | None = None,
 ) -> list[JsonObject] | HistoryEntries:
+    # A later call can reuse a model ID. Resolve the current open entry using
+    # the same allocator as on start, rather than parsing a suffixed history ID.
+    records = {
+        effect_entry_id(entries, action_id, turn_id): record
+        for action_id, record in (
+            approvals.for_turn(turn_id) if approvals else {}
+        ).items()
+    }
+
     def settled(entry: JsonObject) -> JsonObject:
         if _is_open_effect(entry, turn_id):
             # What a call streamed is no result of it, and the journal never
@@ -2469,6 +2453,7 @@ def _settle_open_effects(
             return _settled_open_effect_entry(
                 _without_streamed_output(entry),
                 observed_at,
+                approval=records.get(cast(str, entry["id"])),
                 cancelled=cancelled,
                 reason=reason,
             )
@@ -2618,8 +2603,20 @@ def _public_discard_cause(cause: RustCompletionDiscardCause) -> PublicDiscardCau
     return "failure"
 
 
+def _show_decision(state: JsonObject, record: ApprovalRecordV1 | None) -> None:
+    if record is not None and record.decision is not None:
+        state["decision"] = record.decision.decision
+        state["approvalType"] = record.decision.approval_type
+        state["approvalSource"] = record.decision.approval_source
+
+
 def _settled_open_effect_entry(
-    entry: JsonObject, observed_at: int, *, cancelled: bool, reason: str
+    entry: JsonObject,
+    observed_at: int,
+    *,
+    cancelled: bool,
+    reason: str,
+    approval: ApprovalRecordV1 | None,
 ) -> JsonObject:
     state = entry.get("state")
     output_text = ""
@@ -2640,6 +2637,7 @@ def _settled_open_effect_entry(
             "outputText": output_text,
             "display": {"success": False, "message": reason},
         }
+    _show_decision(effect_state, approval)
     updated = dict(entry)
     updated.update({
         "updatedAt": observed_at,

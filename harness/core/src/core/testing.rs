@@ -37,7 +37,8 @@ pub(crate) use crate::core::features::notifications::{
 };
 pub(crate) use crate::core::features::programmatic_tool_calling::Settings as ProgrammaticToolSettings;
 pub(crate) use crate::core::features::programmatic_tool_calling::{
-    ProgramExecution, typescript_execution_id,
+    ProgramExecution, isolates_created_on_this_thread, settle_rounds_by_replay,
+    typescript_execution_id,
 };
 pub(crate) use crate::core::features::skills::SkillDefinition;
 pub(crate) use crate::core::features::subagents::Mode as SubagentMode;
@@ -164,8 +165,8 @@ impl Step {
     /// report as a completed turn.
     pub(crate) fn output(&self) -> Option<Vec<ContentBlock>> {
         match turn_outcome(&self.state)? {
-            TurnOutcome::Completed { output } => Some(output.clone()),
-            TurnOutcome::Rejected { reason } => Some(vec![ContentBlock::text(reason.clone())]),
+            TurnOutcome::Completed { output, .. } => Some(output.clone()),
+            TurnOutcome::Rejected { reason, .. } => Some(vec![ContentBlock::text(reason.clone())]),
             TurnOutcome::Failed { .. } | TurnOutcome::Interrupted { .. } => None,
         }
     }
@@ -175,7 +176,7 @@ impl Step {
 pub(crate) fn turn_outcome(state: &HarnessState) -> Option<&TurnOutcome> {
     match &state.turn {
         TurnState::Terminal { outcome, .. } => Some(outcome),
-        TurnState::Idle
+        TurnState::Idle { .. }
         | TurnState::PostCompaction(_)
         | TurnState::Compacting { .. }
         | TurnState::Active(_) => None,
@@ -241,10 +242,10 @@ pub(crate) fn message_role(message: &Message) -> Role {
 
 pub(crate) fn message_content(message: &Message) -> Vec<ContentBlock> {
     match message {
-        Message::System { content }
+        Message::System { content, .. }
         | Message::User { content, .. }
         | Message::Tool { content, .. } => content.clone(),
-        Message::Assistant { content } => content
+        Message::Assistant { content, .. } => content
             .iter()
             .filter_map(|part| match part {
                 AssistantPart::Content(block) => Some(block.clone()),
@@ -270,6 +271,7 @@ pub(crate) fn test_model_facts() -> ModelFacts {
 /// Usage of a small reply, far below any compaction threshold.
 pub(crate) fn test_usage() -> TokenUsage {
     TokenUsage {
+        unknown: Default::default(),
         input_tokens: 100,
         output_tokens: 20,
         total_tokens: 120,
@@ -398,9 +400,14 @@ pub(crate) fn assistant_tools(calls: Vec<(&str, &str, Value)>) -> Message {
             .map(|(id, name, value)| {
                 let raw = serde_json::to_string(&value).unwrap();
                 AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                    unknown: Default::default(),
                     id: id.to_string(),
                     name: name.to_string(),
-                    arguments: ToolArguments::Json { raw, value },
+                    arguments: ToolArguments::Json {
+                        unknown: Default::default(),
+                        raw,
+                        value,
+                    },
                     meta: None,
                 })
             })
@@ -426,10 +433,10 @@ pub(crate) fn awaiting_action_id(state: &HarnessState) -> String {
         panic!("expected a pending action, got {:?}", state.turn)
     };
     match &active.phase {
-        ActivePhase::AwaitingCompletion { action_id } => action_id.clone(),
+        ActivePhase::AwaitingCompletion { action_id, .. } => action_id.clone(),
         ActivePhase::PostCompaction(hook) => hook.id(),
-        ActivePhase::AwaitingCompaction { pending } => pending.action_id().to_string(),
-        ActivePhase::AwaitingHook { pending } => pending.action_id().to_string(),
+        ActivePhase::AwaitingCompaction { pending, .. } => pending.action_id().to_string(),
+        ActivePhase::AwaitingHook { pending, .. } => pending.action_id().to_string(),
         ActivePhase::AwaitingToolBatch { batch, .. } => batch
             .executions
             .iter()
@@ -437,7 +444,7 @@ pub(crate) fn awaiting_action_id(state: &HarnessState) -> String {
                 ToolExecutionState::Direct(pending) => {
                     Some(pending.action(&active.turn_id).action_id().to_string())
                 }
-                ToolExecutionState::ProgramPending { execution } => execution
+                ToolExecutionState::ProgramPending { execution, .. } => execution
                     .pending_actions(&active.turn_id)
                     .first()
                     .map(|action| action.action_id().to_string()),
@@ -452,7 +459,7 @@ pub(crate) fn awaiting_action_id(state: &HarnessState) -> String {
 
 pub(crate) fn advance_llm(state: HarnessState, message: Message) -> Step {
     let action_id = awaiting_action_id(&state);
-    let Message::Assistant { content } = message else {
+    let Message::Assistant { content, .. } = message else {
         panic!("advance_llm requires an assistant message")
     };
     let has_tool_call = content.iter().any(|part| {
@@ -465,7 +472,7 @@ pub(crate) fn advance_llm(state: HarnessState, message: Message) -> Step {
         .into_iter()
         .map(|part| match part {
             AssistantPart::Content(block) => CompletionResultPart::Content(block),
-            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, meta }) => {
+            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, meta, .. }) => {
                 CompletionResultPart::Semantic(CompletionResultSemanticPart::Reasoning {
                     content,
                     meta,
@@ -476,6 +483,7 @@ pub(crate) fn advance_llm(state: HarnessState, message: Message) -> Step {
                 name,
                 arguments,
                 meta,
+                ..
             }) => {
                 let arguments_json = match arguments {
                     ToolArguments::Json { raw, .. } | ToolArguments::InvalidJson { raw, .. } => raw,
@@ -586,7 +594,7 @@ pub(crate) fn advance_tool(
 /// Core's uncorrected estimate of the agent request the checkpointed session
 /// makes next, tools included.
 pub(crate) fn agent_request_estimate(checkpoint: &Value, config: HarnessConfig) -> u64 {
-    let state = crate::core::checkpoint::decode_checkpoint(&checkpoint.to_string())
+    let state = crate::core::checkpoint::Checkpoint::load(&checkpoint.to_string())
         .and_then(|checkpoint| checkpoint.restore(config))
         .expect("checkpoint restores");
     crate::core::features::compaction::estimate_agent_request_tokens(&state)
@@ -594,7 +602,7 @@ pub(crate) fn agent_request_estimate(checkpoint: &Value, config: HarnessConfig) 
 }
 
 pub(crate) fn summary_request_estimate(checkpoint: &Value, config: HarnessConfig) -> u64 {
-    let state = crate::core::checkpoint::decode_checkpoint(&checkpoint.to_string())
+    let state = crate::core::checkpoint::Checkpoint::load(&checkpoint.to_string())
         .and_then(|checkpoint| checkpoint.restore(config))
         .expect("checkpoint restores");
     crate::core::features::compaction::estimate_summary_request_tokens(&state)
@@ -622,6 +630,7 @@ pub(crate) fn set_threshold(settings: &mut HarnessSettings, token_threshold: u64
 pub(crate) fn reply_with_input_tokens(state: HarnessState, input_tokens: u64) -> HarnessState {
     let action_id = awaiting_action_id(&state);
     let usage = TokenUsage {
+        unknown: Default::default(),
         input_tokens,
         output_tokens: 7,
         total_tokens: input_tokens + 7,
@@ -674,4 +683,21 @@ pub(crate) fn started_with_long_request() -> HarnessState {
 pub(crate) fn message_text(message: &impl AsMessage) -> String {
     content_blocks_to_text(&message_content(message.as_message()), "test message")
         .unwrap_or_default()
+}
+
+/// Adds a field a newer build wrote to every object under `value`, each under its own name, so
+/// a field written back onto another object than the one it was on shows as a difference.
+pub(crate) fn add_a_newer_field_to_every_object(value: &mut Value) {
+    fn add(value: &mut Value, count: &mut u32) {
+        match value {
+            Value::Object(object) => {
+                object.values_mut().for_each(|child| add(child, count));
+                *count += 1;
+                object.insert(format!("saved_by_newer_build_{count}"), json!(count));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| add(item, count)),
+            _ => {}
+        }
+    }
+    add(value, &mut 0);
 }

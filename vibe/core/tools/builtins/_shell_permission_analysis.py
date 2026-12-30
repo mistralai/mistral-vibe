@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import itertools
 import re
 import shlex
 from typing import SupportsIndex
@@ -255,8 +256,12 @@ _PLAIN_SINGLE_QUOTED = re.compile(r"'([^'\n]*)'")
 _PLAIN_DOUBLE_QUOTED = re.compile(r'"([^"\\$`!\n]*)"')
 _DRIVE = re.compile(r"[A-Za-z]:")
 # The shell joins a line ending in a backslash to the next before reading words;
-# the grammar does not reliably, so where it lies in code no target is certain.
-_LINE_CONTINUATION = re.compile(rb"\\\r?\n")
+# the grammar does not reliably, and also splits LF+backslash (``\n\cmd``)
+# and CR/VT/FF control whitespace differently from POSIX shells, so where any
+# of these lies in code no target is certain.
+_LINE_CONTINUATION = re.compile(rb"\\[\r\n\x0b\x0c]|\n\\|[\r\x0b\x0c]")
+_UNFAITHFUL_LINE_CONTINUATION = re.compile(r"\\[\r\n\x0b\x0c]|\n\\")
+_UNFAITHFUL_CONTROL_WHITESPACE = re.compile(r"[\r\x0b\x0c]")
 # Nodes whose text is data, where a backslash-newline joins no words: a heredoc
 # body, quoted text (a ``$(...)`` inside double quotes is code, and its own node)
 # and a comment, which ends at the newline whatever precedes it.
@@ -464,7 +469,52 @@ def _unquoted(word: str) -> str:
     return word.replace("\\", "").replace("'", "").replace('"', "")
 
 
+_NON_WORD_COMMAND_CHILDREN = frozenset({
+    "variable_assignment",
+    "file_redirect",
+    "heredoc_redirect",
+    "herestring_redirect",
+    "comment",
+})
+
+
+def _has_adjacent_split_words(root: Node) -> bool:
+    """Whether the grammar split one shell word into adjacent AST siblings.
+
+    Tree-sitter-bash emits separate siblings with zero intervening bytes for
+    forms such as ``k]\\key`` (``concatenation b'k]'`` immediately followed by
+    ``word b'\\key'``), which would otherwise be joined with a space or
+    truncated to the prefix.
+    """
+    for node in walk(root):
+        if node.type == "command":
+            siblings = [
+                child
+                for child in sorted(
+                    [*node.children, *hung_operands(node)],
+                    key=lambda child: child.start_byte,
+                )
+                if child.type not in _NON_WORD_COMMAND_CHILDREN
+            ]
+        elif node.type == "file_redirect":
+            siblings = [
+                child
+                for child in node.children
+                if child.is_named and child.type not in {"file_descriptor", "ERROR"}
+            ]
+        else:
+            continue
+        if any(
+            left.end_byte == right.start_byte
+            for left, right in itertools.pairwise(siblings)
+        ):
+            return True
+    return False
+
+
 def continues_code_line(source: bytes, root: Node) -> bool:
+    if _has_adjacent_split_words(root):
+        return True
     data = [
         (node.start_byte, node.end_byte)
         for node in walk(root)
@@ -770,11 +820,19 @@ def analyze_shell_command(command: str) -> ShellPermissionAnalysis:
     approval_reasons: set[str] = set()
     invalidates_scope = False
 
-    # POSIX shells remove backslash-newline pairs before tokenization. The Bash
-    # grammar does not apply that preprocessing consistently, so policy can see
-    # a different command from the one the shell ultimately executes.
-    if "\\\n" in command:
+    # POSIX shells remove backslash-newline pairs before tokenization, and treat
+    # LF+backslash as a new command rather than a continuation. The Bash grammar
+    # does not match POSIX shells on line continuations, LF+backslash merges, or
+    # CR/VT/FF control whitespace, so policy can see a different command from
+    # the one the shell ultimately executes.
+    if _UNFAITHFUL_LINE_CONTINUATION.search(command):
         approval_reasons.add("line continuation")
+        invalidates_scope = True
+    if _UNFAITHFUL_CONTROL_WHITESPACE.search(command):
+        approval_reasons.add("control whitespace")
+        invalidates_scope = True
+    if _has_adjacent_split_words(tree.root_node):
+        approval_reasons.add("ambiguous word boundary")
         invalidates_scope = True
 
     if tree.root_node.has_error:

@@ -6,36 +6,49 @@ use crate::core::hooks::{
     HookCall, HookPoint, hook_action_id, invalid_pre_tool_call_arguments, post_tool_call_warning,
 };
 use crate::core::step_protocol::{Action, Observation};
+use crate::core::tools::execution::LargeOutputSource;
 use crate::core::tools::external::ExternalToolCall;
 use crate::core::tools::result::hook_keeps_error_in_front;
-use crate::core::wire::tool::ToolResult;
+use crate::core::wire::message::UnknownFields;
+use crate::core::wire::tool::{ToolResult, ToolResultUnknown};
 
 /// An external tool call that Core has not committed yet: a direct call from
 /// the model, or one call of a `run_typescript` program.
+///
+/// Each saved object keeps the fields a newer build wrote on it (ADR 0044 rule 7): the call
+/// keeps its own across its stages, and each stage holds its own, so a new stage starts
+/// with none.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PendingExternalCall {
     pub(crate) call: ExternalToolCall,
+    /// Fields a newer build wrote on the call object.
+    pub(crate) call_unknown: UnknownFields,
     pub(crate) stage: ExternalCallStage,
 }
 
 /// The hook stages always hold at least one binding ID: Core enters them only
 /// for matching bindings, and checkpoint restore rejects an empty list.
+///
+/// Each stage's `unknown` holds the fields a newer build wrote on the stage's object.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ExternalCallStage {
     AwaitingPreHook {
         hook_action_id: String,
         hook_binding_ids: Vec<String>,
+        unknown: UnknownFields,
     },
     AwaitingApproval {
         approval_action_id: String,
         grant_key: GrantKey,
         name: ApprovalName,
+        unknown: UnknownFields,
     },
     Pending {
         /// Host time of the step that dispatched the tool Action. Checkpoints
         /// that did not record it restore without it.
         dispatched_at_unix_ms: Option<u64>,
+        unknown: UnknownFields,
     },
     AwaitingPostHook {
         hook_action_id: String,
@@ -44,6 +57,9 @@ pub(crate) enum ExternalCallStage {
         /// How long the tool ran. None when the call was restored without the
         /// time it was sent.
         duration_ms: Option<u64>,
+        unknown: UnknownFields,
+        /// Fields a newer build wrote on the result object.
+        result_unknown: ToolResultUnknown,
     },
 }
 
@@ -52,7 +68,32 @@ pub(crate) enum ExternalCallStage {
 pub(crate) enum ApprovalName {
     /// The model-visible name of the direct call.
     Direct,
-    Programmatic(ProgrammaticName),
+    Programmatic {
+        name: ProgrammaticName,
+        /// Fields a newer build wrote on the name object.
+        unknown: UnknownFields,
+    },
+}
+
+impl ApprovalName {
+    pub(crate) fn programmatic(name: ProgrammaticName) -> Self {
+        Self::Programmatic {
+            name,
+            unknown: UnknownFields::new(),
+        }
+    }
+}
+
+impl ExternalCallStage {
+    /// The fields a newer build wrote on this stage's object.
+    pub(crate) fn unknown(&self) -> &UnknownFields {
+        match self {
+            Self::AwaitingPreHook { unknown, .. }
+            | Self::AwaitingApproval { unknown, .. }
+            | Self::Pending { unknown, .. }
+            | Self::AwaitingPostHook { unknown, .. } => unknown,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,16 +116,20 @@ impl PendingExternalCall {
             stage: ExternalCallStage::AwaitingPreHook {
                 hook_action_id: hook_action_id(&call.action_id, HookPoint::PreToolCall),
                 hook_binding_ids,
+                unknown: UnknownFields::new(),
             },
             call,
+            call_unknown: UnknownFields::new(),
         }
     }
 
     pub(crate) fn pending(call: ExternalToolCall, dispatched_at_unix_ms: Option<u64>) -> Self {
         Self {
             call,
+            call_unknown: UnknownFields::new(),
             stage: ExternalCallStage::Pending {
                 dispatched_at_unix_ms,
+                unknown: UnknownFields::new(),
             },
         }
     }
@@ -99,8 +144,31 @@ impl PendingExternalCall {
                 approval_action_id: action_id::approval(&call.action_id),
                 grant_key,
                 name,
+                unknown: UnknownFields::new(),
             },
             call,
+            call_unknown: UnknownFields::new(),
+        }
+    }
+
+    /// The call as the source of its large-output write: the same call object, which keeps its
+    /// own fields (ADR 0044 rule 7).
+    pub(crate) fn large_output_source(&self, duration_ms: Option<u64>) -> LargeOutputSource {
+        self.large_output_source_for(self.call.clone(), duration_ms)
+    }
+
+    /// `call` as the source of this call's large-output write, keeping the call object's own
+    /// fields (ADR 0044 rule 7). Used when a pre-tool hook rewrote the arguments of the same call.
+    pub(crate) fn large_output_source_for(
+        &self,
+        call: ExternalToolCall,
+        duration_ms: Option<u64>,
+    ) -> LargeOutputSource {
+        LargeOutputSource::Direct {
+            call,
+            call_unknown: self.call_unknown.clone(),
+            duration_ms,
+            unknown: UnknownFields::new(),
         }
     }
 
@@ -110,6 +178,7 @@ impl PendingExternalCall {
             ExternalCallStage::AwaitingPreHook {
                 hook_action_id,
                 hook_binding_ids,
+                ..
             } => Action::Hook {
                 effect_id: hook_action_id.clone(),
                 turn_id: turn_id.to_string(),
@@ -122,6 +191,7 @@ impl PendingExternalCall {
                 approval_action_id,
                 grant_key,
                 name,
+                ..
             } => {
                 let display_name = match name {
                     ApprovalName::Direct => self
@@ -129,7 +199,7 @@ impl PendingExternalCall {
                         .call
                         .direct_model_name()
                         .expect("direct approval call has a model-visible name"),
-                    ApprovalName::Programmatic(name) => name.display_name(),
+                    ApprovalName::Programmatic { name, .. } => name.display_name(),
                 };
                 Action::Approval {
                     effect_id: approval_action_id.clone(),
@@ -147,6 +217,7 @@ impl PendingExternalCall {
                 hook_binding_ids,
                 result,
                 duration_ms,
+                ..
             } => Action::Hook {
                 effect_id: hook_action_id.clone(),
                 turn_id: turn_id.to_string(),
@@ -239,6 +310,7 @@ impl PendingExternalCall {
         match self.stage {
             ExternalCallStage::Pending {
                 dispatched_at_unix_ms: Some(dispatched_at_unix_ms),
+                ..
             } => Some(now_unix_ms.saturating_sub(dispatched_at_unix_ms)),
             ExternalCallStage::AwaitingPostHook { duration_ms, .. } => duration_ms,
             _ => None,
@@ -270,7 +342,10 @@ impl PendingExternalCall {
         now_unix_ms: u64,
         turn_id: &str,
     ) -> Action {
-        *self = Self::pending(call, Some(now_unix_ms));
+        *self = Self {
+            call_unknown: std::mem::take(&mut self.call_unknown),
+            ..Self::pending(call, Some(now_unix_ms))
+        };
         self.action(turn_id)
     }
 
@@ -281,7 +356,10 @@ impl PendingExternalCall {
         name: ApprovalName,
         turn_id: &str,
     ) -> Action {
-        *self = Self::awaiting_approval(call, grant_key, name);
+        *self = Self {
+            call_unknown: std::mem::take(&mut self.call_unknown),
+            ..Self::awaiting_approval(call, grant_key, name)
+        };
         self.action(turn_id)
     }
 
@@ -297,6 +375,8 @@ impl PendingExternalCall {
             hook_binding_ids,
             result,
             duration_ms,
+            unknown: UnknownFields::new(),
+            result_unknown: ToolResultUnknown::default(),
         };
         self.action(turn_id)
     }

@@ -149,7 +149,7 @@ fn assert_invalid_post_compaction_bindings(
     for bindings in [json!([]), json!([" "]), json!(["same", "same"])] {
         let mut saved = runtime.checkpoint_value();
         *saved.pointer_mut(path).unwrap() = bindings;
-        let checkpoint = decode_checkpoint(&saved.to_string()).unwrap();
+        let checkpoint = Checkpoint::load(&saved.to_string()).unwrap();
         assert!(HarnessSession::restore(config.clone(), checkpoint, 0).is_err());
     }
 }
@@ -209,6 +209,66 @@ fn malformed_additions_warn_and_resume() {
                     "message":"Post-compaction hook failed; keeping the rebuilt context.",
                     "details":{"code":"invalid_post_compaction_result","hook_binding_ids":[BINDING]}
                 })),
+        );
+    }
+}
+
+/// *Prepare*: A post-compaction hook pending between Turns and one pending inside a Turn, each
+/// checkpoint with a field a newer build wrote on the turn state, on the pending hook and on its
+/// input.
+/// *Do*: Load and restore each, then checkpoint it again.
+/// *Assert*: The new checkpoint writes every one of those fields back where it was (ADR 0044).
+#[test]
+fn a_pending_post_compaction_hook_writes_back_the_fields_a_newer_build_wrote() {
+    for in_turn in [false, true] {
+        // Prepare
+        let (config, runtime, state_path) = if in_turn {
+            let mut config = automatic_compaction_config();
+            add_always_hook(&mut config, HookPoint::PostCompaction);
+            let mut runtime = SynchronousRuntime::new_with_history(
+                config.clone(),
+                vec![
+                    Message::user_text(large_text("old request")),
+                    assistant_text("old answer"),
+                    Message::user_text("latest"),
+                    assistant_text("working"),
+                ],
+            );
+            let request = start_continued_turn(&mut runtime, "active");
+            runtime.apply(
+                summary_completion(&request, "accepted"),
+                running("active").dispatch(expected_hook(&request, "accepted")),
+            );
+            (config, runtime, "/turn/phase")
+        } else {
+            let mut config = config();
+            add_always_hook(&mut config, HookPoint::PostCompaction);
+            let mut runtime = SynchronousRuntime::new_with_history(
+                config.clone(),
+                vec![Message::user_text("hello"), assistant_text("hi")],
+            );
+            manual_hook(&mut runtime, false);
+            (config, runtime, "/turn")
+        };
+        let mut saved = runtime.checkpoint_value();
+        for path in [
+            state_path.to_string(),
+            format!("{state_path}/pending"),
+            format!("{state_path}/pending/input"),
+        ] {
+            saved.pointer_mut(&path).unwrap()["newer_field"] = json!(path);
+        }
+
+        // Do
+        let checkpoint = Checkpoint::load(&saved.to_string()).expect("the checkpoint loads");
+        let session =
+            HarnessSession::restore(config, checkpoint, 0).expect("the checkpoint restores");
+
+        // Assert
+        assert_eq!(
+            serde_json::to_value(session.checkpoint().unwrap()).unwrap(),
+            saved,
+            "in turn: {in_turn}"
         );
     }
 }

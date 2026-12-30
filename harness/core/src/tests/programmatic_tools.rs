@@ -1,4 +1,6 @@
 use super::*;
+use crate::core::ManualClock;
+use crate::core::ProgrammaticToolSettings;
 
 fn run_typescript_completions(action_id: &str, calls: &[(&str, &str)]) -> Value {
     json!({
@@ -399,7 +401,7 @@ fn restored_programmatic_provided_tool_hook_arguments_use_its_resolved_input_sch
         .checkpoint()
         .expect("pending provided-tool hook checkpoints");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored =
         HarnessSession::restore(config, decoded, 0).expect("provided-tool hook restores");
 
@@ -581,7 +583,7 @@ fn parallel_programmatic_tools_survive_checkpoint_restore() {
         .checkpoint()
         .expect("pending program checkpoint captures");
     let encoded = serde_json::to_string(&pending_checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored =
         HarnessSession::restore(config, decoded, 0).expect("pending program checkpoint restores");
     let restored_pending_inspection = inspection_value(&restored);
@@ -764,7 +766,7 @@ fn sequential_programmatic_rounds_survive_checkpoint_restore() {
     let first_action = first_pending["transition"]["next"]["directives"][0]["action"].clone();
     let checkpoint = live.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let first_result = programmatic_read_result(&first_action, "second.txt");
 
@@ -1087,7 +1089,7 @@ fn program_result_projection_is_safe_and_restore_stable() {
     let action = pending["transition"]["next"]["directives"][0]["action"].clone();
     let checkpoint = live.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let command = json!({
         "type": "tool_succeeded",
@@ -1166,10 +1168,11 @@ fn read_action<'a>(result: &'a Value, path: &str) -> Option<&'a Value> {
 }
 
 ///
-/// *Prepare*: A session under the 1 s round limit a Workflows host sets, with two programs of one
-/// completion waiting for file reads; the second reads another file once its read returns.
-/// *Do*: Apply the first read result, wait past the limit, then apply the second one either with
-/// the same determinism time (the same Host step) or with a later one.
+/// *Prepare*: A session under the 1 s round limit a Workflows host sets, on a manual clock, with
+/// two programs of one completion waiting for file reads; the second reads another file once its
+/// read returns.
+/// *Do*: Apply the first read result, advance the clock past the limit, then apply the second one
+/// either with the same determinism time (the same Host step) or with a later one.
 /// *Assert*: In the same step, the second program finds the step's deadline passed: it ends at
 /// once with the message that it had no time left, without the next read. In a later step it gets
 /// a deadline of its own and asks for the next read.
@@ -1185,6 +1188,8 @@ fn inputs_with_one_determinism_time_share_one_round_deadline(
     let mut config = config();
     config.settings.tools.programmatic.max_round_ms = Some(1_000);
     let mut session = HarnessSession::create(config).expect("session creates");
+    let manual = ManualClock::new();
+    session.use_round_clock(manual.clock());
     let started = accepted_value(session.apply(input(
         1,
         user_message("turn-host-step", "read the files", "queue"),
@@ -1214,9 +1219,8 @@ fn inputs_with_one_determinism_time_share_one_round_deadline(
         3,
         programmatic_read_result(first_read, "first"),
     )));
-    // Longer than the limit, as when the first input's programs computed that long. Sleeping
-    // keeps the process's one isolate free for the other tests.
-    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    // Longer than the limit, as when the first input's programs computed that long.
+    manual.advance(std::time::Duration::from_millis(1_100));
     let second = accepted_value(session.apply(input_at(
         4,
         second_time_offset_ms,
@@ -1241,6 +1245,417 @@ fn inputs_with_one_determinism_time_share_one_round_deadline(
     }
 }
 
+/// One `run_typescript` program run through the Step Protocol, with what
+/// Core returned and kept after each input.
+struct ProgramRun {
+    /// Each apply result and the checkpoint after it, in order.
+    transitions: Vec<(Value, Value)>,
+    isolates_created: usize,
+}
+
+/// Runs `source` under a policy that denies `file_system.read_file` and
+/// allows every other tool, with the program settings `settings` sets. The
+/// Host completes each tool call Core sends, a
+/// `file_system.write_file`, one per input; each Host input comes
+/// `host_delay_ms` after the previous one. Stops when Core sends no tool call.
+/// With `edit_saved`, the Session is restored before the first Host result
+/// from its checkpoint as `edit_saved` changes it. Rounds run on the test
+/// build's manual clock, which no one advances here, so how fast the machine
+/// is cannot end a round and change the path the compared runs take.
+fn run_program_under_read_denial(
+    source: &str,
+    host_delay_ms: u64,
+    settings: impl FnOnce(&mut ProgrammaticToolSettings),
+    edit_saved: Option<fn(&mut Value)>,
+) -> ProgramRun {
+    let mut config = config();
+    config.settings.tools.permissions = Some(
+        serde_json::from_value(json!({
+            "rules": [{
+                "tools": ["file_system.read_file"],
+                "decision": "deny",
+                "allowlist": [],
+                "denylist": [],
+                "sensitive": [],
+            }],
+            "default": "allow",
+        }))
+        .expect("the permission policy is valid"),
+    );
+    settings(&mut config.settings.tools.programmatic);
+    let isolates_before = crate::core::testing::isolates_created_on_this_thread();
+    let mut session = HarnessSession::create(config.clone()).expect("session creates");
+    let mut transitions = Vec::new();
+    let mut apply = |session: &mut HarnessSession, input| {
+        let result = accepted_value(session.apply(input));
+        transitions.push((result.clone(), checkpoint_value(session)));
+        result
+    };
+    let started = apply(
+        &mut session,
+        input(1, user_message("turn-program", "run the program", "queue")),
+    );
+    let mut result = apply(
+        &mut session,
+        input(
+            2,
+            run_typescript_completions(dispatched_action_id(&started), &[("program", source)]),
+        ),
+    );
+    let mut input_id = 2;
+    let mut time_offset_ms = 2;
+    let mut edit_saved = edit_saved;
+    loop {
+        let tool_calls = result["transition"]["next"]["directives"]
+            .as_array()
+            .expect("next directives are an array")
+            .iter()
+            .filter(|directive| directive["type"] == "dispatch")
+            .map(|directive| directive["action"].clone())
+            .filter(|action| action.get("call").is_some())
+            .collect::<Vec<_>>();
+        if tool_calls.is_empty() {
+            break;
+        }
+        if let Some(edit) = edit_saved.take() {
+            let mut saved = checkpoint_value(&session);
+            edit(&mut saved);
+            let checkpoint =
+                crate::core::Checkpoint::load(&saved.to_string()).expect("the checkpoint loads");
+            session = HarnessSession::restore(config.clone(), checkpoint, input_id)
+                .expect("the session restores");
+        }
+        for action in tool_calls {
+            input_id += 1;
+            time_offset_ms += host_delay_ms;
+            result = apply(
+                &mut session,
+                input_at(
+                    input_id,
+                    time_offset_ms,
+                    json!({
+                        "type": "tool_succeeded",
+                        "action_id": action["action_id"],
+                        "call_id": action["call_id"],
+                        "result": {
+                            "type": "success",
+                            "content": [],
+                            "structured_content": {
+                                "path": action["call"]["arguments"]["path"],
+                                "bytes_written": 1,
+                                "file_existed": false,
+                            },
+                        },
+                    }),
+                ),
+            );
+        }
+    }
+    ProgramRun {
+        transitions,
+        isolates_created: crate::core::testing::isolates_created_on_this_thread() - isolates_before,
+    }
+}
+
+const DENIED: &str = "tools.file_system.read_file({ path: 'secret.txt' })";
+const ALLOWED: &str = "tools.file_system.write_file({ path: 'out.txt', content: 'x' })";
+
+///
+/// *Prepare*: A program of the given shape, under a policy that denies reads
+/// and allows writes.
+/// *Do*: Run it to its end through the Step Protocol twice: once as Core
+/// runs it, settling denied calls while the program runs, and once
+/// replaying the program after each round Core settles. The program ends
+/// with a write, so its records reach a checkpoint and replay once more.
+/// *Assert*: Both runs return the same transitions, with the same directives,
+/// Observations and program result, and keep the same checkpoints, so the
+/// program's records and a later replay of them are the same. The shapes
+/// whose rounds Core can settle while the program runs take fewer isolates;
+/// the others give up and replay, and take at most one more.
+///
+#[rstest::rstest]
+#[case::sequential_denials_with_catch(
+    "let n = 0; for (let i = 0; i < 5; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return n;",
+    true
+)]
+#[case::sequential_denials_with_logs(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { console.log('try', i); try { await DENIED; } catch (e) { console.log(e.code, e.tool); n += 1; } } return n;",
+    true
+)]
+#[case::denied_siblings_in_promise_all(
+    "try { await Promise.all([DENIED, DENIED]); } catch (e) { return [e.code, e.message]; }",
+    true
+)]
+#[case::denied_siblings_settled_in_reverse_order(
+    "const a = DENIED; const b = DENIED; const r = await Promise.allSettled([b, a]); return r.map((x) => x.status);",
+    true
+)]
+#[case::denied_then_allowed_sibling(
+    "const r = await Promise.allSettled([DENIED, ALLOWED]); return r.map((x) => x.status);",
+    false
+)]
+#[case::allowed_then_denied_sibling(
+    "const r = await Promise.allSettled([ALLOWED, DENIED]); return r.map((x) => x.status);",
+    false
+)]
+#[case::denied_and_allowed_in_promise_all(
+    "try { await Promise.all([DENIED, ALLOWED]); return 'none'; } catch (e) { return e.code; }",
+    false
+)]
+#[case::race_of_a_denied_call_and_a_value(
+    "return await Promise.race([DENIED, Promise.resolve('value')]).catch((e) => e.code);",
+    false
+)]
+#[case::race_of_denied_calls(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { try { await Promise.race([DENIED, DENIED]); } catch (e) { n += 1; } } return n;",
+    false
+)]
+#[case::uncaught_denial("await DENIED; return 'unreachable';", true)]
+#[case::uncaught_denial_after_caught_ones(
+    "for (let i = 0; i < 2; i += 1) { try { await DENIED; } catch (e) {} } await DENIED; return 'unreachable';",
+    true
+)]
+#[case::denials_around_a_host_call(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { try { await DENIED; } catch (e) { n += 1; } } await ALLOWED; for (let i = 0; i < 3; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return n;",
+    true
+)]
+#[case::time_read_in_the_loop(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { const t = Date.now(); try { await DENIED; } catch (e) { n += t > 0 ? 1 : 0; } } return n;",
+    false
+)]
+#[case::random_after_the_last_denial(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return [n, Math.random()];",
+    true
+)]
+#[case::step_before_denials(
+    "const v = await step(() => 2); let n = 0; for (let i = 0; i < 3; i += 1) { try { await DENIED; } catch (e) { n += v; } } return n;",
+    false
+)]
+#[case::concurrent_branch_reads_time_after_a_denial(
+    "const p = DENIED.catch((e) => e.code); await null; const t = Date.now(); const code = await p; let n = 0; for (let i = 0; i < 2; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return [code, t > 0, n];",
+    false
+)]
+#[case::invalid_call_beside_a_denial(
+    "const r = await Promise.allSettled([DENIED, tools.file_system.read_file({})]); return r.map((x) => x.reason.code);",
+    false
+)]
+#[case::denials_after_a_host_call_and_repeated_reads(
+    "await ALLOWED; let n = 0; for (let i = 0; i < 12; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return n;",
+    true
+)]
+#[case::large_denied_calls_past_the_settled_source_size(
+    "let n = 0; for (let i = 0; i < 8; i += 1) { try { await tools.file_system.read_file({ path: String(i).repeat(200000) }); } catch (e) { n += 1; } } return n;",
+    true
+)]
+#[case::step_in_the_tick_of_a_denied_call(
+    "const p = DENIED.catch((e) => e.code); const v = await step(() => 2); return [await p, v];",
+    false
+)]
+#[case::steps_in_the_ticks_of_denied_calls(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { const p = DENIED.catch(() => 1); n += (await step(() => 1)) + (await p); } return n;",
+    false
+)]
+#[case::time_read_in_the_tick_of_a_denied_call(
+    "let n = 0; for (let i = 0; i < 3; i += 1) { const p = DENIED.catch((e) => e.code); const t = Date.now(); n += (await p) === 'permission_denied' && t > 0 ? 1 : 0; } return n;",
+    true
+)]
+#[case::random_read_in_the_tick_of_a_denied_call(
+    "const r = []; for (let i = 0; i < 3; i += 1) { const p = DENIED.catch((e) => e.code); r.push(Math.random()); await p; } return r;",
+    true
+)]
+fn settling_denied_rounds_in_the_program_matches_their_replay(
+    #[case] body: &str,
+    #[case] settles_in_place: bool,
+) {
+    // Do
+    let (in_place, replayed) = run_in_place_and_by_replay(body, |settings| {
+        settings.max_elapsed_ms = 300_000;
+    });
+
+    // Assert
+    assert_same_transitions(&in_place, &replayed);
+    if settles_in_place {
+        assert!(
+            in_place.isolates_created < replayed.isolates_created,
+            "in place {} isolates, replayed {}",
+            in_place.isolates_created,
+            replayed.isolates_created
+        );
+    } else {
+        assert!(
+            in_place.isolates_created <= replayed.isolates_created + 1,
+            "in place {} isolates, replayed {}",
+            in_place.isolates_created,
+            replayed.isolates_created
+        );
+    }
+}
+
+/// Runs a program with `body` (which may use `DENIED` and `ALLOWED`) to its
+/// end twice, as `run_program_under_read_denial` does: once as Core
+/// runs it, settling denied calls while the program runs, and once
+/// replaying the program after each round Core settles. The program ends
+/// with a write, so its records reach a checkpoint and replay once more.
+fn run_in_place_and_by_replay(
+    body: &str,
+    settings: impl Fn(&mut ProgrammaticToolSettings),
+) -> (ProgramRun, ProgramRun) {
+    let source = format!(
+        "async function main() {{ const result = await (async () => {{ {} }})(); await {ALLOWED}; return result; }}",
+        body.replace("DENIED", DENIED).replace("ALLOWED", ALLOWED)
+    );
+    let in_place = run_program_under_read_denial(&source, 1, &settings, None);
+    let replayed = {
+        let _replay = crate::core::testing::settle_rounds_by_replay();
+        run_program_under_read_denial(&source, 1, &settings, None)
+    };
+    (in_place, replayed)
+}
+
+fn assert_same_transitions(in_place: &ProgramRun, replayed: &ProgramRun) {
+    assert_eq!(in_place.transitions.len(), replayed.transitions.len());
+    for (index, (in_place, replayed)) in in_place
+        .transitions
+        .iter()
+        .zip(&replayed.transitions)
+        .enumerate()
+    {
+        assert_eq!(in_place.0, replayed.0, "transition {index} differs");
+        assert_eq!(in_place.1, replayed.1, "checkpoint {index} differs");
+    }
+}
+
+///
+/// *Prepare*: A program that sends two denied reads at once, three times,
+/// under an effect limit of four.
+/// *Do*: Run it as Core runs it and by replay, as above.
+/// *Assert*: Both stop the program at its fifth call with the same error,
+/// transitions and checkpoints: rounds settled while the program runs count
+/// the calls of the rounds before them, as a replay counts the calls it
+/// replays.
+///
+#[test]
+fn settling_denied_rounds_counts_effects_as_their_replay() {
+    // Prepare
+    let body = "for (let i = 0; i < 3; i += 1) { await Promise.allSettled([DENIED, DENIED]); } return 'done';";
+
+    // Do
+    let (in_place, replayed) = run_in_place_and_by_replay(body, |settings| {
+        settings.max_effects = 4;
+    });
+
+    // Assert
+    assert_same_transitions(&in_place, &replayed);
+    let last = &in_place.transitions.last().expect("the program ran").0;
+    assert!(
+        last.to_string().contains("exceeded maxProgramEffects (4)"),
+        "{last}"
+    );
+    assert!(in_place.isolates_created < replayed.isolates_created);
+}
+
+///
+/// *Prepare*: A program that tries five denied reads one after another, in
+/// a session with the round limit a Workflows host sets.
+/// *Do*: Run it as Core runs it and by replay, as above.
+/// *Assert*: Both return the same transitions and checkpoints, and Core
+/// runs the program in fewer isolates.
+///
+#[test]
+fn settling_denied_rounds_under_a_host_round_limit_matches_their_replay() {
+    // Prepare
+    let body = "let n = 0; for (let i = 0; i < 5; i += 1) { try { await DENIED; } catch (e) { n += 1; } } return n;";
+
+    // Do
+    let (in_place, replayed) = run_in_place_and_by_replay(body, |settings| {
+        settings.max_round_ms = Some(2_000);
+    });
+
+    // Assert
+    assert_same_transitions(&in_place, &replayed);
+    assert!(in_place.isolates_created < replayed.isolates_created);
+}
+
+///
+/// *Prepare*: A program that waits for a write, then tries three reads Core
+/// denies, then waits for a second write. While it waits for the first
+/// write, the Session is restored from a checkpoint whose first operation
+/// holds a field a newer build wrote.
+/// *Do*: Run it as Core runs it and by replay, as above.
+/// *Assert*: Both return the same transitions and checkpoints, and while the
+/// program waits for its second write, after Core settled the denied reads,
+/// the first operation still holds the newer build's field (ADR 0044 rule 7),
+/// as it does after a replay.
+///
+#[test]
+fn settling_denied_rounds_keeps_a_newer_builds_fields_as_their_replay() {
+    // Prepare
+    let source = format!(
+        "async function main() {{ await {ALLOWED}; let n = 0; for (let i = 0; i < 3; i += 1) {{ try {{ await {DENIED}; }} catch (e) {{ n += 1; }} }} await {ALLOWED}; return n; }}"
+    );
+    fn first_operation(checkpoint: &mut Value) -> &mut Value {
+        &mut checkpoint["turn"]["phase"]["batch"]["executions"][0]["execution"]["operations"][0]
+    }
+    let add_newer_field: fn(&mut Value) = |saved| {
+        first_operation(saved)["saved_by_newer_build"] = json!(1);
+    };
+    let unlimited = |settings: &mut ProgrammaticToolSettings| settings.max_elapsed_ms = 300_000;
+
+    // Do
+    let in_place = run_program_under_read_denial(&source, 1, unlimited, Some(add_newer_field));
+    let replayed = {
+        let _replay = crate::core::testing::settle_rounds_by_replay();
+        run_program_under_read_denial(&source, 1, unlimited, Some(add_newer_field))
+    };
+
+    // Assert
+    assert_same_transitions(&in_place, &replayed);
+    let mut waiting_for_second_write = in_place
+        .transitions
+        .iter()
+        .map(|(_, checkpoint)| checkpoint.clone())
+        .find(|checkpoint| {
+            checkpoint["turn"]["phase"]["batch"]["executions"][0]["execution"]["operations"]
+                .as_array()
+                .is_some_and(|operations| operations.len() == 5)
+        })
+        .expect("a checkpoint while the program waits for its second write");
+    assert_eq!(
+        first_operation(&mut waiting_for_second_write)["saved_by_newer_build"],
+        json!(1)
+    );
+    assert!(in_place.isolates_created < replayed.isolates_created);
+}
+
+///
+/// *Prepare*: A program that waits for a write, then tries reads Core denies,
+/// with a 1 s time budget.
+/// *Do*: Run it twice as above; the write's result comes 2 s after the
+/// program started, past its budget.
+/// *Assert*: Both runs stop the program before its first read with the same
+/// budget error, transitions and checkpoints.
+///
+#[test]
+fn a_program_past_its_time_budget_stops_the_same_way_with_or_without_replay() {
+    // Prepare
+    let source = format!(
+        "async function main() {{ await {ALLOWED}; let n = 0; for (let i = 0; i < 3; i += 1) {{ try {{ await {DENIED}; }} catch (e) {{ n += 1; }} }} return n; }}"
+    );
+
+    // Do
+    let with_budget = |settings: &mut ProgrammaticToolSettings| settings.max_elapsed_ms = 1_000;
+    let in_place = run_program_under_read_denial(&source, 2_000, with_budget, None);
+    let replayed = {
+        let _replay = crate::core::testing::settle_rounds_by_replay();
+        run_program_under_read_denial(&source, 2_000, with_budget, None)
+    };
+
+    // Assert
+    assert_eq!(in_place.transitions, replayed.transitions);
+    let last = &in_place.transitions.last().expect("the program ran").0;
+    assert!(last.to_string().contains("ProgramBudgetExceeded"), "{last}");
+}
+
 /// The error code of the `tool_execution_finished` observation for `call_id`, if it failed.
 fn finished_tool_error_code<'a>(result: &'a Value, call_id: &str) -> Option<&'a str> {
     result["transition"]["observations"]
@@ -1251,4 +1666,112 @@ fn finished_tool_error_code<'a>(result: &'a Value, call_id: &str) -> Option<&'a 
             observation["type"] == "tool_execution_finished" && observation["call_id"] == call_id
         })?["result"]["error"]["code"]
         .as_str()
+}
+
+///
+/// *Prepare*: Two programmatic provided tools taking `{"id": integer}`, one denied by policy and
+/// one allowed, called with `{"id": 5000000000}` inside a `run_typescript` program.
+/// *Do*: Run the program to completion both with in-place settlement and by replay.
+/// *Assert*: Both paths produce byte-identical transitions and checkpoints, keep integer
+/// `5000000000` (no `.0`) on both the denied operation and the dispatched pending call, and settle
+/// the denied calls in fewer isolates in place.
+///
+#[test]
+fn settling_denied_rounds_with_large_integers_matches_replay() {
+    // Prepare
+    let schema = json!({
+        "type": "object",
+        "properties": {"id": {"type": "integer"}},
+        "required": ["id"],
+        "additionalProperties": false,
+    });
+    let mut cfg = config();
+    cfg.capabilities.tool_groups = serde_json::from_value(json!([{
+        "name": "api",
+        "tools": [
+            {"name": "denied_item", "description": "Denied lookup.", "input_schema": schema, "exposure": "programmatic"},
+            {"name": "fetch_item", "description": "Allowed lookup.", "input_schema": schema, "exposure": "programmatic"},
+        ],
+    }]))
+    .expect("provided tool configuration is valid");
+    cfg.settings.tools.permissions = Some(
+        serde_json::from_value(json!({
+            "rules": [{"tools": ["api.denied_item"], "decision": "deny", "allowlist": [], "denylist": [], "sensitive": []}],
+            "default": "allow",
+        }))
+        .expect("permission policy is valid"),
+    );
+    cfg.settings.tools.programmatic.max_elapsed_ms = 300_000;
+    let source = r#"
+async function main() {
+  let denied = 0;
+  for (let i = 0; i < 2; i += 1) {
+    try { await tools.api.denied_item({ id: 5000000000 }); } catch (e) { if (e.code === 'permission_denied') denied += 1; }
+  }
+  const fetched = await tools.api.fetch_item({ id: 5000000000 });
+  return { denied, id: fetched.id };
+}
+"#;
+    let run_once = |cfg: &HarnessConfig| -> ProgramRun {
+        let before = crate::core::testing::isolates_created_on_this_thread();
+        let mut session = HarnessSession::create(cfg.clone()).expect("session creates");
+        let mut transitions = Vec::new();
+        let mut apply = |session: &mut HarnessSession, inp| {
+            let res = accepted_value(session.apply(inp));
+            transitions.push((res.clone(), checkpoint_value(session)));
+            res
+        };
+        let started = apply(
+            &mut session,
+            input(1, user_message("turn-large-int", "fetch item", "queue")),
+        );
+        let pending = apply(
+            &mut session,
+            input(
+                2,
+                run_typescript_completions(dispatched_action_id(&started), &[("program", source)]),
+            ),
+        );
+        let action = &pending["transition"]["next"]["directives"][0]["action"];
+        apply(
+            &mut session,
+            input(
+                3,
+                json!({
+                    "type": "tool_succeeded",
+                    "action_id": action["action_id"],
+                    "call_id": action["call_id"],
+                    "result": {"type": "success", "content": [], "structured_content": {"id": 5_000_000_000_u64}},
+                }),
+            ),
+        );
+        ProgramRun {
+            transitions,
+            isolates_created: crate::core::testing::isolates_created_on_this_thread() - before,
+        }
+    };
+
+    // Do
+    let in_place = run_once(&cfg);
+    let replayed = {
+        let _replay = crate::core::testing::settle_rounds_by_replay();
+        run_once(&cfg)
+    };
+
+    // Assert
+    assert_same_transitions(&in_place, &replayed);
+    assert_eq!(
+        serde_json::to_string(&in_place.transitions).unwrap(),
+        serde_json::to_string(&replayed.transitions).unwrap()
+    );
+    let (pending_transition, pending_checkpoint) = &in_place.transitions[1];
+    let pending_args =
+        &pending_transition["transition"]["next"]["directives"][0]["action"]["call"]["arguments"];
+    let denied_args = &pending_checkpoint["turn"]["phase"]["batch"]["executions"][0]["execution"]["operations"]
+        [0]["function"]["arguments"];
+    for args in [pending_args, denied_args] {
+        assert_eq!(args["id"].as_u64(), Some(5_000_000_000));
+        assert_eq!(serde_json::to_string(args).unwrap(), r#"{"id":5000000000}"#);
+    }
+    assert!(in_place.isolates_created < replayed.isolates_created);
 }

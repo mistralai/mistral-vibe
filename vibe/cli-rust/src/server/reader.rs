@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -16,17 +16,25 @@ use super::{notification, Incoming, Notification};
 /// transport fails decisively instead of growing without bound.
 pub const BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 
+/// The first `server/closing` reason, recorded before the end of stream that follows is signalled.
+pub type Closing = Arc<OnceLock<String>>;
+
 /// Notification sink for the reader: a full channel parks frames in a
 /// bounded backlog instead of blocking, so responses keep routing.
 struct NotifSink {
     tx: mpsc::Sender<Notification>,
     backlog: VecDeque<(usize, Notification)>,
     backlog_bytes: usize,
+    closing: Closing,
 }
 
 impl NotifSink {
     /// Park one notification if the channel is full. False: stop reading.
     fn push(&mut self, n: Notification, size_hint: usize) -> bool {
+        if n.method == notification::SERVER_CLOSING {
+            let reason = n.params.get("reason").and_then(Value::as_str);
+            let _ = self.closing.set(reason.unwrap_or_default().to_owned());
+        }
         if self.backlog.is_empty() {
             match self.tx.try_send(n) {
                 Ok(()) => return true,
@@ -102,6 +110,7 @@ async fn accept_frame(
     if frame.trim().is_empty() {
         return true;
     }
+    pending.heard();
     route_line(
         frame,
         pending,
@@ -119,7 +128,7 @@ async fn accept_frame(
 pub(super) fn spawn<R: AsyncRead + Unpin + Send + 'static>(
     mut stdout: R,
     pending: Pending,
-    notif_tx: mpsc::Sender<Notification>,
+    (notif_tx, closing): (mpsc::Sender<Notification>, Closing),
     to_writer: mpsc::UnboundedSender<Option<String>>,
     crash_tx: watch::Sender<bool>,
     shutdown_requested: Arc<AtomicBool>,
@@ -132,6 +141,7 @@ pub(super) fn spawn<R: AsyncRead + Unpin + Send + 'static>(
             tx: notif_tx,
             backlog: VecDeque::new(),
             backlog_bytes: 0,
+            closing,
         };
         let mut frames = Frames::default();
         let mut chunk = vec![0u8; 16384];

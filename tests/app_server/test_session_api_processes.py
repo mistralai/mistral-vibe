@@ -109,6 +109,25 @@ def test_a_process_with_a_status_a_newer_runtime_added_is_left_out_of_the_list()
     assert [(p["processId"], p["status"]) for p in listed] == [("known", "running")]
 
 
+def test_a_process_lists_with_its_description_and_without_one_when_it_has_none() -> (
+    None
+):
+    described = BackgroundProcess.model_validate({
+        "processId": "described",
+        "command": "npm run dev",
+        "description": "Run dev server",
+        "status": "running",
+        "startedAt": 1,
+    })
+
+    listed = _harness_processes([described, _process("plain", "running")])
+
+    assert [(p["processId"], p["description"]) for p in listed] == [
+        ("described", "Run dev server"),
+        ("plain", None),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_a_stopped_process_with_an_end_status_a_newer_runtime_added_reads_as_stopped() -> (
     None

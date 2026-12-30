@@ -4,6 +4,7 @@ the session-start credential gate.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import threading
 from typing import Any, cast
@@ -26,6 +27,7 @@ from vibe.core.config import MissingAPIKeyError, ModelConfig, VibeConfigSchema
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.system_prompt import ProjectContextProvider
 from vibe.utils.api_keys import session_credentials
+from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
 
 def _snapshot(config: VibeConfigSchema, *, auto_approve: bool = False):
@@ -763,3 +765,34 @@ async def test_opening_a_session_reads_git_and_skills_off_the_event_loop(
         call for call, threads in ran_on.items() if threading.get_ident() in threads
     ]
     assert on_loop == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_reads_its_project_context_with_its_client_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    # The git status runs on threads without the session: the runtime hands
+    # it the client's environment rather than let it fall back to the process's.
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    environments: list[SessionEnvironment | None] = []
+    init = ProjectContextProvider.__init__
+
+    def recording_init(self: ProjectContextProvider, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        environments.append(kwargs.get("environment"))
+
+    monkeypatch.setattr(ProjectContextProvider, "__init__", recording_init)
+    client = SessionEnvironment.from_client(
+        {**os.environ, "CLIENT_MARK": "terminal-b"}, tmp_path
+    )
+    process = HarnessProcess(services=process_services)
+    try:
+        with using_session_environment(client):
+            await process.build_unified_session_context(
+                SessionOptions(cwd=str(tmp_path))
+            )
+    finally:
+        await process.close()
+
+    assert environments
+    assert all(environment is client for environment in environments)

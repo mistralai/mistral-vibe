@@ -27,6 +27,7 @@ from vibe.setup.auth._auth_mechanism import (
     write_persisted_auth_mechanism,
 )
 from vibe.setup.auth._oidc_callback import OidcCallback
+from vibe.setup.auth._oidc_callback_page import CallbackReturnDestination
 from vibe.setup.auth._oidc_client import (
     DeviceAuthorization,
     DeviceFlowUnsupportedError,
@@ -330,6 +331,7 @@ class OidcService:
     def __init__(self, client: OidcClient, store: OidcCredentialStore) -> None:
         self.client = client
         self.store = store
+        self.return_destination: CallbackReturnDestination = "your terminal"
         self._lock = asyncio.Lock()
         self._attempt: OidcAttempt | None = None
         self._last_replaced_tokens: tuple[OidcTokens, ...] = ()
@@ -378,6 +380,7 @@ class OidcService:
 
     async def _open_callback(self, state: str) -> OidcCallback:
         callback = OidcCallback(self.client.config.redirect_uri, state)
+        callback.return_destination = self.return_destination
         try:
             await callback.__aenter__()
         except OSError as exc:

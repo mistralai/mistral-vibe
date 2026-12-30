@@ -199,6 +199,9 @@ class SessionLease:
                 raise SessionLeaseBusy(
                     self._session_id, _holder_process_id(self._diagnostic_path)
                 ) from exc
+            except BaseException:
+                file.close()
+                raise
             try:
                 diagnostic = {
                     "acquired_at": (
@@ -239,17 +242,21 @@ class SessionLease:
         if self._file is None:
             return
         file, self._file = self._file, None
-        with lease_directory_lock(self._path.parent):
-            try:
-                release_file_lock(file)
-            finally:
+        try:
+            with lease_directory_lock(self._path.parent):
+                try:
+                    release_file_lock(file)
+                finally:
+                    file.close()
+                # A reader can hold either file open on Windows and make the
+                # unlink fail; the next acquire reuses what is left.
+                with suppress(OSError):
+                    self._path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    self._diagnostic_path.unlink(missing_ok=True)
+        finally:
+            if not file.closed:
                 file.close()
-            # A reader can hold either file open on Windows and make the
-            # unlink fail; the next acquire reuses what is left.
-            with suppress(OSError):
-                self._path.unlink(missing_ok=True)
-            with suppress(OSError):
-                self._diagnostic_path.unlink(missing_ok=True)
 
     def __enter__(self) -> Self:
         return self.acquire()

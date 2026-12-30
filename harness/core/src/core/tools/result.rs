@@ -182,12 +182,12 @@ pub(crate) fn model_visible_content_block(mut block: ContentBlock) -> Option<Con
 /// Whether the model sees `block`: a known block type whose audience, if
 /// set, includes the assistant.
 pub(crate) fn is_model_visible(block: &ContentBlock) -> bool {
-    let annotations = match block {
-        ContentBlock::Text(content) => &content.annotations,
-        ContentBlock::Image(content) => &content.annotations,
-        ContentBlock::Audio(content) => &content.annotations,
-        ContentBlock::ResourceLink(resource) => &resource.annotations,
-        ContentBlock::Resource(content) => &content.annotations,
+    let annotations = match block.block() {
+        rmcp::model::ContentBlock::Text(content) => &content.annotations,
+        rmcp::model::ContentBlock::Image(content) => &content.annotations,
+        rmcp::model::ContentBlock::Audio(content) => &content.annotations,
+        rmcp::model::ContentBlock::ResourceLink(resource) => &resource.annotations,
+        rmcp::model::ContentBlock::Resource(content) => &content.annotations,
         _ => return false,
     };
     !annotations.as_ref().is_some_and(|annotations| {
@@ -242,7 +242,10 @@ mod tests {
     }
 
     fn only_text(blocks: Vec<ContentBlock>) -> String {
-        let [ContentBlock::Text(content)] = blocks.as_slice() else {
+        let [block] = blocks.as_slice() else {
+            panic!("expected one text block, got {blocks:?}");
+        };
+        let Some(content) = block.block().as_text() else {
             panic!("expected one text block, got {blocks:?}");
         };
         content.text.clone()

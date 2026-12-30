@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+import inspect
 import sys
 import time
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -67,6 +68,7 @@ __all__ = [
     "OidcProbeResponse",
     "OidcSelectTenantParams",
     "OidcSelectTenantResponse",
+    "OidcSignOutIncompleteFailure",
     "OidcStartParams",
     "OidcStartResponse",
     "OidcTenantOptionView",
@@ -74,6 +76,10 @@ __all__ = [
     "SetupOidcHandler",
     "StoredApiKeyRemoval",
 ]
+
+
+class OidcSignOutIncompleteFailure(RequestFailure):
+    """Primary local OIDC tokens were removed, but a leftover store failed."""
 
 
 type OidcStartTrigger = Literal["migration", "recovery", "login"]
@@ -214,7 +220,8 @@ class SetupOidcHandler:
         | None = None,
         fetch_oidc_customer_id: Callable[[], Awaitable[str | None]] | None = None,
         check_login_supported: Callable[
-            [ClientInfo | None, Mapping[str, str] | None], str | None
+            [ClientInfo | None, Mapping[str, str] | None],
+            str | None | Awaitable[str | None],
         ]
         | None = None,
     ) -> None:
@@ -253,18 +260,35 @@ class SetupOidcHandler:
         self._completed_attempt_tokens = None
         self._completed_attempt_storage_notice = None
 
-    async def clear_for_logout(self) -> bool:
-        """Cancel any in-flight OIDC sign-in and clear/revoke stored CLI OIDC tokens."""
-        from vibe.setup.auth.sign_out import clear_cli_oidc_for_logout
-
-        await self.cancel_in_flight()
+    def _reset_cleared_session_state(self) -> None:
+        """Drop per-connection sign-in/migration bookkeeping after OIDC clear."""
         self._deferred_attempts.clear()
         _clear_deferred_refresh_rejected_events()
         self._attempt_triggers.clear()
-        return await clear_cli_oidc_for_logout(
-            service_factory=self._ensure_service,
-            on_credentials_changed=self._on_credentials_changed,
-        )
+        self._rebound_attempt_id = None
+        self._rebound_mechanism = None
+        self._migration = None
+        self._cleaned_up = None
+        self._latest_attempt_id = None
+        self._completed_attempt_tokens = None
+        self._completed_attempt_storage_notice = None
+
+    async def clear_for_logout(self) -> bool:
+        """Cancel any in-flight OIDC sign-in and clear/revoke stored CLI OIDC tokens."""
+        from vibe.setup.auth._oidc_credentials import OidcSignOutIncompleteError
+        from vibe.setup.auth.sign_out import clear_cli_oidc_for_logout
+
+        await self.cancel_in_flight()
+        try:
+            cleared = await clear_cli_oidc_for_logout(
+                service_factory=self._ensure_service,
+                on_credentials_changed=self._on_credentials_changed,
+            )
+        except OidcSignOutIncompleteError:
+            self._reset_cleared_session_state()
+            raise
+        self._reset_cleared_session_state()
+        return cleared
 
     async def close(self) -> None:
         try:
@@ -297,9 +321,15 @@ class SetupOidcHandler:
                 await telemetry.aclose()
 
     async def _configure_service_hooks(self, client_info: ClientInfo | None) -> None:
+        from vibe.setup.auth._oidc_migration import is_vscode_migration_entrypoint
+
         service = self._service
         if service is None:
             return
+        is_vscode = client_info is not None and is_vscode_migration_entrypoint(
+            client_info.entrypoint
+        )
+        service.return_destination = "VS Code" if is_vscode else "your terminal"
         if self._on_auth_mechanism_selected is not None:
             service.on_attempt_done = self._attempt_done
         if (
@@ -972,21 +1002,26 @@ class SetupOidcHandler:
             on_tokens_replaced=self._notify_replaced_tokens,
         )
 
-    def _ensure_login_supported(
+    async def _ensure_login_supported(
         self,
         method: str,
         raw_params: Mapping[str, Any],
         client_info: ClientInfo | None,
         environ: Mapping[str, str] | None,
     ) -> None:
-        if (
-            method == "setup/oidc-start"
-            and raw_params.get("trigger") == "login"
-            and self._check_login_supported is not None
-        ):
-            reason = self._check_login_supported(client_info, environ)
-            if reason is not None:
-                raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, reason)
+        if method != "setup/oidc-start" or self._check_login_supported is None:
+            return
+        trigger = raw_params.get("trigger")
+        remove_stored = bool(
+            raw_params.get("removeStoredApiKey")
+            or raw_params.get("remove_stored_api_key")
+        )
+        if trigger not in {"login", "migration", "recovery"} and not remove_stored:
+            return
+        result = self._check_login_supported(client_info, environ)
+        reason = await result if inspect.isawaitable(result) else result
+        if reason is not None:
+            raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, reason)
 
     async def dispatch(
         self,
@@ -999,7 +1034,7 @@ class SetupOidcHandler:
         | None = None,
     ) -> ProtocolModel:
         try:
-            self._ensure_login_supported(method, raw_params, client_info, environ)
+            await self._ensure_login_supported(method, raw_params, client_info, environ)
             if method == "setup/oidc-headers":
                 params = validate_params(OidcHeadersParams, raw_params)
                 from vibe.setup.auth._oidc_runtime import oidc_headers
@@ -1020,16 +1055,16 @@ class SetupOidcHandler:
                     result = OidcProbeResponse(**await service.probe())
                 case "setup/oidc-clear":
                     validate_params(ProtocolModel, raw_params)
-                    await service.clear()
-                    self._deferred_attempts.clear()
-                    _clear_deferred_refresh_rejected_events()
-                    self._rebound_attempt_id = None
-                    self._rebound_mechanism = None
-                    self._migration = None
-                    self._cleaned_up = None
-                    self._latest_attempt_id = None
-                    self._completed_attempt_tokens = None
-                    self._completed_attempt_storage_notice = None
+                    from vibe.setup.auth._oidc_credentials import (
+                        OidcSignOutIncompleteError,
+                    )
+
+                    try:
+                        await service.clear()
+                    except OidcSignOutIncompleteError:
+                        self._reset_cleared_session_state()
+                        raise
+                    self._reset_cleared_session_state()
                     result = ProtocolModel()
                 case "setup/oidc-list-tenants":
                     result = await self._handle_list_tenants(service, raw_params)
@@ -1045,9 +1080,16 @@ class SetupOidcHandler:
         except OidcError as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from None
         except Exception as exc:
-            from vibe.setup.auth._oidc_credentials import OidcStorageError
+            from vibe.setup.auth._oidc_credentials import (
+                OidcSignOutIncompleteError,
+                OidcStorageError,
+            )
 
             # Its fixed messages carry no secrets and may say to sign out again.
+            if isinstance(exc, OidcSignOutIncompleteError):
+                raise OidcSignOutIncompleteFailure(
+                    ProtocolErrorCode.INTERNAL_ERROR, str(exc)
+                ) from None
             if isinstance(exc, OidcStorageError):
                 raise RequestFailure(
                     ProtocolErrorCode.INTERNAL_ERROR, str(exc)

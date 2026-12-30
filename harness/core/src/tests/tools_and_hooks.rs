@@ -1083,3 +1083,122 @@ fn direct_hook_failures_commit_only_the_hook_error() {
     let post_serialized = serde_json::to_string(&post_failed).expect("transition serializes");
     assert!(!post_serialized.contains("raw result must stay private"));
 }
+
+/// Puts a field a newer build wrote on the direct call's saved execution object, which is at
+/// `stage`, and one on its call object.
+fn with_fields_on_direct_stage_and_call(checkpoint: &mut Value, stage: &str) {
+    let execution = &mut checkpoint["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["type"], stage);
+    execution["saved_by_newer_build"] = json!(1);
+    execution["call"]["call_saved_by_newer_build"] = json!(2);
+}
+
+/// Asserts that the direct call's next stage `stage`, a new object, does not carry the field of
+/// the stage that ended, and that the call, the same object, keeps its own.
+fn assert_direct_stage_left_and_call_kept(session: &HarnessSession, stage: &str) {
+    let next = checkpoint_value(session);
+    crate::core::Checkpoint::load(&next.to_string()).expect("the next checkpoint loads");
+    let execution = &next["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["type"], stage);
+    assert_eq!(execution["saved_by_newer_build"], Value::Null);
+    assert_eq!(execution["call"]["call_saved_by_newer_build"], json!(2));
+}
+
+///
+/// *Prepare*: A direct call waiting on its pre-tool hook, restored from a checkpoint whose
+/// execution object and call object each hold a field a newer build wrote; once with a policy
+/// that lets the tool run, once with one that asks for an approval.
+/// *Do*: The hook lets the call go on, so the call moves to its pending or its approval stage.
+/// *Assert*: The next checkpoint loads; the new stage does not carry the field of the stage that
+/// ended, and the call, the same object, keeps its own (ADR 0044 rule 7).
+///
+#[test]
+fn a_direct_call_past_its_pre_hook_keeps_its_call_fields_and_leaves_those_of_the_stage_that_ended()
+{
+    let asking = {
+        let mut config = serde_json::to_value(config_with_direct_tool_hooks()).unwrap();
+        config["settings"]["tools"]["permissions"] = json!({
+            "rules": [{
+                "tools": ["file_system.read_file"],
+                "decision": "ask",
+                "allowlist": [],
+                "denylist": [],
+                "sensitive": [],
+            }],
+            "default": "allow",
+        });
+        serde_json::from_value::<HarnessConfig>(config).expect("permission policy is valid")
+    };
+    for (config, next_stage) in [
+        (config_with_direct_tool_hooks(), "direct_pending"),
+        (asking, "direct_awaiting_approval"),
+    ] {
+        // Prepare
+        let (session, hook_action_id) =
+            pending_direct_pre_hook(config.clone(), "turn-direct-stage", "call-direct-stage");
+        let mut saved = checkpoint_value(&session);
+        with_fields_on_direct_stage_and_call(&mut saved, "direct_awaiting_pre_hook");
+        let checkpoint =
+            crate::core::Checkpoint::load(&saved.to_string()).expect("checkpoint loads");
+        let mut restored =
+            HarnessSession::restore(config, checkpoint, 0).expect("checkpoint restores");
+
+        // Do
+        accepted_value(restored.apply(input(
+            1,
+            json!({
+                "type": "hook_completed",
+                "action_id": hook_action_id,
+                "result": {
+                    "hook": "pre_tool_call",
+                    "output": {"type": "continue", "effective_arguments": {"path": "original.txt"}},
+                },
+            }),
+        )));
+
+        // Assert
+        assert_direct_stage_left_and_call_kept(&restored, next_stage);
+    }
+}
+
+///
+/// *Prepare*: A direct call sent to the Runtime, restored from a checkpoint whose execution
+/// object and call object each hold a field a newer build wrote.
+/// *Do*: The tool succeeds, so the call moves to its post-tool hook stage.
+/// *Assert*: The next checkpoint loads; the post-hook stage does not carry the field of the
+/// stage that ended, and the call, the same object, keeps its own (ADR 0044 rule 7).
+///
+#[test]
+fn a_direct_call_past_its_tool_run_keeps_its_call_fields_and_leaves_those_of_the_stage_that_ended()
+{
+    // Prepare
+    let config = config_with_direct_tool_hooks();
+    let call_id = "call-direct-post-stage";
+    let (mut session, hook_action_id) =
+        pending_direct_pre_hook(config.clone(), "turn-direct-post-stage", call_id);
+    let sent = accepted_value(session.apply(input(
+        3,
+        json!({
+            "type": "hook_completed",
+            "action_id": hook_action_id,
+            "result": {
+                "hook": "pre_tool_call",
+                "output": {"type": "continue", "effective_arguments": {"path": "original.txt"}},
+            },
+        }),
+    )));
+    let tool_action_id = dispatched_action_id(&sent).to_string();
+    let mut saved = checkpoint_value(&session);
+    with_fields_on_direct_stage_and_call(&mut saved, "direct_pending");
+    let checkpoint = crate::core::Checkpoint::load(&saved.to_string()).expect("checkpoint loads");
+    let mut restored = HarnessSession::restore(config, checkpoint, 0).expect("checkpoint restores");
+
+    // Do
+    accepted_value(restored.apply(input(
+        1,
+        tool_succeeded(&tool_action_id, call_id, "file text"),
+    )));
+
+    // Assert
+    assert_direct_stage_left_and_call_kept(&restored, "direct_awaiting_post_hook");
+}

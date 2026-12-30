@@ -1046,14 +1046,14 @@ async def test_config_load_is_bound_to_harness_cwd(
     config_dir = project / ".vibe"
     config_dir.mkdir(parents=True)
     with (config_dir / "config.toml").open("wb") as file:
-        tomli_w.dump({"default_approval_policy": "ask"}, file)
+        tomli_w.dump({"default_agent": "project-agent"}, file)
     trusted_folders_manager.trust_for_session(project)
     monkeypatch.chdir(tmp_path)
 
     harness_files = HarnessFilesManager(sources=("project",), cwd=project)
 
     loaded = await runtime.build_session_orchestrator(harness_files=harness_files)
-    assert loaded.config.default_approval_policy == "ask"
+    assert loaded.config.default_agent == "project-agent"
 
     monkeypatch.setenv("VIBE_DEFAULT_AGENT", "reviewer")
     loaded = await runtime.build_session_orchestrator(harness_files=harness_files)

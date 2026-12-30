@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import threading
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 # GitPython resolves the git executable at import time and raises when it is
 # missing, so it is only imported at runtime by _git_python(). app-server must
@@ -39,6 +39,7 @@ from vibe.utils.platform import (
     git_python_import_environment,
     session_git_executable,
 )
+from vibe.utils.session_environment import current_session_environment
 
 _GIT_USAGE_ERROR_STATUS = 129
 _DEFAULT_REMOTE = "origin"
@@ -50,6 +51,9 @@ _FETCH_TIMEOUT_SECONDS = 10
 # notices. Failing is the right answer for a refresh the caller treats as
 # optional.
 _NON_INTERACTIVE_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+# GitPython runs every command in the C locale, which its output parsing and
+# `_CHECKOUT_PROGRESS` expect; a session's own locale must not replace it.
+_GIT_PYTHON_LOCALE = {"LANGUAGE": "C", "LC_ALL": "C"}
 # A repository's own hooks run on more than checkout: `git fetch` can end
 # with `gc --auto` (pre-auto-gc), and every ref update runs
 # reference-transaction, so worktree add, fetch, and branch deletion in the
@@ -158,14 +162,49 @@ def _git_python(cwd: Path | None = None) -> _GitPython:
     )
 
 
+def _session_git_environment(
+    handle_environment: Mapping[str, str], inline: Mapping[str, str] | None
+) -> dict[str, str] | None:
+    """What a GitPython command of the session running here runs with, or
+    None outside a session, where the process's environment is the session's.
+
+    GitPython starts every command from ``os.environ``, then its C locale, the
+    handle's ``custom_environment`` and the command's own ``env``. The session's
+    variables replace ``os.environ`` in that order; it can only add variables,
+    so one only the server's own launch set (its allow-list, see
+    ``server_env.rs``) still reaches git.
+    """
+    environment = current_session_environment()
+    if environment is None:
+        return None
+    return {
+        **{
+            name: value
+            for name, value in environment.environ().items()
+            if name.upper() not in _GIT_PYTHON_LOCALE
+        },
+        **_GIT_PYTHON_LOCALE,
+        **handle_environment,
+        **(inline or {}),
+    }
+
+
 @lru_cache(maxsize=16)
 def _repo_running(executable: str, git: type[Git], repo: type[Repo]) -> type[Repo]:
     """``Repo`` whose commands run ``executable``: GitPython reads the
     executable off each command's ``Git`` object, falling back to the class.
+
+    Its commands also run with the environment of the session running here.
     """
 
     class _ExecutableGit(git):
         GIT_PYTHON_GIT_EXECUTABLE = executable
+
+        def execute(self, *args: Any, **kwargs: Any) -> Any:
+            env = _session_git_environment(self._environment, kwargs.get("env"))
+            if env is not None:
+                kwargs["env"] = env
+            return super().execute(*args, **kwargs)
 
     class _ExecutableRepo(repo):
         GitCommandWrapperType = _ExecutableGit

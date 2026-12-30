@@ -13,7 +13,13 @@ from pydantic import (
     model_validator,
 )
 
-from ....session_values import EXPERIMENTAL, REQUEST_CONTEXT, EncryptedValue, sealed_variant
+from ....session_values import (
+    EXPERIMENTAL,
+    REQUEST_CONTEXT,
+    EncryptedValue,
+    UnknownValue,
+    sealed_variant,
+)
 from ..models.base import SessionModel
 from ..models.callbacks import CallbackResult, EncryptedCallbackResult, TreeCallback
 from ..models.common import (
@@ -28,11 +34,11 @@ from ..models.common import (
     TurnId,
 )
 from ..models.configuration import (
-    AgentConfig,
+    AgentHarnessState,
     InstructionsContent,
     InstructionsKey,
     KeyedInstructions,
-    PartialAgentConfig,
+    PartialAgentHarnessState,
 )
 from ..models.content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 from ..models.events import EventBatch
@@ -80,6 +86,7 @@ type Procedure = Literal[
     "app_server/session/config/read",
     "app_server/session/config/write",
     "app_server/session/tool/call",
+    "app_server/session/tools/refresh",
     "app_server/session/plugin/info",
     "app_server/session/plugin/reload",
     "app_server/session/plugins/set",
@@ -171,6 +178,7 @@ APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
 APP_SERVER_SESSION_PROTOCOL_PROCEDURES: tuple[Procedure, ...] = (
     *APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES,
     "app_server/session/compact",
+    "app_server/session/tools/refresh",
     "app_server/session/plugin/info",
     "app_server/session/plugin/reload",
     "app_server/session/cancel",
@@ -395,8 +403,22 @@ class InitialTurn(UserMessageInput):
 
 class SessionStartParams(SessionModel):
     idempotency_key: str | None = None
-    agent_config: AgentConfig
-    history: list[HistoryImportEntry] = Field(default_factory=list)
+    agent_config: AgentHarnessState
+    history: list[HistoryImportEntry] = Field(
+        default_factory=list,
+        description=(
+            "Entries that seed the new Session: the model sees them, and they open its history "
+            "as `history:import:<i>`. Each `tool_result` answers one earlier `tool_call` with "
+            "the same `toolCallId`, with no user or system message between them, and a call "
+            "reuses the `toolCallId` of an earlier call only once that call is no longer open. A "
+            "start refused for a bad entry names it as `history[<i>]`. A `tool_call` with no "
+            "`tool_result` is accepted: after its run of consecutive `tool_call` entries, the "
+            "history gets an interrupted `tool_result` with an `error`, "
+            "`history:import:<i>:interrupted`, which the model reads. Entries are indexed in "
+            "that order. Experimental: a minor release may change the interrupted entry's ID "
+            "and its `error`."
+        ),
+    )
     session_inputs: Annotated[dict[str, JsonValue], Field(default_factory=dict)] = Field(
         default_factory=dict,
         description=(
@@ -490,7 +512,7 @@ class SessionForkParams(SessionModel):
         ),
     )
     source_session_id: SessionId = Field(description="The Session to fork.")
-    agent_config: PartialAgentConfig | None = Field(
+    agent_config: PartialAgentHarnessState | None = Field(
         default=None,
         json_schema_extra=EXPERIMENTAL,
         description=(
@@ -923,16 +945,16 @@ class ConfigReadParams(SessionModel):
 
 
 class ConfigReadResponse(SessionModel):
-    config: AgentConfig
+    config: AgentHarnessState
 
 
 class ConfigWriteParams(SessionModel):
     session_id: SessionId
-    config: AgentConfig
+    config: AgentHarnessState
 
 
 class ConfigWriteResponse(SessionModel):
-    config: AgentConfig
+    config: AgentHarnessState
     last_event_id: EventId
 
 
@@ -978,6 +1000,57 @@ class ToolCallResponse(SessionModel):
     structured_content: JsonValue = None
     is_error: bool = False
     error_message: str | None = None
+
+
+class ToolsRefreshParams(SessionModel):
+    """List the tools of some MCP servers, or of the connector catalog, of a running Session
+    again, when the caller knows they changed: a server added a tool, or the user connected a
+    connector. Experimental: a minor release can change it.
+
+    It names at least one MCP server, or the connector catalog. Every other server keeps the
+    tools it has. When the listing gives the tools the Session already has, nothing changes,
+    so the model's cached prompt stays. During a Turn, the new tools reach the model at the
+    Turn's next step. A server the Session does not have fails the request. When other
+    changes of the Session's tools keep landing while it lists, the request fails with
+    `SessionBusyError` and installs nothing: send it again.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    session_id: SessionId
+    # The MCP servers to list again, each by its `id` in the agent configuration's `mcps`, or
+    # by its key there when it sets no `id`.
+    mcps: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    # List the connector catalog again: the connectors the user has, and their tools.
+    connector_catalog: bool = False
+
+    @model_validator(mode="after")
+    def _require_something_to_list(self) -> Self:
+        if not self.mcps and not self.connector_catalog:
+            raise ValueError(
+                "A tools refresh names at least one MCP server, or the connector catalog"
+            )
+        return self
+
+
+class ToolsRefreshResponse(SessionModel):
+    """What a tools refresh did. Experimental.
+
+    `outcome`: `installed` when the Session now has the tools listed; `unchanged` when they
+    were the tools it had, or every listing failed. A server or connector whose listing
+    failed keeps the tools it had.
+    """
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    outcome: Literal["installed", "unchanged"] | UnknownValue
+    # The MCP servers asked for whose listing failed.
+    failed_mcps: list[str] = Field(default_factory=list)
+    # The connector catalog was asked for, and its listing failed or said the connectors'
+    # tools are unavailable.
+    connector_catalog_failed: bool = False
+    # The ids of the connectors the user has that the listing found unavailable.
+    unavailable_connectors: list[str] = Field(default_factory=list)
 
 
 class CallbackResultParams(SessionModel):

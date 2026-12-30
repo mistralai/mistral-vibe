@@ -54,6 +54,7 @@ from mistralai_vibe_local_harness.vibe import (
     UnifiedHarnessSessionBackendHost,
 )
 from mistralai_vibe_local_harness.vibe._storage import SessionLease
+from tests.app_server._context_builder_stub import as_runtime_context_builder
 from tests.app_server._hop_time import FakeHopTime
 from tests.app_server._runtime_hosts import LOCAL_RUNTIME, LocalTestRuntime
 from tests.conftest import build_test_vibe_config
@@ -338,6 +339,7 @@ from vibe.core.config import (
     DEFAULT_ACTIVE_MODEL_CONFIG,
     MCPStdio,
     ModelConfig,
+    ProviderConfig,
     SessionLoggingConfig,
     VibeConfigSchema,
 )
@@ -384,6 +386,7 @@ from vibe.core.trusted_folders import (
     trusted_folders_manager,
 )
 from vibe.core.types import (
+    Backend,
     LLMMessage,
     Role,
     ScheduledLoop,
@@ -400,10 +403,7 @@ if TYPE_CHECKING:
 
     # Imported for typing only: the module pulls in the optional Harness
     # extra, and these tests skip rather than fail when it is absent.
-    from vibe.app_server._unified_harness_backend_adapter import (
-        SessionContextBuilder,
-        UnifiedSessionContext,
-    )
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionContext
 
 _SESSION_CREATED = re.compile(
     r"^Session created: harness=(?P<harness>\w+) session_id=(?P<session_id>\S+)$"
@@ -1619,7 +1619,7 @@ def test_unified_runtime_snapshot_reports_the_configured_default_model(
         ("desktop", "### Surface: Vibe Desktop"),
         ("cli", "### Surface: Vibe CLI"),
         ("acp", "### Surface: unspecified client"),
-        ("programmatic", "### Surface: unspecified client"),
+        ("programmatic", None),
         ("unknown", "### Surface: unspecified client"),
     ],
 )
@@ -1627,15 +1627,15 @@ async def test_unified_system_instructions_follow_the_client_surface(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     entrypoint: AgentEntrypoint,
-    surface_heading: str,
+    surface_heading: str | None,
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: A host adapter whose client initialized with the given
     entrypoint.
     *Do*: Build a session's lifecycle context and derive its system instructions.
     *Assert*: The shared product prompt is followed by the terminal UI's block
-    for the CLI, Desktop's for Desktop, and the neutral one for every other
-    client, and by no other surface's block.
+    for the CLI, Desktop's for Desktop, no wrapper for programmatic runs,
+    and the neutral wrapper for other clients.
     """
     # Prepare
     pytest.importorskip("mistralai_vibe_local_harness.vibe")
@@ -1655,7 +1655,7 @@ async def test_unified_system_instructions_follow_the_client_surface(
     )
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, Mock()),
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         services,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -1673,8 +1673,13 @@ async def test_unified_system_instructions_follow_the_client_surface(
 
     # Assert
     assert instructions.startswith("You are Mistral Vibe, a coding agent")
+    if surface_heading is None:
+        assert "### Surface:" not in instructions
+        assert "## Overridable defaults" in instructions
+        return
     assert instructions.count("Surface: ") == 1
     assert instructions.count(surface_heading) == 1
+    assert "## Non-interactive run" not in instructions
     assert instructions.index("## Overridable defaults") < instructions.index(
         surface_heading
     )
@@ -1735,7 +1740,7 @@ async def test_the_desktop_block_names_only_the_skills_the_session_can_load(
     )
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, Mock()),
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         services,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -2279,6 +2284,10 @@ async def test_unified_runtime_declares_the_vibe_tool_group(
     assert ask.description == AskUserQuestion.get_tool_prompt()
     # It asks for self-contained questions, never "these three" (DSK-2289).
     assert '"these three"' in ask.description
+    assert (
+        "ask again only once the user says they are ready to choose" in ask.description
+    )
+    assert "already makes the choice, act on it" in ask.description
     # Vibe binds no builtin hook: a non-empty binding list defers `commit_turn` for
     # every session that derives from this config, subagents included.
     assert derivation.core_config.capabilities.hook_bindings == []
@@ -8558,8 +8567,10 @@ async def test_smart_approve_classifier_model_follows_the_configured_one(
         "alias": "house-small",
         "input_price": 1.25,
         "output_price": 2.5,
+        "thinking_levels": ["off", "low", "high"],
     })
     config["utility_models"] = {"smart_approve": "house-small"}
+    config["smart_approve_classifier_timeout_seconds"] = 30.0
     config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
 
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
@@ -8570,7 +8581,8 @@ async def test_smart_approve_classifier_model_follows_the_configured_one(
                 cwd=str(tmp_path), agent="smart-approve", max_price=1.0, headless=True
             )
         )
-        adapter_config = context.derive(UnifiedSessionSettings()).adapter_config
+        derivation = context.derive(UnifiedSessionSettings())
+        adapter_config = derivation.adapter_config
     finally:
         await process.close()
 
@@ -8578,6 +8590,12 @@ async def test_smart_approve_classifier_model_follows_the_configured_one(
     assert adapter_config.classifier_pricing is not None
     assert adapter_config.classifier_pricing.input_per_million == 1.25
     assert adapter_config.classifier_pricing.output_per_million == 2.5
+    assert adapter_config.classifier_reasoning is not None
+    assert adapter_config.classifier_reasoning.levels == ("low", "high")
+    assert adapter_config.classifier_reasoning.can_turn_off
+    assert adapter_config.classifier_timeout_s == 30.0
+    assert derivation.smart_approve.route is not None
+    assert derivation.smart_approve.route().timeout_s == 30.0
 
 
 @pytest.mark.asyncio
@@ -9304,6 +9322,76 @@ async def test_unified_runtime_derives_complete_compaction_configuration(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("separate", "expected"),
+    [(True, 4), (False, None)],
+    ids=["separate", "agent-model"],
+)
+async def test_a_separate_compaction_model_keeps_its_own_image_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    separate: bool,
+    expected: int | None,
+) -> None:
+    """*Prepare*: An agent model that takes 100 images and, in one case, a separate
+    compaction model that takes 4.
+    *Do*: Derive the Unified Core configuration.
+    *Assert*: A separate compaction model's requests read its own limit of 4, not
+    the agent model's 100. The agent model compacting with itself states no limit
+    of its own, so its requests read the agent model's limit.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.core.config.layers.overrides import OverridesLayer
+    from vibe.core.config.patch import AddOperationPatch, PatchOp
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    process = HarnessProcess(services=process_services)
+    context = await process.build_unified_session_context(
+        SessionOptions(cwd=str(tmp_path))
+    )
+    patches: list[PatchOp] = [
+        AddOperationPatch(
+            path="/models/devstral-latest/supports_images",
+            value=True,
+            target_layer_name=OverridesLayer.NAME,
+        ),
+        AddOperationPatch(
+            path="/models/devstral-latest/max_images",
+            value=100,
+            target_layer_name=OverridesLayer.NAME,
+        ),
+    ]
+    if separate:
+        patches.append(
+            AddOperationPatch(
+                path="/compaction_model",
+                value={
+                    "name": "compact-model",
+                    "provider": "mistral",
+                    "alias": "compact",
+                    "supports_images": True,
+                    "max_images": 4,
+                },
+                target_layer_name=OverridesLayer.NAME,
+            )
+        )
+    failures = await context.config_orchestrator.apply_patch(patches, reason="test")
+
+    # Do
+    derivation = context.derive(UnifiedSessionSettings())
+
+    # Assert
+    assert failures == []
+    settings = derivation.core_config.settings.context
+    assert settings.model_facts.max_images == 100
+    assert settings.compaction_model_max_images == expected
+
+
+@pytest.mark.asyncio
 async def test_unified_runtime_routes_leave_sampling_to_mistral_large_4(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
@@ -9358,6 +9446,72 @@ async def test_unified_runtime_routes_leave_sampling_to_mistral_large_4(
     assert declared is not None
     assert declared.model.model == "mistral-large-4-0"
     assert declared.model.picks_own_sampling is True
+
+
+@pytest.mark.asyncio
+async def test_unified_runtime_wires_signed_thinking_blocks_on_each_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """*Prepare*: Hosted Claude as the compaction model of a session on another model.
+    *Do*: Derive the local provider configuration, and a subagent route declared
+        on hosted Claude.
+    *Assert*: The compaction and declared routes enable ``signed_thinking_blocks``;
+        the agent route does not.
+    """
+    # Prepare
+    pytest.importorskip("mistralai_vibe_local_harness.vibe")
+    from vibe.app_server._runtime import HarnessProcess
+    from vibe.app_server._unified_harness_backend_adapter import UnifiedSessionSettings
+    from vibe.core.config.layers.overrides import OverridesLayer
+    from vibe.core.config.patch import AddOperationPatch
+
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
+    process = HarnessProcess(services=process_services)
+    try:
+        context = await process.build_unified_session_context(
+            SessionOptions(cwd=str(tmp_path))
+        )
+        failures = await context.config_orchestrator.apply_patch(
+            [
+                AddOperationPatch(
+                    path="/models/claude-sonnet-5-5",
+                    value={
+                        "name": "claude-sonnet-5-5",
+                        "provider": "mistral",
+                        "alias": "claude-sonnet-5-5",
+                    },
+                    target_layer_name=OverridesLayer.NAME,
+                ),
+                AddOperationPatch(
+                    path="/compaction_model",
+                    value={
+                        "name": "claude-sonnet-5-5",
+                        "provider": "mistral",
+                        "alias": "compact",
+                    },
+                    target_layer_name=OverridesLayer.NAME,
+                ),
+            ],
+            reason="test",
+        )
+        agent_tools = context.plugin_provider._agent_tools  # pyright: ignore[reportPrivateUsage]
+        assert agent_tools is not None
+        completion_route = agent_tools().completion_route
+        assert completion_route is not None
+
+        # Do
+        derivation = context.derive(UnifiedSessionSettings())
+        declared = completion_route({"active_model": "claude-sonnet-5-5"})
+    finally:
+        await process.close()
+
+    # Assert
+    assert failures == []
+    assert derivation.adapter_config.active_model.signed_thinking_blocks is False
+    assert derivation.adapter_config.compaction_model.signed_thinking_blocks is True
+    assert declared is not None
+    assert declared.model.model == "claude-sonnet-5-5"
+    assert declared.model.signed_thinking_blocks is True
 
 
 @pytest.mark.asyncio
@@ -16854,7 +17008,7 @@ async def test_unified_harness_enqueues_ephemeral_prompt_with_external_image(
     pasted_images = tmp_path / "vibe-pasted-images"
     pasted_images.mkdir()
     image_path = pasted_images / "pasted.png"
-    image_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+    image_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IEND\xaeB`\x82")
     session_root = tmp_path / "sessions"
     config = build_test_vibe_config(
         session_logging=SessionLoggingConfig(enabled=True, save_dir=str(session_root))
@@ -19558,7 +19712,7 @@ async def _start_with_a_failing_config_layer(
         platform_credential_lenders=process_services.platform_credential_lenders,
         session_backend_host_factory=lambda _: adapt_harness_host(
             vibe_runtime.create_harness_host(),
-            cast("SessionContextBuilder", build),
+            as_runtime_context_builder(build),
             session_hosts=NO_SESSION_HOSTS,
             session_leases=SharedSessionLeases(),
             listed_rows=ListedRows(),
@@ -20431,7 +20585,7 @@ async def test_unified_fork_isolation_does_not_extend_trust_to_the_new_worktree(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -21994,7 +22148,7 @@ async def test_a_clear_ends_the_old_session_before_the_new_one_starts(
     async def build_context(*args: Any, **kwargs: Any) -> Any:
         return replace(await original_build(*args, **kwargs), session_hooks=hooks)
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     assert started.after_response is not None
     started.after_response()
@@ -22077,7 +22231,7 @@ async def test_a_deleted_session_ends_before_its_transcript_is_gone(
             ),
         )
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     assert started.after_response is not None
     started.after_response()
@@ -22140,7 +22294,7 @@ async def test_a_stop_ends_the_session_with_the_reason_it_gives(
             ),
         )
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     assert started.after_response is not None
     started.after_response()
@@ -22193,7 +22347,7 @@ async def test_an_unannounced_session_leaves_no_session_start_notice_waiting(
             host_hooks=host._host_hooks,
         )
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     backend = cast(Any, started.backend)
     backend.start_session_hooks(SessionStartSource.STARTUP)
@@ -22289,7 +22443,7 @@ async def test_a_session_start_first_turn_carries_the_session_start_context(
             platform_credential_lenders=process_services.platform_credential_lenders,
             session_backend_host_factory=lambda _: adapt_harness_host(
                 harness,
-                build_context,
+                as_runtime_context_builder(build_context),
                 session_hosts=NO_SESSION_HOSTS,
                 session_leases=SharedSessionLeases(),
                 listed_rows=ListedRows(),
@@ -22374,7 +22528,7 @@ async def test_a_plugin_session_end_runs_from_the_pinned_copy_while_it_closes(
     async def build_context(*args: Any, **kwargs: Any) -> Any:
         return replace(await original_build(*args, **kwargs), session_hooks=hooks)
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     assert started.after_response is not None
     started.after_response()
@@ -23498,7 +23652,7 @@ async def test_resume_compiles_hooks_against_the_session_cwd(tmp_path: Path) -> 
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -23538,7 +23692,9 @@ async def test_pin_releases_pending_worktree_hold_when_context_rebuild_fails(
     harness.read = AsyncMock(return_value=Mock(started_by_session_id=None))
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, harness),
-        AsyncMock(side_effect=RuntimeError("context failed")),
+        as_runtime_context_builder(
+            AsyncMock(side_effect=RuntimeError("context failed"))
+        ),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -23669,7 +23825,7 @@ async def test_resume_restores_the_stored_worktree_before_building_its_context(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -23892,7 +24048,7 @@ async def test_resume_trust_does_not_leak_to_a_descendant_session_cwd(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -24296,19 +24452,129 @@ async def test_unified_session_keeps_its_project_stamp_and_forks_inherit_it(
 
 
 @pytest.mark.asyncio
-async def test_unified_session_started_without_a_project_stays_unstamped(
+async def test_a_start_outside_every_project_folder_stays_unstamped(
     tmp_path: Path,
 ) -> None:
+    """*Prepare*: A local project on `repo`.
+    *Do*: Start a session in the sibling folder `elsewhere` without a project.
+    *Assert*: The session stays unstamped, for a project made there later to claim.
+    """
     config = build_test_vibe_config(
-        session_logging=SessionLoggingConfig(enabled=True, save_dir=str(tmp_path))
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
     )
+    repo = (tmp_path / "repo").resolve()
+    elsewhere = (tmp_path / "elsewhere").resolve()
+    repo.mkdir()
+    elsewhere.mkdir()
+    LocalProjectStore().create(name="Repo", root_path=repo)
     host = _harness_backend_host(config)
-    started = await host.start(SessionStartParams())
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(elsewhere)))
+    )
     await _persist_with_a_turn(started.backend, "persist me")
     await host.shutdown()
 
-    meta_path = tmp_path / "unified" / started.backend.session_id / "meta.json"
-    assert json.loads(meta_path.read_text(encoding="utf-8"))["project"] is None
+    assert _stored_stamp(tmp_path / "sessions", started.backend.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_start_with_unreadable_local_projects_runs_unstamped(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A local project on `repo`, then a projects file that cannot be read.
+    *Do*: Start a session in `repo` without a project.
+    *Assert*: The start succeeds and leaves the session to a later listing.
+    """
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    LocalProjectStore().create(name="Repo", root_path=repo)
+    LOCAL_PROJECTS_FILE.path.write_text("not = [toml", encoding="utf-8")
+    host = _harness_backend_host(config)
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(repo)))
+    )
+    await _persist_with_a_turn(started.backend, "persist me")
+    await host.shutdown()
+
+    assert _stored_stamp(tmp_path / "sessions", started.backend.session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_project_folder_in_a_symlink_loop_spoils_neither_start_nor_listing(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A stored unstamped session in `loop`, then local projects on
+    `repo` and `loop`, and `loop` turned into a symlink loop.
+    *Do*: Start a session in `repo` without a project, then list.
+    *Assert*: The `repo` session is stamped at start, and the listing answers
+    with the `loop` session left unmatched.
+    """
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    loop = (tmp_path / "loop").resolve()
+    loop.mkdir()
+    in_loop = await _stored_unified_session(config, loop)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    LocalProjectStore().create(name="Loop", root_path=loop)
+    loop.rmdir()
+    loop.symlink_to(tmp_path / "loop-back")
+    (tmp_path / "loop-back").symlink_to(loop)
+    host = _harness_backend_host(config)
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(repo)))
+    )
+    session_id = started.backend.session_id
+    await _persist_with_a_turn(started.backend, "persist me")
+    listed = await host.list(SessionListParams())
+    await host.shutdown()
+
+    expected = {"kind": "local", "id": project.id}
+    assert _stored_stamp(tmp_path / "sessions", session_id) == expected
+    assert _stored_stamp(tmp_path / "sessions", in_loop) is None
+    assert _listed_projects(listed) == {session_id: expected, in_loop: None}
+
+
+@pytest.mark.asyncio
+async def test_a_start_without_a_project_takes_its_folders_project(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A local project on `repo`.
+    *Do*: Start a session in `repo/sub` without a project, as the CLI does.
+    *Assert*: The session is stamped with the project from its start, before any listing.
+    """
+    config = build_test_vibe_config(
+        session_logging=SessionLoggingConfig(
+            enabled=True, save_dir=str(tmp_path / "sessions")
+        )
+    )
+    repo = (tmp_path / "repo").resolve()
+    subfolder = repo / "sub"
+    subfolder.mkdir(parents=True)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    host = _harness_backend_host(config)
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(subfolder)))
+    )
+    session_id = started.backend.session_id
+    await _persist_with_a_turn(started.backend, "persist me")
+    await host.shutdown()
+
+    assert _stored_stamp(tmp_path / "sessions", session_id) == {
+        "kind": "local",
+        "id": project.id,
+    }
 
 
 def _stored_stamp(storage_root: Path, session_id: str) -> object:
@@ -24343,11 +24609,12 @@ async def test_listing_stamps_an_unstamped_session_in_a_local_project_folder(
     subfolder.mkdir(parents=True)
     sibling = (tmp_path / "repo-2").resolve()
     sibling.mkdir()
-    project = LocalProjectStore().create(name="Repo", root_path=repo)
-    other = LocalProjectStore().create(name="Other", root_path=sibling)
+    # Started before their folders had projects, so only a listing stamps them.
     in_folder = await _stored_unified_session(config, repo)
     in_subfolder = await _stored_unified_session(config, subfolder)
     in_sibling = await _stored_unified_session(config, sibling)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    other = LocalProjectStore().create(name="Other", root_path=sibling)
     owner = _harness_backend_host(config)
     started = await owner.start(
         SessionStartParams(
@@ -24395,8 +24662,9 @@ async def test_listing_rebuilds_unusable_metadata_with_its_stamp(
     storage_root = tmp_path / "sessions"
     repo = (tmp_path / "repo").resolve()
     repo.mkdir()
-    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    # Started before its folder had a project, so only a listing stamps it.
     session_id = await _stored_unified_session(config, repo)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
     meta_path = storage_root / "unified" / session_id / "meta.json"
     broken = json.loads(meta_path.read_text(encoding="utf-8"))
     del broken["username"]
@@ -24464,8 +24732,9 @@ async def test_listing_leaves_a_session_another_process_holds_for_a_later_listin
     )
     repo = (tmp_path / "repo").resolve()
     repo.mkdir()
-    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    # Started before its folder had a project, so only a listing stamps it.
     session_id = await _stored_unified_session(config, repo)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
     expected = {"kind": "local", "id": project.id}
 
     host = _harness_backend_host(config)
@@ -24491,8 +24760,9 @@ async def test_a_pin_made_while_a_listing_stamps_the_session_is_kept(
     )
     repo = (tmp_path / "repo").resolve()
     repo.mkdir()
-    project = LocalProjectStore().create(name="Repo", root_path=repo)
+    # Started before its folder had a project, so only a listing stamps it.
     session_id = await _stored_unified_session(config, repo)
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
     # Threading events: the store runs a transform in a worker thread, holding
     # its locks, so the stamp pauses there while the pin waits on them.
     stamping, release = threading.Event(), threading.Event()
@@ -24543,13 +24813,14 @@ async def test_listing_stamps_a_session_open_here_through_its_adapter(
     )
     repo = (tmp_path / "repo").resolve()
     repo.mkdir()
-    project = LocalProjectStore().create(name="Repo", root_path=repo)
     host = _harness_backend_host(config)
     started = await host.start(
         SessionStartParams(agent_config=SessionOptions(cwd=str(repo)))
     )
     session_id = started.backend.session_id
     await _persist_with_a_turn(started.backend, "first")
+    # Created after the start, so only the listing stamps the session.
+    project = LocalProjectStore().create(name="Repo", root_path=repo)
 
     listed = await host.list(SessionListParams())
     await _persist_with_a_turn(started.backend, "second")
@@ -24676,11 +24947,12 @@ async def test_listing_the_projectless_sessions_walks_them_and_refuses_another_o
     )
     repo = (tmp_path / "repo").resolve()
     repo.mkdir()
-    LocalProjectStore().create(name="Repo", root_path=repo)
     outside = [(tmp_path / f"outside-{index}").resolve() for index in range(2)]
     for folder in outside:
         folder.mkdir()
+    # Started before its folder had a project, so only a listing claims it.
     in_project = await _stored_unified_session(config, repo)
+    LocalProjectStore().create(name="Repo", root_path=repo)
     projectless = {await _stored_unified_session(config, folder) for folder in outside}
     account = LocalProjectCloudOwner(
         organization_id="org", workspace_id="ws", user_id="me"
@@ -27312,7 +27584,7 @@ async def test_revoking_an_always_rule_reaches_every_open_session(
     process = runtime_module.HarnessProcess(services=process_services)
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, Mock()),
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         Mock(),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -27418,7 +27690,7 @@ async def test_revoking_a_whole_answer_reaches_every_open_session(
     process = runtime_module.HarnessProcess(services=process_services)
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, Mock()),
-        process.build_unified_session_context,
+        as_runtime_context_builder(process.build_unified_session_context),
         Mock(),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -28418,7 +28690,7 @@ async def test_unified_cold_read_resolves_the_pinned_agent_from_the_read_context
 
     second_host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        counting_session_context,
+        as_runtime_context_builder(counting_session_context),
         build_read_context=_read_context_builder(config, str(tmp_path)),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -30508,6 +30780,17 @@ def test_failed_compaction_error_message_is_bounded() -> None:
     )
 
 
+def test_rewind_conflict_maps_to_protocol_conflict() -> None:
+    pytest.importorskip("mistralai_vibe_local_harness")
+    from mistralai_vibe_local_harness.vibe._errors import HarnessRewindConflictError
+    from vibe.app_server._harness_errors import raise_session_backend_error
+
+    with pytest.raises(SessionBackendError) as raised:
+        raise_session_backend_error(HarnessRewindConflictError())
+
+    assert raised.value.code == ProtocolErrorCode.CONFLICT
+
+
 def test_failed_session_status_message_is_bounded() -> None:
     pytest.importorskip("mistralai_vibe_local_harness")
     from mistralai_vibe_local_harness.session_protocol import (
@@ -30593,7 +30876,7 @@ async def test_a_session_start_hook_reports_its_parts_with_its_line(
             ),
         )
 
-    host._build_context = build_context
+    host._build_context = as_runtime_context_builder(build_context)
     started = await host.start(SessionStartParams())
     backend = cast(Any, started.backend)
     notices: list[tuple[str, str | None, Any]] = []
@@ -30936,7 +31219,7 @@ async def test_read_only_host_operations_build_no_session_context(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        counting_session_context,
+        as_runtime_context_builder(counting_session_context),
         build_read_context=build_read_context,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -31056,7 +31339,7 @@ async def test_listing_reads_the_narrow_context_not_a_session_context(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        counting_session_context,
+        as_runtime_context_builder(counting_session_context),
         build_read_context=build_read_context,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -31138,7 +31421,7 @@ async def test_config_read_answers_from_the_narrow_context_not_a_session_context
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        counting_session_context,
+        as_runtime_context_builder(counting_session_context),
         build_read_context=build_read_context,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -31188,7 +31471,7 @@ async def test_listing_falls_back_to_the_session_context_without_a_narrow_builde
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        counting_session_context,
+        as_runtime_context_builder(counting_session_context),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -31264,7 +31547,7 @@ def _test_session_runtime_builder(
     reply_route: Any = None,
     core_config: Callable[[Any], Any] | None = None,
     tool_modes: Mapping[str, str] | None = None,
-) -> SessionContextBuilder:
+) -> Any:
     orchestrator = FakeConfigOrchestrator(config or build_test_vibe_config())
 
     async def build(
@@ -31421,7 +31704,7 @@ def _test_session_runtime_builder(
             skill_catalog=SharedSkillCatalog(),
         )
 
-    return build
+    return as_runtime_context_builder(build)
 
 
 def _project_scoped_harness_backend_host(
@@ -31468,7 +31751,7 @@ def _project_scoped_harness_backend_host(
 
     return adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        build_session_context,
+        as_runtime_context_builder(build_session_context),
         build_read_context=build_read_context,
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
@@ -37334,7 +37617,7 @@ async def test_resume_replays_a_legacy_connector_journal(
 
     first_host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        build_context,
+        as_runtime_context_builder(build_context),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -37376,7 +37659,7 @@ async def test_resume_replays_a_legacy_connector_journal(
     monkeypatch.setattr(harness, "resume", harness_resume)
     second_host = adapt_harness_host(
         harness,
-        build_deferred_context,
+        as_runtime_context_builder(build_deferred_context),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -37441,7 +37724,7 @@ async def test_a_fresh_start_opens_on_the_cached_connector_catalog(
     )
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        build_context,
+        as_runtime_context_builder(build_context),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -44685,6 +44968,66 @@ async def test_a_failed_connector_load_names_the_connectors_left_unavailable(
 
 
 @pytest.mark.asyncio
+async def test_connectors_without_a_mistral_provider_warn_why_they_did_not_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A session with connectors on whose only provider is a generic
+      one on the Mistral API, over the real catalog service.
+    *Do*: Run the background load, then subscribe.
+    *Assert*: The client is warned that connectors need a provider with the
+      Mistral backend, instead of the load ending in silence.
+    """
+    from mistralai_vibe_local_harness.vibe._connector_models import (
+        empty_connector_snapshot,
+    )
+    from vibe.app_server.protocol import INTEGRATIONS_UNAVAILABLE_WARNING
+
+    # Prepare
+    monkeypatch.setenv("MISTRAL_API_KEY", "key")
+    adapter, _reconfigure, _service = _connector_resolving_adapter(tmp_path)
+    _shared, service = _real_connector_service(tmp_path)
+    adapter._context = replace(
+        adapter._context,
+        config_orchestrator=FakeConfigOrchestrator(
+            build_test_vibe_config(
+                enable_connectors=True,
+                experimental_enable_mistral_mcp_connector=True,
+                providers=[
+                    ProviderConfig(
+                        name="mistral",
+                        api_base="https://api.mistral.ai/v1",
+                        api_key_env_var="MISTRAL_API_KEY",
+                        backend=Backend.GENERIC,
+                    )
+                ],
+            )
+        ),
+        connector_catalog_service=service,
+    )
+    adapter._session.read_connectors = AsyncMock(
+        return_value=empty_connector_snapshot()
+    )
+    notices: list[tuple[str, str | None]] = []
+    cast(Any, adapter)._publish_notice = lambda message, code=None: notices.append((
+        message,
+        code,
+    ))
+
+    # Do
+    await adapter._resolve_connectors_background(service)
+    adapter._flush_integration_warnings()
+
+    # Assert
+    assert notices == [
+        (
+            "Couldn't load your connectors: Connectors need a provider with the "
+            "Mistral backend. Their tools are unavailable in this session.",
+            INTEGRATIONS_UNAVAILABLE_WARNING,
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_an_mcp_refresh_that_changed_nothing_is_not_published(
     tmp_path: Path,
 ) -> None:
@@ -45340,7 +45683,7 @@ async def test_a_fresh_start_installs_the_placeholder_connector_catalog_once(
     harness.connectors_configured = False
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, harness),
-        AsyncMock(return_value=context),
+        as_runtime_context_builder(AsyncMock(return_value=context)),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -45390,7 +45733,7 @@ async def test_a_lifecycle_context_with_a_resolved_catalog_always_reaches_the_ho
     harness.connectors_configured = True
     host = UnifiedHarnessBackendHostAdapter(
         cast(Any, harness),
-        AsyncMock(return_value=context),
+        as_runtime_context_builder(AsyncMock(return_value=context)),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -45724,7 +46067,7 @@ def _registry_sync_host(
 
     return adapter_module.adapt_harness_host(
         pytest.importorskip("mistralai_vibe_local_harness.vibe").create_harness_host(),
-        build_signed_in,
+        as_runtime_context_builder(build_signed_in),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -46762,7 +47105,7 @@ async def test_resume_and_continue_are_built_from_a_fetched_org_config(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -46828,7 +47171,7 @@ async def test_a_worktree_move_does_not_fetch_the_org_config(tmp_path: Path) -> 
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        recording,
+        as_runtime_context_builder(recording),
         session_hosts=NO_SESSION_HOSTS,
         session_leases=SharedSessionLeases(),
         listed_rows=ListedRows(),
@@ -53062,6 +53405,88 @@ async def test_a_goal_continuation_waits_for_a_manual_shell_command_started_mean
         await host.shutdown()
 
 
+async def _dispatch_shell_with_refused_inject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, harness_code: str
+) -> tuple[Any, AsyncMock]:
+    """Run `printf hi` through a backend whose inject the Harness refuses with a
+    ``harness_code`` conflict; also returns the spy on the shell effect record.
+    """
+    host = _harness_backend_host(
+        build_test_vibe_config(
+            session_logging=SessionLoggingConfig(
+                enabled=True, save_dir=str(tmp_path / "sessions")
+            )
+        )
+    )
+    started = await host.start(
+        SessionStartParams(agent_config=SessionOptions(cwd=str(tmp_path)))
+    )
+    backend = cast(Any, started.backend)
+
+    async def refused_inject(_params: ContextInjectParams) -> Any:
+        raise SessionBackendError(
+            ProtocolErrorCode.CONFLICT, "refused", {"harnessCode": harness_code}
+        )
+
+    record = AsyncMock(wraps=backend._session.record_host_effect)
+    monkeypatch.setattr(backend, "inject_context", refused_inject)
+    monkeypatch.setattr(backend._session, "record_host_effect", record)
+    try:
+        dispatched = await backend._dispatch_shell_command({
+            "sessionId": backend.session_id,
+            "command": "printf hi",
+            "action": "run",
+            "operationId": "shell-op",
+        })
+        return dispatched, record
+    finally:
+        monkeypatch.undo()
+        await host.shutdown()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_turn_started_before_the_shell_inject_leaves_the_output_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A turn starts after a `!` command ran and refuses its inject,
+        then ends before the refusal is handled.
+    *Do*: Run the command.
+    *Assert*: It succeeds, reports its output was not added to context, and
+        still records the command so it survives a resume.
+    """
+    # Do
+    dispatched, record = await _dispatch_shell_with_refused_inject(
+        tmp_path, monkeypatch, harness_code="turn_conflict"
+    )
+
+    # Assert
+    assert dispatched.response.context_injected is False
+    [recorded] = [call.args[0] for call in record.await_args_list]
+    assert recorded.id == "shell-op"
+    assert CompletedEffectState.model_validate(recorded.state).output_text == "hi"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_shell_inject_conflict_other_than_a_turn_fails_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A `!` command whose inject conflicts for a reason other than
+        a turn.
+    *Do*: Run the command.
+    *Assert*: The conflict reaches the caller instead of a left-out success.
+    """
+    # Do
+    with pytest.raises(SessionBackendError) as error:
+        await _dispatch_shell_with_refused_inject(
+            tmp_path, monkeypatch, harness_code="session_busy"
+        )
+
+    # Assert
+    assert error.value.code is ProtocolErrorCode.CONFLICT
+
+
 @pytest.mark.asyncio
 async def test_a_goal_continuation_waits_for_a_paused_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -56303,7 +56728,7 @@ def _host_seeing_options(
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        seeing,
+        as_runtime_context_builder(seeing),
         worktree_housekeeping=_DEFAULT_WORKTREE_HOUSEKEEPING,
         session_hosts=session_hosts,
         session_leases=SharedSessionLeases(),
@@ -57415,7 +57840,7 @@ async def test_storage_root_for_resume_options_is_the_store_the_resume_opens_fro
 
     host = adapt_harness_host(
         vibe_runtime.create_harness_host(),
-        build_session_context,
+        as_runtime_context_builder(build_session_context),
         build_read_context=_read_context_builder(read_config, str(read_store)),
         build_resume_bootstrap=build_resume_bootstrap,
         session_leases=SharedSessionLeases(),

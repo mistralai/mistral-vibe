@@ -64,7 +64,7 @@ _PROVIDER = ProviderConfig(
     extra_headers={"x-tenant": "acme"},
 )
 _MODEL = ModelConfig(name="small-model", provider="mistral", alias="small")
-_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16 + b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 @pytest.fixture(autouse=True)

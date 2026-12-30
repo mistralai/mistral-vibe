@@ -144,9 +144,31 @@ async def run_to_the_end(
                 await task
 
 
+_PROPAGATED_BASE_EXCEPTIONS = (asyncio.CancelledError, KeyboardInterrupt, SystemExit)
+
+
+def _unwrap_single(group: BaseExceptionGroup[BaseException]) -> BaseException:
+    current: BaseException = group
+    while isinstance(current, BaseExceptionGroup) and len(current.exceptions) == 1:
+        current = current.exceptions[0]
+    return current
+
+
 async def log_failure(work: Awaitable[object], what: str) -> None:
-    """Await ``work``; log its failure as ``what`` instead of raising it."""
+    """Await ``work``; log its failure as ``what`` instead of raising it.
+
+    Catches ``Exception`` and ``BaseExceptionGroup`` (from shutdown paths), so
+    cleanup failures never mask the caller's original error while
+    ``asyncio.CancelledError``, ``KeyboardInterrupt``, and ``SystemExit`` still
+    propagate.
+    """
     try:
         await work
     except Exception:
         logger.warning("Could not %s", what, exc_info=True)
+    except BaseExceptionGroup as exc:
+        fatal, rest = exc.split(_PROPAGATED_BASE_EXCEPTIONS)
+        if rest is not None:
+            logger.warning("Could not %s", what, exc_info=rest)
+        if fatal is not None:
+            raise _unwrap_single(fatal)

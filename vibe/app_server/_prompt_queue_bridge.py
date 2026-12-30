@@ -154,7 +154,7 @@ class QueueBridge:
     async def settle_before_queued_turn(self, item: QueuedItem) -> None:
         await self.adapter.settle_before_queued_turn(item.id)
 
-    async def wait_until_clients_saw_turn_end(self) -> None:
+    async def flush_client_events(self) -> None:
         await self.adapter.flush_client_events()
 
     async def running_turn_entries(self) -> list[PublicHistoryEntry]:

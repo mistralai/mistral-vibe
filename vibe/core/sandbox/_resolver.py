@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePath, PureWindowsPath
+import unicodedata
 
 from vibe.core.config.models import (
     SandboxConfig,
     SandboxFilesystemAccess,
     is_sandbox_pattern,
 )
+from vibe.core.git.worktree import read_git_path
 from vibe.core.sandbox._policy import (
     SandboxContext,
     SandboxFilesystemPolicy,
@@ -15,18 +17,35 @@ from vibe.core.sandbox._policy import (
     SandboxPathRule,
     SandboxPolicy,
 )
-from vibe.utils.io import read_safe
+from vibe.utils.platform import get_platform_id
 
-_PROTECTED_DIRS = (".git", ".vibe", ".agents")
+PROTECTED_METADATA_PATH_NAMES = (".git", ".vibe", ".agents")
 _POSIX_WRITABLE = ("/tmp", "/dev")
-_NARROWNESS = (
-    SandboxFilesystemAccess.BLOCKED,
-    SandboxFilesystemAccess.READ,
-    SandboxFilesystemAccess.READ_WRITE,
-)
 
 type _Paths = dict[PurePath, SandboxFilesystemAccess]
-type _Protected = dict[PurePath, PurePath]
+
+
+def exclusion_key[P: PurePath](path: P) -> P:
+    # Fold only exclusions: a differently cased path must never gain a grant.
+    if get_platform_id() != "darwin" or isinstance(path, PureWindowsPath):
+        return path
+    return type(path)(unicodedata.normalize("NFD", str(path)).casefold())
+
+
+def validate_project_grants(
+    projects: Iterable[PurePath], grants: Collection[PurePath]
+) -> None:
+    if get_platform_id() != "darwin":
+        return
+    for project in projects:
+        for grant in grants:
+            parent, child = sorted((project, grant), key=lambda path: len(path.parts))
+            if not child.is_relative_to(parent) and exclusion_key(child).is_relative_to(
+                exclusion_key(parent)
+            ):
+                raise ValueError(
+                    f"Inconsistent project and write grant spelling: {project}, {grant}"
+                )
 
 
 def resolve_sandbox_policy(
@@ -44,6 +63,7 @@ def resolve_sandbox_policy(
     ]
     default = config.filesystem.default
     protected = _protected_paths(context, stack, default)
+    protected_keys = {exclusion_key(path) for path in protected}
     candidates = sorted(
         {path for paths in (*stack, protected) for path in paths},
         key=lambda path: (len(path.parts), str(path)),
@@ -55,7 +75,7 @@ def resolve_sandbox_policy(
             default=default,
             paths=tuple(
                 SandboxPathRule(
-                    path=str(path), access=_access(path, stack, protected, default)
+                    path=str(path), access=_access(path, stack, protected_keys, default)
                 )
                 for path in candidates
             ),
@@ -81,52 +101,46 @@ def _writable_paths(context: SandboxContext) -> _Paths:
 
 def _protected_paths(
     context: SandboxContext, stack: Sequence[_Paths], default: SandboxFilesystemAccess
-) -> _Protected:
-    # Each protected path maps to the folder a rule must be on or inside to reopen it.
-    # Emitted even when missing, so a backend can block creating them.
-    writable_roots = [
+) -> set[PurePath]:
+    writable_roots = {
         path
         for paths in stack
         for path, access in paths.items()
         if access is SandboxFilesystemAccess.READ_WRITE
-    ]
+    }
+    validate_project_grants(
+        tuple(_canonical(root) for root in context.project_roots), writable_roots
+    )
     if default is SandboxFilesystemAccess.READ_WRITE:
-        writable_roots.extend(
+        writable_roots.update(
             type(path)(path.anchor) for path in (context.home, *context.project_roots)
         )
-    linked = [pair for root in context.project_roots if (pair := _linked_git_dir(root))]
-    git_dirs = {git_dir: common_dir or git_dir for git_dir, common_dir in linked}
-    own = [
-        *(
-            _canonical(root / name)
-            for root in writable_roots
-            for name in _PROTECTED_DIRS
-        ),
-        *git_dirs.values(),
-        _canonical(context.vibe_home),
-    ]
-    return {**git_dirs, **{path: path for path in own}}
+    protected = {_canonical(context.vibe_home)}
+    for root in writable_roots:
+        protected.update(
+            _canonical(root / name) for name in PROTECTED_METADATA_PATH_NAMES
+        )
+        if isinstance(root, Path):
+            protected.update(_git_dirs(root))
+    return protected
 
 
-def _linked_git_dir(root: PurePath) -> tuple[PurePath, PurePath | None] | None:
-    dot_git = root / ".git"
-    if not isinstance(dot_git, Path) or not dot_git.is_file():
-        return None
+def _git_dirs(root: Path) -> Iterator[Path]:
+    git_dir = root / ".git"
     try:
-        pointer = read_safe(dot_git).text.strip()
-    except OSError:
-        return None
-    if not pointer.startswith("gitdir:"):
-        return None
-    git_dir = _canonical(root / pointer.removeprefix("gitdir:").strip())
-    common_dir_file = Path(git_dir, "commondir")
-    if not common_dir_file.is_file():
-        return git_dir, None
-    try:
-        common_dir = read_safe(common_dir_file).text.strip()
-    except OSError:
-        return git_dir, None
-    return git_dir, _canonical(git_dir / common_dir)
+        if git_dir.is_file():
+            pointer = read_git_path(git_dir.resolve(), gitfile=True)
+            if pointer is None:
+                return
+            git_dir = (root / pointer).resolve()
+            yield git_dir
+        common = git_dir / "commondir"
+        if common.is_file():
+            pointer = read_git_path(common.resolve(), gitfile=False)
+            if pointer is not None:
+                yield (git_dir / pointer).resolve()
+    except (OSError, RuntimeError):
+        return
 
 
 def _layer_paths(
@@ -142,49 +156,32 @@ def _layer_paths(
 def _access(
     path: PurePath,
     stack: Sequence[_Paths],
-    protected: _Protected,
+    protected: set[PurePath],
     default: SandboxFilesystemAccess,
 ) -> SandboxFilesystemAccess:
-    winner = _winner(path, stack)
-    access = default if winner is None else winner[1]
-    if (guard := _deepest_covering(path, protected)) is None:
-        return access
-    # A broader read-write rule only reaches "read" here; a rule on it reopens it.
-    visible = _winner(path, [_reopening(paths, guard, protected) for paths in stack])
-    if visible is not None and _reopens(visible[0], guard, protected):
-        return visible[1]
-    return _narrowest(access, SandboxFilesystemAccess.READ)
-
-
-def _winner(
-    path: PurePath, stack: Sequence[_Paths]
-) -> tuple[PurePath, SandboxFilesystemAccess] | None:
-    return next(
-        (
-            (parent, paths[parent])
-            for paths in reversed(stack)
-            if (parent := _deepest_covering(path, paths)) is not None
-        ),
+    parents = (path, *path.parents)
+    guard = next(
+        (parent for parent in reversed(parents) if exclusion_key(parent) in protected),
         None,
     )
-
-
-def _reopening(paths: _Paths, guard: PurePath, protected: _Protected) -> _Paths:
-    return {
-        path: access
-        for path, access in paths.items()
-        if access is not SandboxFilesystemAccess.READ_WRITE
-        or _reopens(path, guard, protected)
-    }
-
-
-def _reopens(rule: PurePath, guard: PurePath, protected: _Protected) -> bool:
-    # A rule on a git common dir also reopens its worktree git dirs.
-    return rule.is_relative_to(guard) or rule.is_relative_to(protected[guard])
-
-
-def _narrowest(*levels: SandboxFilesystemAccess) -> SandboxFilesystemAccess:
-    return min(levels, key=_NARROWNESS.index)
+    access = default
+    for paths in reversed(stack):
+        if (parent := next((p for p in parents if p in paths), None)) is not None:
+            access = paths[parent]
+            break
+    if guard is None or access is not SandboxFilesystemAccess.READ_WRITE:
+        return access
+    # A write rule must not erase an explicit block inside metadata.
+    for paths in reversed(stack):
+        for parent in parents:
+            if (
+                parent in paths
+                and paths[parent] is not SandboxFilesystemAccess.READ_WRITE
+            ):
+                return paths[parent]
+            if parent == guard:
+                break
+    return SandboxFilesystemAccess.READ
 
 
 def _rule_path(rule: str, context: SandboxContext) -> PurePath:
@@ -192,13 +189,6 @@ def _rule_path(rule: str, context: SandboxContext) -> PurePath:
     if parts and parts[0] == "~":
         return _canonical(context.home.joinpath(*parts[1:]))
     return _canonical(context.working_directory / rule)
-
-
-def _deepest_covering(
-    path: PurePath, candidates: Iterable[PurePath]
-) -> PurePath | None:
-    parents = [parent for parent in candidates if path.is_relative_to(parent)]
-    return max(parents, key=lambda parent: len(parent.parts)) if parents else None
 
 
 def _canonical(path: PurePath) -> PurePath:

@@ -18,6 +18,7 @@ const BADGE_MIN: u16 = 64;
 
 pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let editing = app.config_screen.edit.is_some();
+    app.config_screen.list_rows = usize::from(area.height);
     register_region(app, area, MouseTarget::Config);
     let fields: Vec<ConfigField> = config::filtered(app).into_iter().cloned().collect();
     let bg = theme::background();

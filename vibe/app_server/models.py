@@ -1578,6 +1578,7 @@ def turn_stop(turn: PublicTurn | None) -> TurnStop | None:
 class PublicBackgroundProcess(ProtocolModel):
     process_id: str
     command: str
+    description: str | None = None
     # Mirrors the independently versioned Harness PublicBackgroundProcess status.
     status: Literal["running", "completed", "failed", "stopped", "orphaned"]
     exit_code: int | None = None
@@ -1661,6 +1662,7 @@ class ScheduledLoop(ProtocolModel):
     interval_seconds: int | None = None
     cron: str | None = Field(default=None, exclude_if=lambda value: value is None)
     next_fire_at: float
+    paused: bool = False
 
 
 class GoalStatus(StrEnum):

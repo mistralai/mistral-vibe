@@ -219,7 +219,7 @@ pub fn confirmed(
 
 /// Other command events leave the loader to the clear; it goes once the clear settles.
 fn end_loader(app: &mut App) {
-    if app.session.shell_operation_id.is_none() {
+    if app.session.shell_operations.is_empty() {
         app.view.command_loading = false;
     }
 }

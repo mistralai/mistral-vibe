@@ -39,7 +39,11 @@ from mistralai_vibe_local_harness.vibe import (
     build_classification_request,
     classify_tool_call,
 )
-from mistralai_vibe_local_harness.vibe.completion_profile import ReasoningSupport
+from mistralai_vibe_local_harness.vibe.completion_profile import (
+    ReasoningSupport,
+    WireFormat,
+    request_reasoning,
+)
 from tests.stubs.fake_utility_completion import (
     FakeUtilityCompletion,
     UtilityCompletionRequest,
@@ -48,10 +52,12 @@ from vibe.app_server.smart_approve import ClassifierRoute, ModelClassifier
 from vibe.app_server.smart_approve._request import (
     ClassificationRequest,
     ClassificationVerdict,
+    classifier_user_message,
     parse_classification,
 )
 from vibe.core.config import ModelConfig, ProviderConfig
 from vibe.core.llm.completion import CompletionTransport
+from vibe.core.llm.reasoning import written_reasoning_levels
 from vibe.core.types import Backend
 from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
@@ -65,12 +71,26 @@ _PROVIDER = ProviderConfig(
 _CLASSIFIER = ModelConfig(name="mistral-small-latest", provider="mistral", alias="s")
 # Neither runtime knows its reasoning levels.
 _UNKNOWN = ModelConfig(name="acme-classifier-1", provider="mistral", alias="acme")
+# Unknown to both runtimes, but its config lists its levels.
+_DESCRIBED = ModelConfig(
+    name="acme-classifier-1",
+    provider="mistral",
+    alias="acme",
+    thinking_levels=["off", "low", "medium", "high"],
+)
+# Known to both runtimes, with a row that states no reasoning levels.
+_ROW_WITHOUT_LEVELS = ModelConfig(
+    name="ministral-8b-2512",
+    provider="mistral",
+    alias="ministral",
+    thinking_levels=["off", "low", "high"],
+)
 # Levels someone narrowed: the classifier still uses the model's known ones.
 _NARROWED = ModelConfig(
-    name="mistral-small-latest",
+    name="magistral-medium-latest",
     provider="mistral",
-    alias="s",
-    thinking_levels=["off", "high"],
+    alias="mm",
+    thinking_levels=["low", "high"],
 )
 _SESSION = ModelConfig(
     name="mistral-medium-latest",
@@ -105,6 +125,7 @@ _CASES = [
         pytest.param(_CLASSIFIER, None, id="known-model"),
         pytest.param(_CLASSIFIER, 4096, id="session-reply-cap"),
         pytest.param(_UNKNOWN, None, id="unknown-model"),
+        pytest.param(_DESCRIBED, None, id="unknown-model-with-levels"),
         pytest.param(_NARROWED, None, id="narrowed-levels"),
     ],
 )
@@ -141,6 +162,7 @@ def test_the_request_matches_the_local_runtime_classifier(
             roots,
             classify_model=classifier.name,
             max_tokens=max_tokens,
+            classifier_reasoning=written_reasoning_levels(classifier),
         )
     )
     route = _route(model=classifier, max_tokens=max_tokens)
@@ -262,6 +284,121 @@ def test_on_the_session_model_the_request_matches_the_local_runtime_classifier(
     assert _messages(after) == _messages(before)
     assert _route_facts(after) == _route_facts(before)
     assert after.route.reasoning == reasoning
+
+
+@pytest.mark.parametrize(
+    ("classifier", "expected"),
+    [
+        pytest.param(_DESCRIBED, "off", id="levels-listed"),
+        pytest.param(_UNKNOWN, None, id="no-levels-listed"),
+        pytest.param(
+            _UNKNOWN.model_copy(update={"thinking_levels": ["off"]}),
+            None,
+            id="only-off-listed",
+        ),
+        pytest.param(_NARROWED, "off", id="known-row-wins"),
+        pytest.param(_ROW_WITHOUT_LEVELS, "off", id="known-row-without-levels"),
+    ],
+)
+def test_the_classifier_reads_listed_levels_only_for_a_model_it_does_not_know(
+    monkeypatch: pytest.MonkeyPatch, classifier: ModelConfig, expected: str | None
+) -> None:
+    """*Prepare*: A classifier model neither runtime knows, with or without the
+        levels its config lists, and a known model whose listed levels lack off.
+    *Do*: Classify through the local runtime, then through the app server.
+    *Assert*: For an unknown model, both send reasoning off when the config
+        lists off and a level besides it, and leave the field out when it lists
+        nothing or off alone; a known row keeps its own levels, and one that
+        states none takes the listed ones.
+    """
+    # Prepare
+    completion = FakeUtilityCompletion(_SAFE, _SAFE).install(monkeypatch)
+
+    # Do
+    asyncio.run(
+        _local_classify(
+            "file_system.bash",
+            {"command": "ls"},
+            "list",
+            (),
+            (),
+            classify_model=classifier.name,
+            max_tokens=None,
+            classifier_reasoning=written_reasoning_levels(classifier),
+        )
+    )
+    route = _route(model=classifier)
+    asyncio.run(ModelClassifier(lambda: route, _Reports()).classify(_request()))
+
+    # Assert
+    sent = [
+        request_reasoning(
+            WireFormat.MISTRAL,
+            request.route.thinking,
+            request.route.reasoning,
+            request.route.request_thinking,
+        )
+        for request in completion.requests
+    ]
+    assert sent == [expected, expected]
+
+
+def test_the_timeout_comes_from_the_route_and_the_local_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A provider that never answers, and a budget of 0.05 s set on
+        the app server's route and on the local runtime's config.
+    *Do*: Classify through both.
+    *Assert*: Both give up after that budget and name it.
+    """
+    # Prepare
+    from mistralai_vibe_local_harness.vibe import _utility_completion
+
+    async def hang(*_args: object, **_kwargs: object) -> object:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(_utility_completion, "_completion_for_backend", lambda _b: hang)
+    route = replace(_route(), timeout_s=0.05)
+
+    # Do
+    local = asyncio.run(
+        _local_classify(
+            "file_system.bash",
+            {"command": "ls"},
+            "list",
+            (),
+            (),
+            classify_model=_CLASSIFIER.name,
+            max_tokens=None,
+            classifier_timeout_s=0.05,
+        )
+    )
+    ours = asyncio.run(ModelClassifier(lambda: route, _Reports()).classify(_request()))
+
+    # Assert
+    assert local.verdict == ours.verdict == ClassificationVerdict.ERROR
+    assert local.error == ours.error == "ClassifierTimeout: no answer within 0.05s"
+
+
+def test_the_first_output_wait_never_ends_a_call_before_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A route whose transport waits 5 s for the first output, and a
+        classifier budget of 30 s.
+    *Do*: Classify.
+    *Assert*: The request waits as long as the budget for its first output.
+    """
+    # Prepare
+    completion = FakeUtilityCompletion(_SAFE).install(monkeypatch)
+    route = replace(_route(), timeout_s=30.0)
+
+    # Do
+    asyncio.run(ModelClassifier(lambda: route, _Reports()).classify(_request()))
+
+    # Assert
+    [request] = completion.requests
+    assert request.config.timeout_s == 30.0
 
 
 def test_on_the_session_model_the_classifier_samples_as_the_session() -> None:
@@ -627,6 +764,29 @@ def test_an_unparsable_answer_is_an_error_verdict(
     assert result.verdict == ClassificationVerdict.ERROR
 
 
+def test_classifier_user_message_renders_resolved_path(tmp_path: Path) -> None:
+    repo, outside = tmp_path / "repo", tmp_path / "outside" / "job.plist"
+    base = replace(
+        _request(),
+        tool_name="write_file",
+        args={"path": str(repo / "link")},
+        writable_roots=(str(repo),),
+        project_roots=(str(repo),),
+    )
+
+    def render(resolved_path: str | None) -> str:
+        return classifier_user_message(replace(base, resolved_path=resolved_path))
+
+    assert "Resolved target path:" not in render(None)
+    assert render(str(outside)).splitlines()[:3] == [
+        "Tool: write_file",
+        'Arguments: {"path": "<workspace>/link"}',
+        f"Resolved target path: {json.dumps(str(outside))}",
+    ]
+    assert 'Resolved target path: "<workspace>/app.py"' in render(str(repo / "app.py"))
+    assert f"- {repo}" in render(str(tmp_path / "<workspace>" / "secret.txt"))
+
+
 def test_a_timeout_names_the_provider_retries_it_cut_short(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -648,10 +808,9 @@ def test_a_timeout_names_the_provider_retries_it_cut_short(
 
     monkeypatch.setattr(_utility_completion, "_completion_for_backend", lambda _b: hang)
 
+    route = replace(_route(), timeout_s=0.05)
     result = asyncio.run(
-        ModelClassifier(lambda: _route(), _Reports(), timeout_s=0.05).classify(
-            _request()
-        )
+        ModelClassifier(lambda: route, _Reports()).classify(_request())
     )
 
     assert result.verdict == ClassificationVerdict.ERROR
@@ -670,7 +829,9 @@ async def _local_classify(
     classify_model: str,
     max_tokens: int | None,
     session_reasoning: ReasoningSupport | None = None,
+    classifier_reasoning: ReasoningSupport | None = None,
     delegated: bool = False,
+    classifier_timeout_s: float = 10.0,
 ):
 
     group, _, name = tool.partition(".")
@@ -706,7 +867,10 @@ async def _local_classify(
                 top_p=0.9,
                 reasoning=session_reasoning,
             ),
+            classifier_model=classify_model,
             classifier_pricing=_PRICING,
+            classifier_reasoning=classifier_reasoning,
+            classifier_timeout_s=classifier_timeout_s,
             max_tokens=max_tokens,
             completion_metadata=lambda purpose, _i: {"call_type": "smart_approve"},
         ),

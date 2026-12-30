@@ -136,7 +136,7 @@ pub(super) fn standalone_estimate(messages: &[StoredMessage]) -> Result<u64, Cor
 /// One line per item, in full: the renderer the reduced view uses.
 fn render_transcript<'a>(messages: impl Iterator<Item = &'a StoredMessage>) -> String {
     messages
-        .flat_map(|stored| message_items(&stored.message))
+        .flat_map(message_items)
         .map(|item| render(&item, Detail::Full))
         .collect::<Vec<_>>()
         .join("\n")
@@ -163,7 +163,9 @@ mod tests {
 
     fn text(message: &StoredMessage) -> String {
         match &message.message {
-            Message::System { content } | Message::User { content, .. } => render_blocks(content),
+            Message::System { content, .. } | Message::User { content, .. } => {
+                render_blocks(content)
+            }
             _ => panic!("standalone request contains only system and user messages"),
         }
     }
@@ -176,16 +178,20 @@ mod tests {
                     StoredMessage::visible(Message::user_text("Fix the parser")),
                     StoredMessage::visible(Message::assistant(vec![
                         AssistantPart::Semantic(AssistantSemanticPart::Reasoning {
+                            unknown: Default::default(),
                             content: vec![ReasoningContent::Text {
+                                unknown: Default::default(),
                                 text: "secret chain of thought".to_string(),
                             }],
                             meta: None,
                         }),
                         AssistantPart::Content(ContentBlock::text("Reading the file.")),
                         AssistantPart::Semantic(AssistantSemanticPart::ToolCall {
+                            unknown: Default::default(),
                             id: "call-1".to_string(),
                             name: "read_file".to_string(),
                             arguments: ToolArguments::Json {
+                                unknown: Default::default(),
                                 raw: r#"{"path":"src/parser.rs"}"#.to_string(),
                                 value: serde_json::json!({"path": "src/parser.rs"}),
                             },
@@ -265,5 +271,37 @@ mod tests {
             standalone_messages(&projection(history, ""), Some(empty), None).expect("request");
 
         assert_eq!(messages, None);
+    }
+
+    #[test]
+    fn renders_trust_boundary_labels_for_user_context_and_runtime_notification() {
+        let messages = standalone_messages(
+            &projection(
+                vec![
+                    StoredMessage::visible(Message::user_text("Fix the parser")),
+                    StoredMessage::injected(Message::context(vec![ContentBlock::text(
+                        "CI failed on main",
+                    )])),
+                    StoredMessage::injected(Message::user_text(
+                        "Runtime notification:\n{\"id\":\"n-1\"}",
+                    )),
+                ],
+                "",
+            ),
+            None,
+            None,
+        )
+        .expect("standalone request")
+        .expect("an unbounded request fits");
+
+        let user = text(&messages[1]);
+        assert!(
+            user.contains(
+                "UserMessage: Fix the parser\n\
+                 ContextMessage: CI failed on main\n\
+                 RuntimeNotification: Runtime notification:\n{\"id\":\"n-1\"}"
+            ),
+            "unexpected transcript:\n{user}"
+        );
     }
 }

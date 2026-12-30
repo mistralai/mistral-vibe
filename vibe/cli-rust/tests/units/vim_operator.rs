@@ -59,6 +59,26 @@ fn a_line_operator_up_never_leaves_the_caret_inside_a_mention() {
 }
 
 #[test]
+fn ge_and_g_underscore_after_an_operator_take_a_mention_whole() {
+    // `ge` from `cd` lands inside the mention `@a.txt`: `dge` and `yge` take all of it.
+    let mention = |keys: &str| {
+        let mut a = app(Mode::Normal, "ab @a.txt cd", 10);
+        a.chat_input.add_mention(3, 9);
+        type_keys(&mut a, keys)
+    };
+    assert_eq!(mention("dge"), ("ab d".to_owned(), 3));
+    assert_eq!(mention("ygeP"), ("ab @a.txt c@a.txt cd".to_owned(), 10));
+    let mut a = app(Mode::Normal, "ab @a.txt", 3);
+    a.chat_input.add_mention(3, 9);
+    assert_eq!(type_keys(&mut a, "dg_"), ("ab ".to_owned(), 2));
+    // Widened to the line start, a `dge` over lines that ends on the last character takes whole lines.
+    let mut a = app(Mode::Normal, "@a.txt\nb", 7);
+    a.chat_input.add_mention(0, 6);
+    assert_eq!(type_keys(&mut a, "dge"), (String::new(), 0));
+    assert!(a.chat_input.kill_linewise);
+}
+
+#[test]
 fn dollar_keeps_the_caret_on_line_ends_across_lines() {
     let mut a = app(Mode::Normal, "abcdef\nxy\nlonger line", 0);
     a.view.input_area.width = 40;

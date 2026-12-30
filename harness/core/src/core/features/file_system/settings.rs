@@ -104,8 +104,8 @@ impl BashSettings {
     }
 }
 
-/// Whether the bash input offers the model an optional `description`, a short
-/// line a Host may show the user in place of the command. It is presentation
+/// Whether the bash and `process.start` inputs offer the model an optional
+/// `description`, a short line a Host may show the user in place of the command. It is presentation
 /// only: the Runtime never runs it, and a call without it runs as before.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]

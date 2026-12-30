@@ -53,6 +53,7 @@ fn a_schedule_reads_as_an_interval_or_common_cron_words() {
             interval_seconds: interval,
             cron: cron.map(str::to_owned),
             next_fire_at: 0.0,
+            paused: false,
         })
     };
     assert_eq!(read(Some(1200), None), "every 20m");
@@ -129,12 +130,32 @@ fn a_due_loop_does_not_stop_later_rows_from_updating() {
         interval_seconds: Some(600),
         cron: None,
         next_fire_at,
+        paused: false,
     };
     let now = 1_000.0;
     let loops = [at("due", now - 5.0), at("later", now + 290.0)];
     assert_eq!(schedule::next_redraw(&loops, now), 50.0);
     assert_eq!(schedule::next_redraw(&loops[..1], now), f64::INFINITY);
     assert_eq!(schedule::next_redraw(&[], now), f64::INFINITY);
+}
+
+#[test]
+fn a_paused_loop_schedules_no_redraw() {
+    let now = 1_000.0;
+    let at = |id: &str, paused: bool| ScheduledLoop {
+        id: id.into(),
+        prompt: "p".into(),
+        interval_seconds: Some(600),
+        cron: None,
+        next_fire_at: now + 290.0,
+        paused,
+    };
+    let held = at("held", true);
+    assert_eq!(
+        schedule::next_redraw(std::slice::from_ref(&held), now),
+        f64::INFINITY
+    );
+    assert_eq!(schedule::next_redraw(&[held, at("live", false)], now), 50.0);
 }
 
 #[test]
@@ -152,6 +173,23 @@ fn the_rail_chip_shows_the_soonest_loop_idle_or_busy_and_never_its_title() {
     });
     let busy = screen(&mut app, 120);
     assert!(busy.contains("◷ loop in 5m"), "{busy}");
+}
+
+#[test]
+fn the_rail_chip_reads_paused_only_when_every_loop_is_paused() {
+    let paused = json!({
+        "id": "held", "prompt": "Nightly report\nSummarize the day.",
+        "intervalSeconds": 1200, "nextFireAt": 32_472_144_000.0, "paused": true,
+    });
+    let mut app = with_loops(json!([
+        paused.clone(),
+        scheduled("soon", "PR watch #42\nCheck the PR's CI.", 290.0),
+    ]));
+    let mixed = screen(&mut app, 120);
+    assert!(mixed.contains("◷ loop in 5m"), "{mixed}");
+    let mut app = with_loops(json!([paused]));
+    let held = screen(&mut app, 120);
+    assert!(held.contains("◷ loop paused"), "{held}");
 }
 
 #[test]

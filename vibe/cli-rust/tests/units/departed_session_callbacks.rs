@@ -187,11 +187,20 @@ fn a_rejected_answer_of_the_departed_session_is_not_reopened() {
     )
     .unwrap();
 
+    // The answer was in flight when the switch departed its session.
+    let sent = vibe_rs::app::AnswerInFlight {
+        answer: 1,
+        address: address.clone(),
+        first_asked: vibe_rs::app::Asked::default(),
+    };
+    let key = ("left".to_owned(), "q1".to_owned());
+    app.question_app.answering.insert(key.clone(), sent);
     question_app::apply_event(
         &mut app,
         question_app::Event {
             reply: Err("backend gone".into()),
             retry: Some((address, request)),
+            answered: Some((key, 1)),
         },
     );
 

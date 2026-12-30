@@ -957,8 +957,10 @@ class _RecordingHost(HostRequestHandler):
         supported_plugin_parts: Any = frozenset(),
         on_auth_mechanism_selected: Any = None,
         desktop_credentials: bool = False,
+        auth_context: Any = None,
     ) -> DispatchResult:
         del supported_plugin_parts, on_auth_mechanism_selected, desktop_credentials
+        del auth_context
         self.dispatched.append((method, session_id, client_info))
         return DispatchResult(EmptyResponse())
 

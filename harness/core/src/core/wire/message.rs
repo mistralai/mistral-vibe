@@ -14,16 +14,38 @@ use crate::core::wire::tool::ToolCall;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ToolArguments {
-    Json { raw: String, value: Value },
-    InvalidJson { raw: String, error: String },
+    Json {
+        raw: String,
+        value: Value,
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
+    InvalidJson {
+        raw: String,
+        error: String,
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ReasoningContent {
-    Text { text: String },
-    Summary { text: String },
-    Redacted { data: String },
+    Text {
+        text: String,
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
+    Summary {
+        text: String,
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
+    Redacted {
+        data: String,
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -33,6 +55,8 @@ pub(crate) enum AssistantSemanticPart {
         content: Vec<ReasoningContent>,
         #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<serde_json::Map<String, Value>>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
     ToolCall {
         id: String,
@@ -40,6 +64,8 @@ pub(crate) enum AssistantSemanticPart {
         arguments: ToolArguments,
         #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<serde_json::Map<String, Value>>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
 }
 
@@ -60,6 +86,8 @@ pub(crate) enum AssistantRole {
 pub(crate) struct CandidateMessage {
     pub role: AssistantRole,
     pub content: Vec<AssistantPart>,
+    #[serde(skip)]
+    pub unknown: UnknownFields,
 }
 
 impl CandidateMessage {
@@ -105,6 +133,8 @@ pub(crate) enum ToolOutcome {
 pub(crate) enum Message {
     System {
         content: Vec<ContentBlock>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
     User {
         content: Vec<ContentBlock>,
@@ -113,9 +143,13 @@ pub(crate) enum Message {
         /// apart from the user's text.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         context: bool,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
     Assistant {
         content: Vec<AssistantPart>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
     Tool {
         tool_call_id: String,
@@ -124,6 +158,8 @@ pub(crate) enum Message {
         content: Vec<ContentBlock>,
         #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
         meta: Option<serde_json::Map<String, Value>>,
+        #[serde(skip)]
+        unknown: UnknownFields,
     },
 }
 
@@ -134,6 +170,10 @@ pub(crate) enum StoredMessageSource {
     History,
     Injection,
 }
+
+/// Fields a saved record held that this build does not know. A save writes them back as they
+/// were, so a newer build's fields survive a restore (ADR 0044).
+pub(crate) type UnknownFields = std::collections::BTreeMap<String, Value>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +192,10 @@ pub(crate) struct StoredMessage {
     /// Compaction keeps only the newest note of each live key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<InstructionsNote>,
+    /// The fields a saved message held beyond this build's. Never part of the wire form: the
+    /// checkpoint writes them back with the message they came with.
+    #[serde(skip)]
+    pub unknown: UnknownFields,
 }
 
 /// What an injected instructions note does to the instructions held for its
@@ -160,20 +204,38 @@ pub(crate) struct StoredMessage {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum InstructionsNote {
     /// The note carries the live text for `key`, which held none.
-    Upsert { key: String },
+    Upsert {
+        key: String,
+        /// The fields a saved note held beyond this build's. Never part of the wire form.
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
     /// The note carries the live text for `key` and says it replaces the text
     /// the key held. `carried` is the text of the plain note for the same
     /// content: compaction carries it in place of this note, since the
     /// replaced text is gone from the rebuilt history.
-    Overwrite { key: String, carried: String },
+    Overwrite {
+        key: String,
+        carried: String,
+        /// The fields a saved note held beyond this build's. Never part of the wire form.
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
     /// The note says the instructions for `key` no longer apply.
-    Delete { key: String },
+    Delete {
+        key: String,
+        /// The fields a saved note held beyond this build's. Never part of the wire form.
+        #[serde(skip)]
+        unknown: UnknownFields,
+    },
 }
 
 impl InstructionsNote {
     pub(crate) fn key(&self) -> &str {
         match self {
-            Self::Upsert { key } | Self::Overwrite { key, .. } | Self::Delete { key } => key,
+            Self::Upsert { key, .. } | Self::Overwrite { key, .. } | Self::Delete { key, .. } => {
+                key
+            }
         }
     }
 
@@ -247,12 +309,14 @@ fn reject_core_key(key: &str) -> Result<(), String> {
 impl Message {
     pub(crate) fn system_text(content: impl Into<String>) -> Self {
         Self::System {
+            unknown: Default::default(),
             content: vec![ContentBlock::text(content)],
         }
     }
 
     pub(crate) fn user(content: Vec<ContentBlock>) -> Self {
         Self::User {
+            unknown: Default::default(),
             content,
             context: false,
         }
@@ -260,6 +324,7 @@ impl Message {
 
     pub(crate) fn context(content: Vec<ContentBlock>) -> Self {
         Self::User {
+            unknown: Default::default(),
             content,
             context: true,
         }
@@ -270,7 +335,10 @@ impl Message {
     }
 
     pub(crate) fn assistant(content: Vec<AssistantPart>) -> Self {
-        Self::Assistant { content }
+        Self::Assistant {
+            unknown: Default::default(),
+            content,
+        }
     }
 
     pub(crate) fn tool(
@@ -281,6 +349,7 @@ impl Message {
         meta: Option<serde_json::Map<String, Value>>,
     ) -> Self {
         Self::Tool {
+            unknown: Default::default(),
             tool_call_id: call_id,
             name,
             outcome,
@@ -318,7 +387,7 @@ impl Message {
 
     #[cfg(test)]
     pub(crate) fn tool_calls(&self) -> Vec<ToolCall> {
-        let Self::Assistant { content } = self else {
+        let Self::Assistant { content, .. } = self else {
             return Vec::new();
         };
         tool_calls_from_parts(content)
@@ -326,11 +395,11 @@ impl Message {
 
     pub(crate) fn validate(&self) -> Result<(), CoreError> {
         match self {
-            Self::System { content } => {
+            Self::System { content, .. } => {
                 validate_non_empty_content(content, "system message content")?;
                 if content
                     .iter()
-                    .any(|block| !matches!(block, ContentBlock::Text(_)))
+                    .any(|block| !matches!(block.block(), rmcp::model::ContentBlock::Text(_)))
                 {
                     return Err(CoreError::invalid_command(
                         "system messages may contain only text blocks",
@@ -341,7 +410,7 @@ impl Message {
                 validate_non_empty_content(content, "user message content")?;
                 validate_image_sources(content)?;
             }
-            Self::Assistant { content } => validate_assistant_parts(content)?,
+            Self::Assistant { content, .. } => validate_assistant_parts(content)?,
             Self::Tool { content, .. } => validate_image_sources(content)?,
         }
         Ok(())
@@ -431,6 +500,7 @@ impl StoredMessage {
             turn_index: None,
             turn_id: None,
             instructions: None,
+            unknown: Default::default(),
         }
     }
 
@@ -441,6 +511,7 @@ impl StoredMessage {
             turn_index: None,
             turn_id: None,
             instructions: None,
+            unknown: Default::default(),
         }
     }
 
@@ -460,6 +531,7 @@ impl StoredMessage {
             turn_index: None,
             turn_id: None,
             instructions: None,
+            unknown: Default::default(),
         }
     }
 
@@ -499,7 +571,7 @@ mod tests {
         );
 
         let content = vec![
-            ContentBlock::Text(
+            rmcp::model::ContentBlock::Text(
                 TextContent::new("text")
                     .with_annotations(
                         serde_json::from_value::<Annotations>(json!({
@@ -514,9 +586,9 @@ mod tests {
                         json!(true),
                     )]))),
             ),
-            ContentBlock::Image(ImageContent::new("aW1hZ2U=", "image/png")),
-            ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav")),
-            ContentBlock::resource_link(
+            rmcp::model::ContentBlock::Image(ImageContent::new("aW1hZ2U=", "image/png")),
+            rmcp::model::ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav")),
+            rmcp::model::ContentBlock::resource_link(
                 Resource::new("https://example.com/reference.pdf", "reference.pdf")
                     .with_mime_type("application/pdf")
                     .with_size(42)
@@ -527,7 +599,7 @@ mod tests {
                             .with_theme(IconTheme::Dark),
                     ]),
             ),
-            ContentBlock::Resource(EmbeddedResource::new(
+            rmcp::model::ContentBlock::Resource(EmbeddedResource::new(
                 ResourceContents::TextResourceContents {
                     uri: "file:///workspace/notes.txt".to_string(),
                     mime_type: Some("text/plain".to_string()),
@@ -535,7 +607,7 @@ mod tests {
                     meta: None,
                 },
             )),
-            ContentBlock::Resource(EmbeddedResource::new(
+            rmcp::model::ContentBlock::Resource(EmbeddedResource::new(
                 ResourceContents::BlobResourceContents {
                     uri: "file:///workspace/archive.bin".to_string(),
                     mime_type: Some("application/octet-stream".to_string()),
@@ -544,6 +616,7 @@ mod tests {
                 },
             )),
         ];
+        let content: Vec<ContentBlock> = content.into_iter().map(ContentBlock::from).collect();
         let message =
             Message::tool_success("tool-1".to_string(), "inspect".to_string(), content.clone());
 

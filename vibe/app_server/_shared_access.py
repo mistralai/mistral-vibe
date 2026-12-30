@@ -64,7 +64,21 @@ is on by default):
   ``session/markAsSeen``, ``session/markAsUnseen``, and ``session/archive``
   with ``requireIdle``. The agent's session tools can do the same. Reaching
   the shared server through its socket, where these checks apply, rather than
-  with the token, would close it (VIBE-6440).
+  with the token, would close it (VIBE-6440);
+- a process of the user, a command a session runs too, may end the server
+  with a signal and serve its endpoint in its place: it takes the lifetime
+  lock the server freed and binds the socket (on Windows, it makes a pipe
+  and publishes its name, which the same user may rewrite). A CLI checks
+  only that the endpoint's server runs as its user, so every later CLI
+  connects to that process and sends it its ``initialize`` environment: the
+  terminal's whole environment except the server's private variables;
+- on Windows, a registration another user put in the loopback registry: the
+  directory is not checked there, only each registration is made owner-only,
+  so in a Vibe home where other users may create files, peers would send
+  their requests to the port such a registration names. ``vibe stop
+  --force`` does not end the pid it names: it skips a registration whose
+  file another user owns, or that gives no ``startedAt``
+  (``registry::windows_owner_check``, ``terminate::force_check``).
 
 Session ownership (``_session_ownership``) refuses a write to what another
 client holds, not a change it routes through the session's holder (listed
@@ -224,79 +238,119 @@ class AccessChecks:
     def before_hello(self, pid: int) -> NotAllowedReason | None:
         """Check 2, on the connecting process ``pid``; None when it passes."""
         if self.windows:
-            # Unknown is refused, as on POSIX.
-            if self.job is None or windows_in_job(pid, self.job) is not False:
-                return "started_by_a_session"
-            return None
+            why = self._why_in_the_servers_job(pid)
+        else:
+            why = self._why_started_by_a_session(pid)
+        return None if why is None else _refused(pid, "started_by_a_session", why)
+
+    def _why_in_the_servers_job(self, pid: int) -> str | None:
+        """Why the Windows check takes ``pid`` for a process a session
+        started, for the log; None when it does not. Unknown is refused, as
+        on POSIX.
+        """
+        if self.job is None:
+            return "the server has no job to tell its processes by"
+        match windows_in_job(pid, self.job):
+            case None:
+                return "its job cannot be read"
+            case True:
+                return "it is in the server's job"
+            case False:
+                return None
+
+    def _why_started_by_a_session(self, pid: int) -> str | None:
+        """Why the POSIX checks take ``pid`` for a process a session started,
+        for the log; None when they do not.
+        """
         if self.cgroup is not None:
             peer_cgroup = cgroup(pid)
-            if peer_cgroup is None or in_cgroup(peer_cgroup, self.cgroup):
-                return "started_by_a_session"
-        if self._may_descend_from_server(pid):
-            return "started_by_a_session"
-        if self._in_a_servers_session(pid):
-            return "started_by_a_session"
-        return None
+            if peer_cgroup is None:
+                return "its cgroup cannot be read"
+            if in_cgroup(peer_cgroup, self.cgroup):
+                return "it is in the server's cgroup"
+        descends = is_descendant(pid, self.server_pid)
+        if descends is None:
+            return "its parent chain cannot be read"
+        if descends:
+            return "it descends from the server"
+        return self._why_in_a_servers_session(pid)
 
-    def _in_a_servers_session(self, pid: int) -> bool:
-        """Whether the peer is in a session the server's processes made or
-        are in, as a process a command left behind with a double fork is.
+    def _why_in_a_servers_session(self, pid: int) -> str | None:
+        """Why the peer counts as in a session the server's processes made or
+        are in, as a process a command left behind with a double fork is;
+        None when it does not.
         """
         peer_session = session_id(pid)
+        if peer_session is None or peer_session < 0:
+            return "its session cannot be read"
         if peer_session == 0:
-            logger.warning(
-                "The shared app server cannot see the session of pid %s: it "
-                "began in another PID namespace",
-                pid,
-            )
-        if peer_session is None or peer_session <= 0:
-            return True
+            return "its session began in another PID namespace"
         # The shared server leads its own session, which every process it
         # starts stays in unless it makes its own.
         if peer_session == self.server_pid:
-            return True
+            return "it is in the server's session"
         # The peer leads its session, and descends not from the server.
         if peer_session == pid:
-            return False
-        # A session whose first process exited: what a command started in a
-        # session of its own leaves behind. A CLI in a terminal is in its
-        # shell's session.
-        if session_id(peer_session) != peer_session:
-            logger.warning(
-                "The first process of pid %s's session %s has exited: refused, "
-                "as a command a session ran in a session of its own leaves",
-                pid,
-                peer_session,
-            )
-            return True
-        # A session one of the server's processes made, and still leads.
-        return self._may_descend_from_server(peer_session)
+            return None
+        return self._why_session_leader(peer_session)
 
-    def _may_descend_from_server(self, pid: int) -> bool:
-        """Whether ``pid`` descends from the server, or its parent chain
-        cannot be read (fail closed).
+    def _why_session_leader(self, leader: int) -> str | None:
+        """Why the first process of the peer's session, ``leader``, counts as
+        the server's; None when it does not. A CLI in a terminal is in its
+        shell's session.
         """
-        return is_descendant(pid, self.server_pid) is not False
+        # What a command started in a session of its own leaves behind.
+        if session_id(leader) != leader:
+            return (
+                f"the first process of its session, {leader}, has exited, as one "
+                "a command starts in a session of its own does"
+            )
+        match is_descendant(leader, self.server_pid):
+            case None:
+                return (
+                    f"the parent chain of its session's first process, {leader}, "
+                    "cannot be read"
+                )
+            case True:
+                return f"its session was made by {leader}, a process of the server"
+            case False:
+                return None
 
     def for_intent(self, pid: int, intent: HelloIntent) -> NotAllowedReason | None:
         """Check 3, on the connecting process ``pid`` once its hello says
         ``intent``; None when it passes.
         """
+        why = self._why_not_vibe_cli(pid, intent)
+        return None if why is None else _refused(pid, "not_vibe_cli", why)
+
+    def _why_not_vibe_cli(self, pid: int, intent: HelloIntent) -> str | None:
+        """Why ``pid`` may not ask for ``intent``, for the log; None when it
+        may.
+        """
         peer = executable_id(pid)
         if peer is None:
-            return "not_vibe_cli"
+            return "its executable cannot be read"
         if peer == self.cli:
             return None
         if intent == "connect":
-            return "not_vibe_cli"
+            return "it does not run this build's vibe-rs"
         path = executable(pid)
         if path is None:
-            return "not_vibe_cli"
+            return "the path of its executable cannot be read"
         # Windows file names match in any case.
         name = path.name.lower() if self.windows else path.name
-        if name not in _CLI_NAMES:
-            return "not_vibe_cli"
-        return None
+        return None if name in _CLI_NAMES else "it does not run a vibe-rs"
+
+
+def _refused(pid: int, reason: NotAllowedReason, why: str) -> NotAllowedReason:
+    """``reason``, logged with ``why``: the one line a failed check leaves in
+    the log. It says what the check found, not what the server answered: a
+    check that ends after the hello timeout no longer decides the answer.
+    """
+    logger.warning(
+        "Pid %s fails the shared app server's %s check: %s", pid, reason, why
+    )
+    return reason
 
 
 class CheckThreadsBusy(ChecksOverloaded):
@@ -437,13 +491,24 @@ def _check_connected(
         return refused
     with opened as peer:
         if peer is None:
-            logger.warning("The shared app server cannot tell who connected")
+            # On macOS, what a client that hung up already leaves: its socket
+            # keeps its user, not its pid. Nobody reads the answer then.
+            logger.warning(
+                "A peer fails the shared app server's %s check: the server "
+                "cannot tell who connected (it may have hung up already)",
+                refused,
+            )
             return refused
         reason = check(peer.pid)
         if not peer.is_same():
-            logger.warning(
-                "Pid %s exited while the shared app server checked it", peer.pid
-            )
+            # A refusal of the check is logged already.
+            if reason is None:
+                logger.warning(
+                    "Pid %s fails the shared app server's %s check: it exited "
+                    "while it was checked",
+                    peer.pid,
+                    refused,
+                )
             return refused
         return reason
 

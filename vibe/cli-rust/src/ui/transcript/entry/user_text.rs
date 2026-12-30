@@ -158,7 +158,8 @@ pub(in crate::ui::transcript) fn sticky(
             None,
         );
     }
-    super::user::push_separator(&mut lines, width);
+    super::user::apply_band(&mut lines, 0, width);
+    super::user::push_separator(&mut lines);
     lines
 }
 

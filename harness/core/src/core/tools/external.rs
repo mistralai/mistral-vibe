@@ -131,6 +131,13 @@ impl RuntimeBuiltinToolName {
         matches!(self, Self::SkillRead)
     }
 
+    pub(crate) fn display_only_arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::FileSystemBash | Self::ProcessStart => &["description"],
+            _ => &[],
+        }
+    }
+
     /// The tool's own sentence for a JSON Schema error, when the schema's text
     /// would not tell the model what to send, such as a failed `pattern`.
     /// `None` keeps the schema's text.

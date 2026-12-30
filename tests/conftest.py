@@ -184,6 +184,20 @@ def _no_provider_model_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_learned_context_windows() -> Generator[None]:
+    # A window a test learned from a refusal as too long stays in its process:
+    # forget it so no later test runs on it.
+    try:
+        from vibe.app_server._context_limits import PROCESS_CONTEXT_LIMITS
+    except ImportError:
+        yield
+        return
+    PROCESS_CONTEXT_LIMITS.clear()
+    yield
+    PROCESS_CONTEXT_LIMITS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_billing_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     # Account reads never ask the billing API over the network; a test of the
     # plan or budget passes its own gateway.

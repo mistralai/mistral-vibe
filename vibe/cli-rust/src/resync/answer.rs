@@ -114,12 +114,12 @@ fn apply_read(
                 "events were let go behind the resync read; reading the session again"
             );
             if let Gate::Reading { set_aside, .. } = &mut app.session.resync {
-                *set_aside = Some(state);
+                *set_aside = Some((read, state));
             }
             catch_up(app, client);
         }
         Ok(state) => {
-            adopt(app, client, &state);
+            adopt(app, client, &state, read);
             let held = take_held(app);
             app.session.resync = Gate::Caught {
                 session_id: session_id.clone(),
@@ -152,8 +152,8 @@ fn apply_read(
             // The read that would have replaced a refused paging cursor ends: with the newest state
             // there is or with none, paging may try again.
             app.older_history.forget_refusal_once();
-            if let Some(state) = take_set_aside(app, &session_id) {
-                adopt(app, client, &state);
+            if let Some((read, state)) = take_set_aside(app, &session_id) {
+                adopt(app, client, &state, read);
                 let held = take_held(app);
                 app.session.resync = Gate::Caught {
                     session_id: session_id.clone(),

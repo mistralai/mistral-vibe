@@ -22,6 +22,7 @@ from vibe.app_server._model import ProtocolModel
 from vibe.core.config import MCPServer
 from vibe.core.config.layers.environment import EnvironmentLayer
 from vibe.core.config.layers.project import layer_declares_mcp_server
+from vibe.core.utils.matching import harness_mcp_server_prefix, namespace_excluded
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe import MCPRouteSnapshot
@@ -76,15 +77,19 @@ def project_local_mcp_servers(
     snapshot: MCPRouteSnapshot | None,
     *,
     waited: bool,
+    enabled_tools: Sequence[str] = (),
+    disabled_tools: Sequence[str] = (),
 ) -> list[LocalMCPServer]:
     """``servers`` (each with where it is declared and its plugin) as the
     settings screen lists them, in the state ``snapshot``, this connection's,
     last saw. A server it has not seen is ``starting``, since a list that
     waits starts it, or ``unavailable`` when this list ``waited``.
 
-    The config, not the snapshot, says whether a server is turned off: a
-    snapshot taken before a toggle made since would contradict it. A server
-    turned back on since is ``starting``, like one the snapshot has not seen.
+    The config, not the snapshot, says whether a server is turned off (via
+    ``disabled = true`` or ``enabled_tools`` / ``disabled_tools`` excluding its
+    namespace): a snapshot taken before a toggle made since would contradict
+    it. A server turned back on since is ``starting``, like one the snapshot
+    has not seen.
     """
     from mistralai_vibe_local_harness.vibe._mcp_models import MCP_DISCOVERY_PENDING
 
@@ -92,7 +97,10 @@ def project_local_mcp_servers(
     listed: list[LocalMCPServer] = []
     for server, origin, plugin_name in servers:
         state = states.get(server.name)
-        if server.disabled:
+        excluded = namespace_excluded(
+            harness_mcp_server_prefix(server.name), enabled_tools, disabled_tools
+        )
+        if server.disabled or excluded:
             status, error = "disabled", None
         elif state is None:
             status, error = ("unavailable" if waited else STARTING), None

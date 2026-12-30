@@ -1,5 +1,6 @@
 //! The approval answers a prompt offers, in display order.
 
+use crate::app::App;
 use crate::server::{ApprovalDecisionType, ApprovalDetail, GrantScope};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,4 +81,18 @@ fn scope_text(scopes: &[GrantScope]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub fn active_options(app: &App) -> Vec<ApprovalOption> {
+    app.approval
+        .active
+        .as_ref()
+        .map(|callback| {
+            let mut opts = options(&callback.detail);
+            if !app.approval.can_approve(&callback.detail) {
+                opts.retain(|option| option.decision == ApprovalDecisionType::Deny);
+            }
+            opts
+        })
+        .unwrap_or_default()
 }

@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace as _dataclass_replace
 from datetime import UTC, datetime
 from enum import StrEnum
+import errno
 import hashlib
 import io
 from itertools import compress, count, filterfalse, repeat
@@ -17,6 +18,7 @@ import logging
 from operator import is_not
 import os
 from pathlib import Path
+import random
 import re
 import secrets
 import shutil
@@ -288,6 +290,27 @@ _MAX_SAFE_JSON_INTEGER = 2**53 - 1
 _WINDOWS_TRANSIENT_ERRORS = frozenset({5, 32})
 _WINDOWS_REPLACE_ATTEMPTS = 6
 _WINDOWS_REPLACE_BASE_DELAY_SECONDS = 0.05
+# msvcrt.LK_LOCK is not a blocking OS lock: the Windows CRT repeats the same
+# non-blocking LockFileEx ten times, sleeping a full second between attempts,
+# then reports EDEADLOCK. Processes that lose a race therefore all sleep and
+# wake together, compete again, and can exhaust their attempts while the lock
+# is free most of the time. Blocking acquisition instead repeats LK_NBLCK —
+# one immediate attempt at the same exclusive byte-range lock — on a short,
+# jittered interval inside the same overall budget, so a waiter gets far more
+# chances at a briefly free lock without waiting longer overall.
+# The Vibe app server's file-lock helper keeps the same loop over the same
+# on-disk protocol; change both.
+_WINDOWS_LOCK_RETRY_INTERVAL_SECONDS = 0.025
+_WINDOWS_LOCK_RETRY_JITTER_SECONDS = 0.025
+_WINDOWS_LOCK_TIMEOUT_SECONDS = 10.0
+# The errnos the Windows CRT reports for a held byte range: EACCES maps the
+# ERROR_LOCK_VIOLATION a single LK_NBLCK attempt returns, and 36 (EDEADLOCK)
+# is what LK_LOCK reports once its ten attempts are exhausted. Written as the
+# Windows values so simulated-Windows tests see them on any host. Every caller
+# opens the lock file read-write, where the CRT reports a held byte range as
+# EACCES; a rarer access failure would be retried too, as LK_LOCK retried
+# every failure. EBADF and EINVAL are not contention and are not retried.
+_WINDOWS_LOCK_CONTENTION_ERRNOS = frozenset({errno.EACCES, 36})
 
 type Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 type Generation = Annotated[str, Field(pattern=r"^[0-9]{16}$")]
@@ -777,6 +800,29 @@ publication.
 """
 
 
+class ApprovalDecisionV1(_StoredModel):
+    """What the local gate decided for a tool call, and who decided it."""
+
+    decision: str
+    approval_type: str
+    approval_source: str
+
+
+class ApprovalRecordV1(_StoredModel):
+    """How the local gate let a tool call run or refused it.
+
+    The Runtime's own fact about the call, kept with its settled Action and shown
+    on the call's effect entry. It never rides the tool result: Core stores and
+    measures that result as the tool's output.
+    """
+
+    note: str | None = None
+    """What the gate, a policy or a hook told the user about the approval."""
+    decision: ApprovalDecisionV1 | None = None
+    classification: JsonObject | None = None
+    """Smart Approve's, or a tool policy's, record of how it judged the call."""
+
+
 class RuntimeActionV1(_StoredModel):
     action_id: str
     kind: Literal[
@@ -793,6 +839,13 @@ class RuntimeActionV1(_StoredModel):
     process_request_sha256: Sha256 | None = None
     prepared_process_start: PreparedProcessStartV1 | None = None
     result: JsonValue = None
+    approval: ApprovalRecordV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """How the local gate approved the tool call, recorded with its result.
+
+    Left out when absent, so an Action without one keeps the stored shape it had.
+    """
     request_pruned: bool = False
     """Whether a settled Action's ``request`` was dropped while its entry was kept.
 
@@ -882,6 +935,9 @@ class PreparedProcessStartV1(_StoredModel):
     cwd: str
     command_environment: Literal["unix", "git_bash", "powershell"]
     created_at: Timestamp
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ManagedProcessV1(_StoredModel):
@@ -902,6 +958,9 @@ class ManagedProcessV1(_StoredModel):
     created_at: Timestamp
     started_at: Timestamp | None
     finished_at: Timestamp | None
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> Self:  # noqa: PLR0912 - one branch per lifecycle invariant
@@ -1003,6 +1062,7 @@ class SessionPin(StrEnum):
     APPROVAL_POLICY = "approval_policy"
     REASONING_EFFORT = "reasoning_effort"
     COMPLETION_CATALOGUE = "completion_catalogue"
+    REFUSED_IMAGE_LIMIT = "refused_image_limit"
 
 
 class ExternalImportMetadataV1(_StoredModel):
@@ -1030,6 +1090,12 @@ class SessionMetadataV1(_StoredModel):
     # What the provider's catalogue said about the active model, as JSON, so a
     # reopen reuses it instead of asking again.
     completion_catalogue: str | None = None
+    # The image limit the active model's route named when it refused a request
+    # for holding more images, as JSON, so a reopen keeps the lower limit. Left
+    # out while unset.
+    refused_image_limit: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     root_session_id: str
     parent_session_id: str | None = None
     # The separate root session that started this one with a task; not a
@@ -2280,6 +2346,10 @@ class ActionResultPayloadV1(_StoredModel):
     action_id: str
     state: Literal["succeeded", "failed"]
     result: JsonValue
+    # Left out when absent, so a result without one keeps the journal shape it had.
+    approval: ApprovalRecordV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CallbackRegisteredPayloadV1(_StoredModel):
@@ -3011,6 +3081,9 @@ class SessionLease:
                     self._session_id,
                     process_id=_lease_holder_process_id(self._diagnostic_path),
                 ) from exc
+            except BaseException:
+                file.close()
+                raise
             try:
                 diagnostic = {
                     "lease_version": 1,
@@ -3050,18 +3123,27 @@ class SessionLease:
             return
         file = self._file
         self._file = None
-        with _lease_directory_lock(self._path.parent):
-            try:
-                _release_file_lock(file)
-            finally:
-                file.close()
-            # An out-of-band reader can hold either file open on Windows and
-            # make unlink fail; leftovers are harmless (the next acquire
-            # reuses the lock file and overwrites the diagnostic).
-            with suppress(OSError):
-                self._path.unlink(missing_ok=True)
-            with suppress(OSError):
-                self._diagnostic_path.unlink(missing_ok=True)
+        try:
+            with _lease_directory_lock(self._path.parent):
+                try:
+                    _release_file_lock(file)
+                finally:
+                    file.close()
+                # An out-of-band reader can hold either file open on Windows and
+                # make unlink fail; leftovers are harmless (the next acquire
+                # reuses the lock file and overwrites the diagnostic).
+                with suppress(OSError):
+                    self._path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    self._diagnostic_path.unlink(missing_ok=True)
+        finally:
+            if not file.closed:
+                try:
+                    _release_file_lock(file)
+                except OSError:
+                    pass
+                finally:
+                    file.close()
 
     def __enter__(self) -> Self:
         return self.acquire()
@@ -3423,6 +3505,16 @@ class HistoryLoadPolicy:
             raise ValueError("loaded_tail_entries must be at least 1")
 
 
+@dataclass(frozen=True, slots=True)
+class SessionRemnantInfo:
+    """Metadata recovered from a session directory whose `CURRENT` is missing."""
+
+    is_local_harness: bool
+    has_logs: bool
+    is_subagent: bool
+    planned_children: tuple[str, ...]
+
+
 class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
     def __init__(
         self,
@@ -3482,8 +3574,133 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         _reject_symlink_components(self.root, self.session_root)
         self._invalidate_cache()
         self.release_chunk_bodies()
-        if self.session_root.exists():
-            shutil.rmtree(self.session_root)
+        if not self.session_root.exists():
+            return
+
+        # Unlink CURRENT before removing the tree: on Windows, `shutil.rmtree`
+        # visits `chunks/` before `CURRENT` (NTFS case-insensitive order), so a
+        # partial failure (e.g. a concurrent reader or scanner holding a file
+        # open) would otherwise leave `CURRENT` pointing at deleted chunks and
+        # permanently break subsequent reads. Retry transient Windows sharing /
+        # access-denied errors so a concurrent reader briefly holding CURRENT
+        # (or another file in the tree) open does not fail deletion.
+        def unlink_current() -> None:
+            with suppress(FileNotFoundError):
+                (self.session_root / "CURRENT").unlink()
+
+        def remove_tree() -> None:
+            try:
+                shutil.rmtree(self.session_root)
+            except FileNotFoundError:
+                # On Python 3.12, a nested entry disappearing mid-walk raises
+                # FileNotFoundError and stops rmtree with the rest of the tree
+                # still on disk; only treat it as done once the root is gone.
+                if self.session_root.exists():
+                    raise
+
+        if _is_windows():
+            _retry_windows_transient(unlink_current)
+            _retry_windows_transient(remove_tree)
+        else:
+            unlink_current()
+            remove_tree()
+
+    def inspect_remnant(self) -> SessionRemnantInfo:
+        """Inspect a session directory whose `CURRENT` pointer is missing.
+
+        Distinguishes a local-harness partial-delete remnant from an unrelated
+        directory (such as an app-server-only folder), refuses newer-writer
+        `logs/` directories, detects subagent remnants, and recovers validated
+        planned child session IDs from the newest remaining generation.
+        """
+        _reject_symlink_components(self.root, self.session_root)
+        if not self.session_root.is_dir():
+            return SessionRemnantInfo(
+                is_local_harness=False,
+                has_logs=False,
+                is_subagent=False,
+                planned_children=(),
+            )
+        logs_root = self.session_root / _session_log.LOGS_DIRNAME
+        if logs_root.exists() or logs_root.is_symlink():
+            return SessionRemnantInfo(
+                is_local_harness=False,
+                has_logs=True,
+                is_subagent=False,
+                planned_children=(),
+            )
+        harness_markers = ("generations", "journal", "chunks")
+        is_local_harness = any(
+            (self.session_root / marker).exists()
+            and not (self.session_root / marker).is_symlink()
+            for marker in harness_markers
+        )
+        if not is_local_harness:
+            return SessionRemnantInfo(
+                is_local_harness=False,
+                has_logs=False,
+                is_subagent=False,
+                planned_children=(),
+            )
+        is_subagent = False
+        planned_children: tuple[str, ...] = ()
+        generation_root = self.session_root / "generations"
+        if generation_root.exists() or generation_root.is_symlink():
+            _reject_symlink_components(self.session_root, generation_root)
+            try:
+                generations = sorted(
+                    (
+                        path
+                        for path in generation_root.iterdir()
+                        if _GENERATION_PATTERN.fullmatch(path.name) is not None
+                        and not path.is_symlink()
+                    ),
+                    key=lambda path: path.name,
+                    reverse=True,
+                )
+            except OSError:
+                generations = []
+            for generation_dir in generations:
+                try:
+                    manifest = GenerationManifestV1.model_validate(
+                        json.loads(
+                            _read_document_body(generation_dir / "manifest.json")
+                        )
+                    )
+                    if manifest.session_id != self.session_id:
+                        continue
+                    runtime_value, _ = _read_referenced_document(
+                        generation_dir, manifest.runtime_state
+                    )
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(runtime_value, dict):
+                    continue
+                identity = runtime_value.get("identity")
+                if isinstance(identity, dict) and identity.get("kind") == "subagent":
+                    is_subagent = True
+                lifecycle = runtime_value.get("lifecycle")
+                if (
+                    isinstance(lifecycle, dict)
+                    and lifecycle.get("type") == "deleting_tree"
+                ):
+                    ordered = lifecycle.get("ordered_child_session_ids")
+                    if isinstance(ordered, list):
+                        child_ids = tuple(
+                            child_id
+                            for child_id in ordered
+                            if isinstance(child_id, str)
+                            and _SESSION_ID_PATTERN.fullmatch(child_id) is not None
+                        )
+                        if len(child_ids) == len(ordered):
+                            planned_children = child_ids
+                break
+        return SessionRemnantInfo(
+            is_local_harness=True,
+            has_logs=False,
+            is_subagent=is_subagent,
+            planned_children=planned_children,
+        )
 
     def release_chunk_bodies(self) -> None:
         self._chunk_cache.release()
@@ -3495,6 +3712,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         runtime_state: RuntimeStateV3,
         projection_state: ProjectionStateV1,
         core_action_ids: frozenset[str] | None = None,
+        unprojected_action_ids: frozenset[str] = frozenset(),
     ) -> GenerationManifestV1:
         _reject_symlink_components(self.root, self.session_root)
         self._refuse_log_write()
@@ -3516,7 +3734,9 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         runtime_state = _discard_provider_operation_results(runtime_state)
         runtime_state = _discard_model_inputs(runtime_state)
         if core_action_ids is not None:
-            runtime_state = _release_settled_actions(runtime_state, core_action_ids)
+            runtime_state = _release_settled_actions(
+                runtime_state, core_action_ids | unprojected_action_ids
+            )
             runtime_state = _release_settled_callbacks(runtime_state)
 
         generation_root = self.session_root / "generations"
@@ -5447,6 +5667,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 created_at=prepared.created_at,
                 started_at=None,
                 finished_at=max(_timestamp(), prepared.created_at),
+                description=prepared.description,
             )
             for action in stored.runtime_state.actions
             if action.state in {"pending", "running"}
@@ -5511,12 +5732,18 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         return record
 
     def record_action_result(
-        self, action_id: str, result: JsonValue, *, failed: bool = False
+        self,
+        action_id: str,
+        result: JsonValue,
+        *,
+        failed: bool = False,
+        approval: ApprovalRecordV1 | None = None,
     ) -> ActionResultRecordV1 | None:
         payload = ActionResultPayloadV1(
             action_id=action_id,
             state="failed" if failed else "succeeded",
             result=result,
+            approval=approval,
         )
         for existing in reversed(self.load().journal):
             if not isinstance(existing, ActionResultRecordV1):
@@ -5544,6 +5771,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 action is not None
                 and action.state == payload.state
                 and action.result == result
+                and action.approval == approval
             ):
                 return next(
                     (
@@ -6564,6 +6792,12 @@ def _release_settled_actions(
       After this generation the journal restarts empty, so the only Actions a
       replayed Core can name are the ones it holds now plus ones dispatched
       later, whose intents are journalled afresh.
+    - A settled tool Action whose result Core has not committed yet, which
+      ``write_generation`` adds to ``core_action_ids`` from its
+      ``unprojected_action_ids``: the projection shows its ``approval`` when Core
+      commits the result, which can come after a post-tool hook, a saved large
+      output or the rest of a program, and a crash before then must find the
+      record here.
     - A dispatched process start (``prepared_process_start``). A start settles
       as soon as its process runs, but a terminal snapshot for a process not yet
       recorded is resolved from this descriptor (``_commit_terminal_snapshot``).
@@ -6905,7 +7139,11 @@ def _apply_journal(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per journal 
                 if action is None or action.state not in {"pending", "running"}:
                     raise ValueError("action result has no pending intent")
                 actions[payload.action_id] = action.model_copy(
-                    update={"state": payload.state, "result": payload.result}
+                    update={
+                        "state": payload.state,
+                        "result": payload.result,
+                        "approval": payload.approval,
+                    }
                 )
                 if provider := provider_operations.get(payload.action_id):
                     # Only the state is worth keeping. The result here was a verbatim
@@ -8379,21 +8617,25 @@ def _lease_directory_lock(directory: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        _release_file_lock(file)
-        file.close()
+        try:
+            _release_file_lock(file)
+        finally:
+            file.close()
 
 
 def _acquire_file_lock(file: Any, *, blocking: bool = False) -> None:
     if _is_windows():
         msvcrt = cast(Any, __import__("msvcrt"))
+        if blocking:
+            _acquire_windows_lock_blocking(file, msvcrt)
+            return
 
         # Byte 0, past the end of an empty file: Windows locks it all the
         # same, so the file is never written. Raw lseek: the lock starts at
         # the descriptor's position.
         os.lseek(file.fileno(), 0, os.SEEK_SET)
         try:
-            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-            msvcrt.locking(file.fileno(), mode, 1)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise BlockingIOError from exc
         return
@@ -8404,6 +8646,32 @@ def _acquire_file_lock(file: Any, *, blocking: bool = False) -> None:
         fcntl.flock(file.fileno(), operation)
     except OSError as exc:
         raise BlockingIOError from exc
+
+
+def _acquire_windows_lock_blocking(file: Any, msvcrt: Any) -> None:
+    """Take the Windows byte-range lock, retrying brief contention.
+
+    Raises BlockingIOError, chained from the CRT error, when the lock stays
+    held past the retry budget or when the failure is not contention.
+    """
+    deadline = time.monotonic() + _WINDOWS_LOCK_TIMEOUT_SECONDS
+    while True:
+        # Raw lseek: the lock starts at the descriptor's position.
+        os.lseek(file.fileno(), 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            now = time.monotonic()
+            if exc.errno not in _WINDOWS_LOCK_CONTENTION_ERRNOS or now >= deadline:
+                raise BlockingIOError from exc
+            time.sleep(
+                min(
+                    _WINDOWS_LOCK_RETRY_INTERVAL_SECONDS
+                    + random.uniform(0.0, _WINDOWS_LOCK_RETRY_JITTER_SECONDS),
+                    deadline - now,
+                )
+            )
 
 
 def _release_file_lock(file: Any) -> None:
@@ -8431,17 +8699,23 @@ def _durable_replace(source: Path, target: Path) -> None:
     _windows_replace(source, target)
 
 
-def _windows_replace(source: Path, target: Path) -> None:
-    # Antivirus scanners and indexers briefly hold freshly written files open.
+def _retry_windows_transient(operation: Callable[[], None]) -> None:
+    # Antivirus scanners, indexers, and concurrent readers briefly hold files open.
     for attempt in range(_WINDOWS_REPLACE_ATTEMPTS):
         try:
-            _move_file_ex(source, target)
+            operation()
             return
         except OSError as exc:
-            transient = getattr(exc, "winerror", None) in _WINDOWS_TRANSIENT_ERRORS
-            if not transient or attempt == _WINDOWS_REPLACE_ATTEMPTS - 1:
+            if (
+                getattr(exc, "winerror", None) not in _WINDOWS_TRANSIENT_ERRORS
+                or attempt == _WINDOWS_REPLACE_ATTEMPTS - 1
+            ):
                 raise
             time.sleep(_WINDOWS_REPLACE_BASE_DELAY_SECONDS * 2**attempt)
+
+
+def _windows_replace(source: Path, target: Path) -> None:
+    _retry_windows_transient(lambda: _move_file_ex(source, target))
 
 
 def _move_file_ex(source: Path, target: Path) -> None:
@@ -8495,6 +8769,8 @@ __all__ = [
     "ActionIntentPayloadV1",
     "ActionResultPayloadV1",
     "AppendEntryOp",
+    "ApprovalDecisionV1",
+    "ApprovalRecordV1",
     "CallbackRegisteredPayloadV1",
     "CallbackResolvedPayloadV1",
     "ChildStopV1",

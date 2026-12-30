@@ -551,6 +551,9 @@ class PublicRetryState(SessionProtocolModel):
 class PublicBackgroundProcess(SessionProtocolModel):
     process_id: str
     command: str
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     status: BackgroundProcessStatus
     exit_code: int | None = None
     created_at: str

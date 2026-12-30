@@ -78,6 +78,9 @@ from vibe.app_server._win_security import (
     token_is_elevated,
 )
 from vibe.core.build_id import current_build_id
+from vibe.core.utils._windows_file_security import security_info
+
+_SE_FILE_OBJECT = 1
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipe"),
@@ -285,6 +288,23 @@ def test_a_shared_server_takes_the_active_directory_any_app_server_made_first(
         setup.release_lock()
     finally:
         _unregister(registry, "private", registration)
+
+
+def test_only_the_user_and_system_may_open_a_registration(
+    tmp_path: Path, user_sid: str
+) -> None:
+    import msvcrt
+
+    registry = tmp_path / APP_SERVERS
+    registration = _register(registry, "server", 1, "token", os.getpid())
+    try:
+        with (registry / "server.json").open("rb") as opened:
+            handle = msvcrt.get_osfhandle(opened.fileno())  # pyright: ignore[reportAttributeAccessIssue]
+            info = security_info(handle, _SE_FILE_OBJECT)
+            assert json.loads(opened.read())["token"] == "token"
+        assert owner_only_problem(info, user_sid) is None
+    finally:
+        _unregister(registry, "server", registration)
 
 
 def test_a_server_refuses_an_active_directory_administrators_own_and_says_why(
@@ -849,6 +869,64 @@ async def test_a_listener_that_fails_drains_and_removes_its_publication(
 
 async def _no_connection(_reader: Any, _writer: Any) -> None:
     raise AssertionError("no connection is expected")
+
+
+async def _hello_answer(pipe: str, intent: str) -> dict[str, Any] | None:
+    reader, writer = await _open(pipe)
+    try:
+        writer.write(hello_line(IN_PROCESS_BUILD, intent))
+        return await _line(reader)
+    finally:
+        writer.close()
+
+
+@pytest.mark.asyncio
+async def test_a_server_draining_after_an_install_change_keeps_its_pipe_for_status_and_stop(
+    pipe_setup: PipeServerSetup,
+) -> None:
+    changed = [False]
+    host = EchoHost()
+    listener = SharedListenerServer(
+        host,
+        pipe_setup,
+        self_check_interval_s=0.05,
+        install_changed=lambda: changed[0],
+        sessions=no_sessions,
+    )
+    serving = asyncio.create_task(listener.serve())
+    reader, writer = await _open(pipe_setup.pipe)
+    try:
+        writer.write(hello_line(IN_PROCESS_BUILD, "connect"))
+        hello = await _line(reader)
+        assert hello is not None
+        assert hello["ok"] is True
+        changed[0] = True
+        async with asyncio.timeout(30):
+            status = await _hello_answer(pipe_setup.pipe, "status")
+            while status is None or "draining" not in status:
+                await asyncio.sleep(0.05)
+                status = await _hello_answer(pipe_setup.pipe, "status")
+
+        assert (status["draining"], status["clients"]) == ("install_changed", 1)
+        assert read_published(pipe_setup.published, pipe_setup.user_sid) == (
+            PublishedPipe(pipe_setup.pipe, os.getpid())
+        )
+        # A new ``connect`` is closed unanswered.
+        assert await _hello_answer(pipe_setup.pipe, "connect") is None
+        stopped = await _hello_answer(pipe_setup.pipe, "stop")
+        assert stopped is not None
+        assert stopped["stopping"] is True
+        await asyncio.wait_for(serving, 30)
+    finally:
+        writer.close()
+        if not serving.done():
+            listener.stop()
+            await asyncio.wait_for(serving, 30)
+
+    assert listener.exit_reason == "stop"
+    async with asyncio.timeout(30):
+        while pipe_setup.published.exists():
+            await asyncio.sleep(0.05)
 
 
 # Joins a new job as the server does, starts a child, and prints its job

@@ -24,12 +24,16 @@ from vibe.app_server._connection_protocol import (
     ClientInfo,
     InitializeParams,
     PlatformCredentialsCapability,
+    PlatformCredentialsRegistration,
     PlatformCredentialsResolveParams,
     PlatformCredentialsSnapshot,
     PlatformCredentialsUnavailable,
 )
 from vibe.app_server._model import validate_wire
-from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
+from vibe.app_server._platform_credentials import (
+    ConnectionPlatformCredentialProvider,
+    aliases_from_declaration,
+)
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._runtime import HarnessProcess, create_harness_server
 from vibe.app_server.client import AppServerClient
@@ -1098,27 +1102,153 @@ async def test_desktop_id_token_reaches_the_registered_web_origins(
     assert [request.audience for request in requests] == ["https://api.mistral.ai"]
 
 
-@pytest.mark.asyncio
-async def test_desktop_staging_id_token_reaches_staging_eu_regional_api() -> None:
+ACME_REGISTRATION = PlatformCredentialsRegistration(
+    issuer="https://auth.acme.example",
+    audience="https://api.acme.example",
+    web_origins=["https://chat.acme.example", "https://console.acme.example"],
+    regional_api_origins=["https://api.eu.acme.example"],
+)
+
+
+def _token_of(issuer: str) -> str:
     def part(value: Mapping[str, object]) -> str:
         return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
 
-    claims = {"iss": "https://auth.globalaegis.net", "aud": "desktop", "sub": "user"}
-    staging_token = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
+    claims = {"iss": issuer, "aud": "desktop", "sub": "user"}
+    return f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.eu.acme.example/v1",
+        "https://chat.acme.example/api/vibe/managed-config",
+        "https://console.acme.example/api/vibe/account-context",
+    ],
+)
+async def test_desktop_id_token_reaches_the_origins_declared_for_its_issuer(
+    base_url: str,
+) -> None:
+    token = _token_of(ACME_REGISTRATION.issuer)
     requests: list[PlatformCredentialsResolveParams] = []
     provider = ConnectionPlatformCredentialProvider(
-        _id_token_resolver(staging_token, requests),
+        _id_token_resolver(token, requests),
+        kind="oidc_id_token",
+        tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+        declared_aliases=aliases_from_declaration(ACME_REGISTRATION),
+    )
+
+    resolved = await provider.resolve(PlatformCredentialTarget(base_url))
+
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["Authorization"] == f"Bearer {token}"
+    assert [request.audience for request in requests] == [ACME_REGISTRATION.audience]
+
+
+@pytest.mark.asyncio
+async def test_initialize_declares_the_registration_over_json_rpc(
+    process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The wire shape Desktop sends (camelCase, plus a field this server does
+    # not know) reaches the connection's provider through ``initialize``.
+    token = _token_of(ACME_REGISTRATION.issuer)
+    monkeypatch.setattr(
+        process_services.oidc_tenants,
+        "_discover",
+        AsyncMock(return_value=OidcTenant("org-1", None)),
+    )
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    await client.request(
+        "initialize",
+        {
+            "clientInfo": {
+                "name": "desktop-test",
+                "version": "1",
+                "entrypoint": "desktop",
+            },
+            "capabilities": {
+                "platformCredentials": {"version": 1, "kind": "oidc_id_token"},
+                "platformCredentialsRegistration": {
+                    "issuer": ACME_REGISTRATION.issuer,
+                    "audience": ACME_REGISTRATION.audience,
+                    "webOrigins": ["https://chat.acme.example"],
+                    "regionalApiOrigins": ["https://api.eu.acme.example"],
+                    "futureField": True,
+                },
+            },
+        },
+    )
+    await client.notify("initialized")
+    provider = server._server.platform_credentials("MISTRAL_API_KEY")
+    resolution = asyncio.create_task(
+        provider.resolve(
+            PlatformCredentialTarget(
+                "https://chat.acme.example/api/vibe/managed-config"
+            )
+        )
+    )
+    incoming = client.incoming()
+    request = await anext(incoming)
+    assert isinstance(request, ServerRequest)
+    assert request.method == "platformCredentials/resolve"
+    assert request.params is not None
+    assert request.params["audience"] == ACME_REGISTRATION.audience
+    await client.respond(
+        request.id,
+        {
+            "status": "ready",
+            "kind": "oidc_id_token",
+            "token": token,
+            "audience": ACME_REGISTRATION.audience,
+            "expiresAt": 2_000_000_000_000,
+            "revision": "desktop-id-1",
+        },
+    )
+
+    resolved = await resolution
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.headers["Authorization"] == f"Bearer {token}"
+    await incoming.aclose()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_undeclared_origin_of_a_non_built_in_issuer_gets_no_alias() -> None:
+    # Without the client's declaration, staging-like hosts are unregistered:
+    # the token is asked for that host's own audience, never the declared one.
+    requests: list[PlatformCredentialsResolveParams] = []
+    provider = ConnectionPlatformCredentialProvider(
+        _id_token_resolver(_token_of(ACME_REGISTRATION.issuer), requests),
         kind="oidc_id_token",
         tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
     )
 
-    resolved = await provider.resolve(
-        PlatformCredentialTarget("https://api.eu.globalaegis.net/v1")
-    )
+    await provider.resolve(PlatformCredentialTarget("https://api.eu.acme.example/v1"))
 
-    assert isinstance(resolved, PlatformCredentialSnapshot)
-    assert resolved.headers["Authorization"] == f"Bearer {staging_token}"
-    assert [request.audience for request in requests] == ["https://api.globalaegis.net"]
+    assert [request.audience for request in requests] == ["https://api.eu.acme.example"]
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        None,
+        # Every check is pinned in tests/setup/auth/test_oidc_config.py.
+        ACME_REGISTRATION.model_copy(
+            update={"web_origins": ["https://chat.mistral.ai"]}
+        ),
+    ],
+)
+def test_unsafe_declared_registration_is_dropped(
+    registration: PlatformCredentialsRegistration | None,
+) -> None:
+    assert aliases_from_declaration(registration) == {}
 
 
 @pytest.mark.asyncio
@@ -1127,25 +1257,26 @@ async def test_desktop_staging_id_token_reaches_staging_eu_regional_api() -> Non
     [
         (
             "https://chat.mistral.ai/api/vibe/managed-config",
-            "https://auth.globalaegis.net",
+            "https://auth.acme.example",
         ),
-        ("https://api.eu.mistral.ai/v1", "https://auth.globalaegis.net"),
-        ("https://api.us.mistral.ai/v1", "https://auth.globalaegis.net"),
-        ("https://api.eu.globalaegis.net/v1", "https://auth.mistral.ai"),
+        ("https://api.eu.mistral.ai/v1", "https://auth.acme.example"),
+        ("https://api.us.mistral.ai/v1", "https://auth.acme.example"),
+        ("https://api.eu.acme.example/v1", "https://auth.mistral.ai"),
+        (
+            "https://chat.acme.example/api/vibe/managed-config",
+            "https://auth.mistral.ai",
+        ),
+        ("https://api.eu.acme.example/v1", "https://auth.other.example"),
     ],
 )
 async def test_desktop_id_token_of_another_issuer_never_reaches_a_web_origin(
     base_url: str, foreign_issuer: str
 ) -> None:
-    def part(value: Mapping[str, object]) -> str:
-        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-
-    claims = {"iss": foreign_issuer, "aud": "desktop", "sub": "user"}
-    foreign = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
     provider = ConnectionPlatformCredentialProvider(
-        _id_token_resolver(foreign),
+        _id_token_resolver(_token_of(foreign_issuer)),
         kind="oidc_id_token",
         tenants=OidcTenantResolver(AsyncMock(side_effect=AssertionError)),
+        declared_aliases=aliases_from_declaration(ACME_REGISTRATION),
     )
 
     resolved = await provider.resolve(PlatformCredentialTarget(base_url))
@@ -1159,7 +1290,7 @@ async def test_desktop_id_token_of_another_issuer_never_reaches_a_web_origin(
     [
         ("https://chat.example.com/x", "https://chat.example.com"),
         ("https://api.ap.mistral.ai/v1", "https://api.ap.mistral.ai"),
-        ("https://api.us.globalaegis.net/v1", "https://api.us.globalaegis.net"),
+        ("https://api.us.acme.example/v1", "https://api.us.acme.example"),
         ("https://api.acme.mistral.ai/v1", "https://api.acme.mistral.ai"),
         ("https://api.eu.mistral.ai:8443/v1", "https://api.eu.mistral.ai:8443"),
         ("https://api.us.mistral.ai:8443/v1", "https://api.us.mistral.ai:8443"),
@@ -2787,40 +2918,31 @@ async def test_connected_private_cloud_blocks_public_mistral_api_and_chat_target
 
 
 @pytest.mark.asyncio
-async def test_staging_custom_home_server_allows_own_hosts_and_blocks_prod_mistral() -> (
+async def test_custom_home_server_allows_own_declared_hosts_and_blocks_prod_mistral() -> (
     None
 ):
-    """Signing in to staging (https://chat.globalaegis.net) as a custom home
-    server still reaches its own registered API, chat, and regional origins
-    while blocking Mistral's production API and chat hosts.
+    """Signing in to a custom home server (https://chat.acme.example) whose
+    registration Desktop declared still reaches its own API, chat, and regional
+    origins while blocking Mistral's production API and chat hosts.
     """
-    staging_audience = "https://api.globalaegis.net"
-
-    def part(value: Mapping[str, object]) -> str:
-        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
-
-    claims = {"iss": "https://auth.globalaegis.net", "aud": "desktop", "sub": "user"}
-    staging_token = f"{part({'alg': 'RS256'})}.{part(claims)}.signature"
+    audience = ACME_REGISTRATION.audience
     requests: list[PlatformCredentialsResolveParams] = []
     provider = ConnectionPlatformCredentialProvider(
-        _id_token_resolver(staging_token, requests),
+        _id_token_resolver(_token_of(ACME_REGISTRATION.issuer), requests),
         kind="oidc_id_token",
-        audience=staging_audience,
+        audience=audience,
         tenants=OidcTenantResolver(AsyncMock(return_value=OidcTenant("org-1"))),
+        declared_aliases=aliases_from_declaration(ACME_REGISTRATION),
     )
 
     for allowed_url in (
-        "https://api.globalaegis.net/v1/models",
-        "https://chat.globalaegis.net/api/v1/code/managed-config",
-        "https://api.eu.globalaegis.net/v1/models",
+        "https://api.acme.example/v1/models",
+        "https://chat.acme.example/api/v1/code/managed-config",
+        "https://api.eu.acme.example/v1/models",
     ):
         resolved = await provider.resolve(PlatformCredentialTarget(allowed_url))
         assert isinstance(resolved, PlatformCredentialSnapshot)
-    assert [request.audience for request in requests] == [
-        staging_audience,
-        staging_audience,
-        staging_audience,
-    ]
+    assert [request.audience for request in requests] == [audience, audience, audience]
 
     requests.clear()
     for blocked_url in (

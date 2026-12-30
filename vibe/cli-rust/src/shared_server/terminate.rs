@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::registry::{lock_state, LockState, SharedServerEntry};
 #[cfg(unix)]
-use super::registry::{open_lock, probe};
+use super::registry::{open_lock, probe, registry_dir_problem};
 use super::stop::StopTimings;
 use crate::clock;
 
@@ -32,7 +32,8 @@ pub async fn wait_until_free(lock: &Path, wait: Duration) -> bool {
 /// The lock's state for a signal, or why it cannot vouch for its pid. The hello checks the
 /// server's uid only once connected; a server whose socket is gone or closed is vouched for by
 /// its registration lock alone, so that lock must be this user's own: in a registry directory
-/// this user owns, a regular file with one link that this user owns. It is opened once, without
+/// with no [`registry_dir_problem`] (the check `shared_servers` makes, without changing it), a
+/// regular file with one link that this user owns. It is opened once, without
 /// following a link, and the file checked is the file probed.
 pub fn signal_lock_state(lock: &Path) -> Result<LockState, String> {
     use std::os::unix::fs::MetadataExt;
@@ -44,14 +45,11 @@ pub fn signal_lock_state(lock: &Path) -> Result<LockState, String> {
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     match std::fs::symlink_metadata(registry) {
-        Ok(meta) if meta.uid() != euid => {
-            return Err(format!(
-                "its registry {} belongs to another user (uid {})",
-                registry.display(),
-                meta.uid()
-            ));
+        Ok(meta) => {
+            if let Some(why) = registry_dir_problem(&meta, euid) {
+                return Err(format!("its registry {}: {why}", registry.display()));
+            }
         }
-        Ok(_) => {}
         Err(error) => return Ok(LockState::Unknown(error)),
     }
     let file = match open_lock(lock) {
@@ -176,7 +174,8 @@ pub enum ForceCheck {
 /// The registration lock is held only while its server runs, and the server registered its own
 /// pid. So a lock still held when read after the handle was opened means the handle is that
 /// server's. The process must also run as this user, and must have started before the
-/// registration (a later one has a reused pid).
+/// registration (a later one has a reused pid); a registration without a start time cannot show
+/// that, and every shared server writes one.
 pub fn force_check(
     own_user: &str,
     process_user: Result<&str, &std::io::Error>,
@@ -202,10 +201,13 @@ pub fn force_check(
     }
     match (created_ms, started_at) {
         (Err(error), _) => ForceCheck::Refuse(format!("its start time cannot be read ({error})")),
+        (Ok(_), None) => {
+            ForceCheck::Refuse("its registration gives no start time to compare".to_owned())
+        }
         (Ok(created), Some(started)) if created > started + START_SLACK_MS => ForceCheck::Refuse(
             "it started after its server registered: the pid names another process".to_owned(),
         ),
-        _ => ForceCheck::End,
+        (Ok(_), Some(_)) => ForceCheck::End,
     }
 }
 

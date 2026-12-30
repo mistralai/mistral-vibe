@@ -6,6 +6,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from acp.schema import (
+    Annotations,
     ClientCapabilities,
     Implementation,
     TextContentBlock as AcpTextContentBlock,
@@ -16,6 +17,7 @@ import pytest
 from tests.stubs.fake_client import FakeClient
 from vibe.acp.agent import VibeAcpAgent
 from vibe.acp.commands.registry import AcpCommandRegistry
+from vibe.acp.exceptions import InvalidRequestError
 from vibe.acp.session import AcpSession
 from vibe.app_server.events import AppServerEvent, HistoryEntryAdded
 from vibe.app_server.models import (
@@ -142,3 +144,46 @@ async def test_vscode_extension_gets_its_prompt_echoed_to_acknowledge_it(
     assert _echoed_prompts(client) == [text]
     if text == "hello":
         assert _user_chunks(client)[-1].message_id == QUEUED_MESSAGE_ID
+
+
+@pytest.mark.asyncio
+async def test_vscode_extension_fully_filtered_prompt_is_rejected_without_unacknowledged_end_turn() -> (
+    None
+):
+    agent, client = _agent("mistral-vibe-vscode")
+
+    with pytest.raises(
+        InvalidRequestError, match="Prompt contains no content for the assistant"
+    ):
+        await agent.prompt(
+            "session",
+            [
+                AcpTextContentBlock(
+                    type="text",
+                    text="USER_ONLY",
+                    annotations=Annotations(audience=["user"]),
+                )
+            ],
+        )
+
+    assert _user_chunks(client) == []
+    cast(Any, agent.sessions["session"].app_server).act.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_vscode_extension_mixed_prompt_still_echoes_assistant_text() -> None:
+    agent, client = _agent("mistral-vibe-vscode")
+
+    await agent.prompt(
+        "session",
+        [
+            AcpTextContentBlock(
+                type="text",
+                text="USER_ONLY",
+                annotations=Annotations(audience=["user"]),
+            ),
+            AcpTextContentBlock(type="text", text="hello"),
+        ],
+    )
+
+    assert _echoed_prompts(client) == ["hello"]

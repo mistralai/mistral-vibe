@@ -71,8 +71,8 @@ impl CompactionLimits {
 pub(in crate::core) use context::{
     Rebuilt, Reduction, SummaryAcceptance, SummaryCut, SummaryCutCause, SummaryRejection,
     accept_cut_off_summary, accept_summary, fit_latest_user_message_to_budget,
-    images_kept_by_rebuild, latest_preserved_user_index, minimum_replacement_fits, prompt_message,
-    validate_prompt,
+    images_kept_by_rebuild, is_truncated_user_message, latest_preserved_user_index,
+    minimum_replacement_fits, prompt_message, validate_prompt,
 };
 pub(in crate::core) use context_usage::reply_context_usage;
 pub(in crate::core) use execution::{
@@ -89,8 +89,8 @@ pub(in crate::core) use overflow::{
     EstimateCorrection, ExactRequestTokens, RequestRevision, is_context_overflow,
 };
 pub(in crate::core) use projection::{
-    CompactionPhase, CompactionProjection, CompactionProjectionFit, CompactionRequestKind,
-    PartialSummary,
+    CompactionImageOmission, CompactionPhase, CompactionProjection, CompactionProjectionFit,
+    CompactionRequestKind, PartialSummary,
 };
 pub(crate) use prompts::Prompts;
 pub(in crate::core) use request_size::{

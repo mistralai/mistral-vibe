@@ -27,6 +27,7 @@ from vibe.setup.auth._auth_mechanism import (
 )
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
+    OidcSignOutIncompleteError,
     OidcStorageError,
     bump_oidc_slot_generation,
     is_oidc_storage_disabled,
@@ -42,6 +43,7 @@ from vibe.utils.keyring import (
 from vibe.utils.platform import is_windows
 
 if TYPE_CHECKING:
+    from vibe.setup.auth._oidc_credentials import OidcTokens
     from vibe.setup.auth._oidc_service import OidcService
 
 type OidcClearer = Callable[[], Awaitable[bool]]
@@ -116,14 +118,24 @@ async def clear_cli_oidc_for_logout(
             service_factory() if service_factory is not None else OidcService.from_env()
         )
     except OidcError:
+        from vibe.setup.auth._oidc_service import _clear_persisted_oidc_mechanism
+
         bump_oidc_slot_generation()
         clear_default_cli_tenant_resolver()
         _notify_changed(on_credentials_changed)
+        incomplete: OidcSignOutIncompleteError | None = None
+        taken: list[OidcTokens] = []
         try:
-            taken = await OidcCredentialStore().take_all()
+            try:
+                taken = await OidcCredentialStore().take_all()
+            except OidcSignOutIncompleteError as exc:
+                incomplete, taken = exc, exc.taken
+            await asyncio.to_thread(_clear_persisted_oidc_mechanism)
         finally:
             clear_default_cli_tenant_resolver()
             _notify_changed(on_credentials_changed)
+        if incomplete is not None:
+            raise incomplete
         return bool(taken)
     return await service.clear_session()
 

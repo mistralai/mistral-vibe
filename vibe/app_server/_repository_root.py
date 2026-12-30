@@ -47,9 +47,9 @@ def locate_checkout(cwd: Path) -> Checkout | None:
                 return Checkout(
                     root=_linked_checkout_root(folder, marker), checkout=folder
                 )
-    # A marker that is not UTF-8 (`ValueError`) leaves the folder unplaced
-    # rather than failing a whole session list.
-    except (OSError, ValueError):
+    # A marker that is not UTF-8 (`ValueError`) or a symlink loop (`RuntimeError`
+    # on Python 3.12) leaves the folder unplaced rather than failing a whole session list.
+    except (OSError, RuntimeError, ValueError):
         return None
     return None
 

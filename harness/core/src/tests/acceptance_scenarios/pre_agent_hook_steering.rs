@@ -72,6 +72,59 @@ fn steering_during_the_pre_agent_hook_follows_the_message_it_passes_on() {
 }
 
 ///
+/// *Prepare*: A turn waits on its pre-agent hook, with a pre-LLM hook after it, and took
+/// steering; its checkpoint has a field a newer build wrote on the steering's queue entry.
+/// *Do*: Restore that checkpoint and let the pre-agent hook pass the message on.
+/// *Assert*: The steering stays queued for the pre-LLM hook, and the next checkpoint writes the
+/// field back on its queue entry (ADR 0044).
+///
+#[test]
+fn steering_queued_past_the_pre_agent_hook_keeps_the_fields_a_newer_build_wrote() {
+    // Prepare
+    let turn_id = "turn-steer-keeps-fields";
+    let mut config = config_with_pre_agent_hook();
+    crate::core::testing::add_always_hook(&mut config, HookPoint::PreLlmCall);
+    let mut runtime = SynchronousRuntime::new(config.clone());
+    let hook = runtime
+        .apply(
+            user_message(turn_id, "find flights to Lisbon", "queue"),
+            running(turn_id)
+                .dispatch(pre_agent_hook("find flights to Lisbon"))
+                .observe(turn_started(turn_id, "find flights to Lisbon")),
+        )
+        .only_action();
+    runtime.receive_steering(turn_id, "only direct ones", &[&hook]);
+    let mut saved = runtime.checkpoint_value();
+    assert_eq!(saved["pending_input"][0]["type"], "steering");
+    saved["pending_input"][0]["newer_field"] = json!("kept");
+    runtime.restore_checkpoint_value(saved, config);
+
+    // Do
+    runtime.apply(
+        hook_completed(
+            &hook,
+            "pre_agent_turn",
+            continue_with("find flights to Lisbon"),
+        ),
+        running(turn_id)
+            .observe(with_held_steering(
+                turn_input_settled_committed(turn_id, "find flights to Lisbon"),
+                &["only direct ones"],
+            ))
+            .dispatch(hook_call(
+                "pre_llm_call",
+                &["test-hook-1-PreLlmCall"],
+                Value::Null,
+            )),
+    );
+
+    // Assert
+    let pending = &runtime.checkpoint_value()["pending_input"];
+    assert_eq!(pending[0]["type"], "steering", "{pending}");
+    assert_eq!(pending[0]["newer_field"], "kept", "{pending}");
+}
+
+///
 /// *Prepare*: For each way a turn can end before its pre-agent hook passes a message on (skip,
 /// hook failure, interrupt), a turn waits on its hook and took steering.
 /// *Do*: End the turn that way, then run the next turn through its own hook.

@@ -14,6 +14,7 @@ the relative density between categories matters.
 from __future__ import annotations
 
 import asyncio
+import collections
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 import json
@@ -34,7 +35,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustToolDefinition,
     RustToolMessage,
 )
-from mistralai_vibe_local_harness.vibe import ModelRequest
+from mistralai_vibe_local_harness.vibe import CompletionPurpose, ModelRequest
 from vibe.app_server._skill_invocation import is_skill_content
 from vibe.app_server.models import PublicSessionState
 from vibe.app_server.protocol import (
@@ -74,6 +75,25 @@ class PayloadSizes:
         return [self.system, self.tools, self.skills, self.conversation]
 
 
+# How many refused calls of a session wait for their warning at most. Core
+# sends one request at a time, so only the refusals of the last moments wait;
+# the bound drops those whose warning never comes.
+_REFUSALS_KEPT = 8
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedRequest:
+    """A call the provider refused as too long: its turn and the reason."""
+
+    turn_id: str
+    # What the provider answered.
+    refusal: str
+    # An agent call, or a compaction call the compaction model refused.
+    purpose: CompletionPurpose
+    # Whether it held an image or other media, which Core counts at a guess.
+    has_media: bool
+
+
 class ModelRequestLog:
     """The sizes of the newest agent model input of each session.
 
@@ -90,11 +110,18 @@ class ModelRequestLog:
     only if the default executor is shut down first, which ``asyncio.run``
     does, or if :meth:`flush` ran: a session's close calls it, as the app
     server's SIGTERM path ends with ``os._exit``.
+
+    A call the provider refused as too long is kept apart, in memory only: it
+    measured no usage, so the breakdown never reads it.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._latest: dict[str, PayloadSizes] = {}
+        # Each session's refused calls whose warning was not read yet, oldest
+        # first: Core warns once per refusal, in order, after the call is
+        # reported, and the warning is read later.
+        self._refused: dict[str, collections.deque[RefusedRequest]] = {}
         self._root_session_id: str | None = None
         self._sessions_dir: Path | None = None
         self._tool_sizes: dict[
@@ -119,6 +146,20 @@ class ModelRequestLog:
             session_id = child if separator else self._root_session_id
             if session_id is None:
                 return
+        if request.refusal is not None:
+            refused = RefusedRequest(
+                request.turn_id,
+                request.refusal,
+                request.purpose,
+                _holds_media(request.messages),
+            )
+            with self._lock:
+                self._refused.setdefault(
+                    session_id, collections.deque(maxlen=_REFUSALS_KEPT)
+                ).append(refused)
+            return
+        if request.purpose != "agent":
+            return
         sizes = replace(
             message_sizes(request.messages), tools=self._tool_size(request.tools)
         )
@@ -199,6 +240,21 @@ class ModelRequestLog:
         with self._lock:
             return self._latest.get(session_id)
 
+    def take_refused(self, session_id: str, turn_id: str) -> RefusedRequest | None:
+        """The oldest call of ``session_id``'s turn ``turn_id`` the provider
+        refused as too long and no warning was paired with yet, once.
+
+        Calls of earlier turns go: their warnings were read or never came, as
+        a refusal Core does not compact after fails the turn without one.
+        """
+        with self._lock:
+            queue = self._refused.get(session_id)
+            while queue:
+                refused = queue.popleft()
+                if refused.turn_id == turn_id:
+                    return refused
+            return None
+
     def saved(self, session_id: str) -> PayloadSizes | None:
         """The sizes a previous process saved for ``session_id``, if any."""
         with self._lock:
@@ -271,6 +327,15 @@ def message_sizes(messages: Iterable[RustMessage]) -> PayloadSizes:
             skills += inlined
             conversation += _text_characters(message.content) - inlined
     return PayloadSizes(system=system, skills=skills, conversation=conversation)
+
+
+def _holds_media(messages: Iterable[RustMessage]) -> bool:
+    return any(
+        not isinstance(block, RustTextContentBlock | RustEmbeddedResourceContentBlock)
+        for message in messages
+        if not isinstance(message, RustSystemMessage | RustAssistantMessage)
+        for block in message.content
+    )
 
 
 def tool_characters(tools: Iterable[RustToolDefinition]) -> int:

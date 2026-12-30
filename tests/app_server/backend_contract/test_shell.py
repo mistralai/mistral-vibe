@@ -200,6 +200,67 @@ async def test_a_prompt_sent_during_a_manual_shell_command_on_the_direct_path_is
     assert backend_contract_mistral_api.call_count == 0
 
 
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_a_prompt_sent_while_a_manual_shell_command_runs_beside_a_turn_is_queued(
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_session: AppServerSession,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A turn held open, and a manual `!` command running beside it.
+    *Do*: Send a prompt, then let the command and the turn end.
+    *Assert*: The prompt is accepted and runs as the next Turn, which never
+    sees the output of the command that ended during the first one.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release_turn = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        side_effect=[
+            backend_contract_gated_mistral_response(
+                "finished", started=started, release=release_turn
+            ),
+            backend_contract_mistral_response("answer"),
+        ]
+    )
+    session = backend_contract_session
+
+    async def consume_turn() -> None:
+        _ = [event async for event in session.act("wait")]
+
+    turn = asyncio.create_task(consume_turn())
+    release_shell = tmp_path / "release"
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        stream = session.resources.shell.run(
+            f"while [ ! -e '{release_shell}' ]; do sleep 0.05; done; "
+            "printf 'side output'"
+        )
+        assert isinstance(await anext(stream), HistoryEntryAdded)
+
+        # Do
+        queued = await session.enqueue("what next?")
+        release_shell.touch()
+        _ = [event async for event in stream]
+    finally:
+        release_turn.set()
+        await turn
+    async with asyncio.timeout(10):
+        async for event in session.events():
+            if isinstance(event, TurnCompleted):
+                break
+
+    # Assert
+    assert queued.id
+    assert backend_contract_mistral_api.call_count == 2
+    sent = backend_contract_mistral_api.calls.last.request.content.decode()
+    assert "what next?" in sent
+    assert "side output" not in sent
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
 @pytest.mark.asyncio
 async def test_an_interrupted_manual_shell_command_pauses_the_prompt_behind_it(
@@ -289,6 +350,66 @@ async def test_a_manual_shell_request_refused_before_running_leaves_the_queue_go
     assert error.code is ProtocolErrorCode.CONFLICT
     assert held.paused is False
     assert backend_contract_mistral_api.call_count == 1
+
+
+@pytest.mark.both_paths
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell commands")
+@pytest.mark.asyncio
+async def test_manual_shell_command_during_a_turn_runs_but_skips_injection(
+    backend_contract_gated_mistral_response: Callable[..., httpx.Response],
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_connection: BackendContractConnection,
+    backend_contract_session: AppServerSession,
+) -> None:
+    """*Prepare*: A turn held open by a gated model response.
+    *Do*: Run a manual `!` command while the turn is active.
+    *Assert*: The command completes and records its effect, but the response
+    reports ``contextInjected=False`` and the output never reaches the model.
+    """
+    # Prepare
+    started = asyncio.Event()
+    release = asyncio.Event()
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_gated_mistral_response(
+            "finished", started=started, release=release
+        )
+    )
+
+    async def consume_turn() -> None:
+        _ = [event async for event in backend_contract_session.act("wait")]
+
+    turn = asyncio.create_task(consume_turn())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+
+        # Do
+        response = await backend_contract_connection.client.request(
+            "session/shellCommand",
+            SessionShellCommandParams(
+                session_id=backend_contract_session.session_id,
+                command="printf 'side output'",
+                action="run",
+                operation_id="shell-mid-turn",
+            ),
+        )
+
+        # Assert
+        assert response["contextInjected"] is False, (
+            "a shell during a turn must report that the model saw nothing"
+        )
+        assert response["accepted"] is True
+        restored = _shell_history(backend_contract_session)
+        assert [entry.id for entry in restored] == ["shell-mid-turn"]
+        assert isinstance(restored[0].state, CompletedEffectState)
+        assert restored[0].state.output_text == "side output"
+    finally:
+        release.set()
+        await turn
+
+    sent = backend_contract_mistral_api.calls.last.request.content.decode()
+    assert "side output" not in sent, (
+        "the mid-turn shell output must not be injected into the model's context"
+    )
 
 
 async def _run_manual_shell(

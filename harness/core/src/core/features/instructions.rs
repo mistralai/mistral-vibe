@@ -21,12 +21,11 @@ use crate::core::model_input_budget::estimate_model_input_tokens;
 use crate::core::prompt::budgeted_system_prompt;
 use crate::core::state::HarnessState;
 use crate::core::tools::resolved::ResolvedTools;
-use crate::core::wire::content::ContentBlock;
 use crate::core::wire::message::{
     InstructionsNote, Message, StoredMessage, is_core_key, validate_runtime_instructions_key,
 };
 
-const DEFAULT_MAX_TOKENS: u64 = 16_000;
+const DEFAULT_MAX_TOKENS: u64 = 25_600;
 const DEFAULT_MAX_THRESHOLD_PERCENT: u8 = 10;
 
 /// The most the live instructions may take together, by estimate. With
@@ -146,7 +145,13 @@ pub(crate) fn upsert_note_given(
     live: bool,
 ) -> StoredMessage {
     if !live {
-        return StoredMessage::instructions(InstructionsNote::Upsert { key }, text);
+        return StoredMessage::instructions(
+            InstructionsNote::Upsert {
+                key,
+                unknown: Default::default(),
+            },
+            text,
+        );
     }
     let overwrite = render(
         &state.config().settings.prompts.instructions.overwrite_note,
@@ -154,7 +159,11 @@ pub(crate) fn upsert_note_given(
         content,
     );
     StoredMessage::instructions(
-        InstructionsNote::Overwrite { key, carried: text },
+        InstructionsNote::Overwrite {
+            key,
+            carried: text,
+            unknown: Default::default(),
+        },
         overwrite,
     )
 }
@@ -181,7 +190,7 @@ pub(crate) fn live_note_texts(state: &HarnessState) -> HashMap<&str, Option<&str
                 (InstructionsNote::Overwrite { carried, .. }, _) => Some(carried.as_str()),
                 (InstructionsNote::Upsert { .. }, Message::User { content, .. }) => {
                     match content.as_slice() {
-                        [ContentBlock::Text(text)] => Some(text.text.as_str()),
+                        [block] => block.block().as_text().map(|text| text.text.as_str()),
                         _ => None,
                     }
                 }
@@ -213,13 +222,16 @@ fn render(template: &str, key: &str, content: &str) -> String {
 /// The note compaction carries for a live key: an overwrite note is carried
 /// as the plain note for its text, since the text it replaced is gone.
 fn carried_note(stored: &StoredMessage) -> StoredMessage {
-    let Some(InstructionsNote::Overwrite { key, carried }) = &stored.instructions else {
+    let Some(InstructionsNote::Overwrite { key, carried, .. }) = &stored.instructions else {
         return stored.clone();
     };
     StoredMessage {
         turn_index: stored.turn_index,
         ..StoredMessage::instructions(
-            InstructionsNote::Upsert { key: key.clone() },
+            InstructionsNote::Upsert {
+                key: key.clone(),
+                unknown: Default::default(),
+            },
             carried.clone(),
         )
     }
@@ -250,7 +262,13 @@ pub(crate) fn deletion_note(state: &HarnessState, key: String) -> StoredMessage 
         .instructions
         .deletion_note
         .replace("{key}", &key);
-    StoredMessage::instructions(InstructionsNote::Delete { key }, text)
+    StoredMessage::instructions(
+        InstructionsNote::Delete {
+            key,
+            unknown: Default::default(),
+        },
+        text,
+    )
 }
 
 /// The indexes, ascending, of the newest note of each live key. A key whose
@@ -415,6 +433,7 @@ fn no_room_for_summary(
     ));
     if minimum_replacement_fits(
         live,
+        None,
         generated_system,
         resolved_tools.top_level_tools(),
         budget,
@@ -437,9 +456,11 @@ mod tests {
     fn the_limit_is_the_smaller_of_the_cap_and_the_threshold_share() {
         let settings = Settings::default();
 
-        assert_eq!(settings.limit(None), 16_000);
+        assert_eq!(settings.limit(None), 25_600);
         assert_eq!(settings.limit(Some(40_000)), 4_000);
-        assert_eq!(settings.limit(Some(202_144)), 16_000);
+        assert_eq!(settings.limit(Some(202_144)), 20_214);
+        assert_eq!(settings.limit(Some(256_000)), 25_600);
+        assert_eq!(settings.limit(Some(400_000)), 25_600);
     }
 
     #[test]

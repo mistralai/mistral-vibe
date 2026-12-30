@@ -9,7 +9,8 @@ semantics stay identical to the in-process wizard.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 import os
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -18,6 +19,7 @@ from keyring.errors import KeyringError
 from vibe import __version__
 from vibe.app_server._credential_selection import (
     MISTRAL_API_KEY_ENV,
+    AuthTelemetrySnapshot,
     _uses_extension_oidc,
     is_cli_connection,
     is_vscode_extension_connection,
@@ -25,6 +27,7 @@ from vibe.app_server._credential_selection import (
 from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server._provider_auth import active_credential_source, exports_same_key
+from vibe.app_server._setup_oidc import OidcSignOutIncompleteFailure
 from vibe.app_server.protocol import (
     ProtocolErrorCode,
     SetupAuthStatusParams,
@@ -41,6 +44,7 @@ from vibe.app_server.protocol import (
     SetupSubmitChoicesParams,
     SetupSubmitChoicesResponse,
 )
+from vibe.app_server.provider_auth import ProviderCredentialSourceKind
 from vibe.core.config import (
     DEFAULT_ACTIVE_MODEL_CONFIG,
     DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
@@ -56,12 +60,18 @@ from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
-from vibe.setup.auth._auth_mechanism import AuthMechanism, has_configured_cli_oidc
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    env_auth_mechanism_override,
+    has_configured_cli_oidc,
+)
 from vibe.setup.auth._oidc_config import (
+    OidcConfig,
     OidcError,
     OidcFlow,
     oidc_enabled,
     resolve_oidc_flow,
+    validate_oidc_url,
 )
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
@@ -72,7 +82,14 @@ from vibe.setup.auth.api_key_persistence import (
     remove_api_key,
     resolve_api_key_provider,
 )
-from vibe.setup.auth.auth_state import AuthState, assess_auth_state
+from vibe.setup.auth.auth_state import (
+    AuthState,
+    AuthStateKind,
+    _has_cli_oidc_provider_shape,
+    _targets_default_cli_oidc_destination,
+    assess_auth_state,
+    supports_cli_oidc_provider,
+)
 from vibe.setup.auth.onboarding_context import (
     configured_active_provider_or_reason,
     pinned_console_api_base,
@@ -81,12 +98,29 @@ from vibe.setup.auth.onboarding_context import (
     with_console_sign_in_urls,
 )
 from vibe.utils.api_keys import has_provider_credential
+from vibe.utils.session_environment import session_variables
 
 if TYPE_CHECKING:
     from vibe.app_server._connection_protocol import ClientInfo
 
 # Only written by the wizard path.
 _THEME_FIELD = "/theme"
+_API_KEY_AUTH_STATES = frozenset({
+    AuthStateKind.OS_KEYRING,
+    AuthStateKind.VIBE_HOME_ENV_FILE,
+    AuthStateKind.PROCESS_ENV,
+})
+
+
+@dataclass(frozen=True, slots=True)
+class SetupAuthContext:
+    """One connection's environment and auth actions for setup RPCs."""
+
+    environment: Mapping[str, str] | None
+    on_auth_telemetry: Callable[[str, str], Awaitable[AuthTelemetrySnapshot | None]]
+    on_oidc_sign_out: Callable[[str], Awaitable[bool | None]]
+    on_oidc_sign_out_complete: Callable[[AuthMechanism | None], None]
+    on_api_key_sign_out_complete: Callable[[], None] | None = None
 
 
 class SetupRequestHandler:
@@ -119,14 +153,23 @@ class SetupRequestHandler:
         | None = None,
         clear_oidc: Callable[[], Awaitable[bool]] | None = None,
         desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
     ) -> ProtocolModel:
         match method:
             case "setup/auth-status":
                 validate_params(SetupAuthStatusParams, raw_params)
-                response = await self._auth_status()
+                response = await self._auth_status(
+                    client_info,
+                    desktop_credentials=desktop_credentials,
+                    auth_context=auth_context,
+                )
             case "setup/sign-out":
                 validate_params(SetupSignOutParams, raw_params)
-                response = await self._sign_out()
+                response = await self._sign_out(
+                    client_info,
+                    desktop_credentials=desktop_credentials,
+                    auth_context=auth_context,
+                )
             case "setup/logout":
                 validate_params(SetupLogoutParams, raw_params)
                 response = await self._logout(
@@ -137,7 +180,10 @@ class SetupRequestHandler:
             case "setup/status":
                 params = validate_params(SetupStatusParams, raw_params)
                 response = await self._status(
-                    params, client_info, desktop_credentials=desktop_credentials
+                    params,
+                    client_info,
+                    desktop_credentials=desktop_credentials,
+                    auth_context=auth_context,
                 )
             case "setup/store-credential":
                 params = validate_params(SetupStoreCredentialParams, raw_params)
@@ -196,12 +242,25 @@ class SetupRequestHandler:
         # resolved schema of the default orchestrator, never raw TOML.
         return await build_default_orchestrator(harness_files=self._harness_files)
 
+    async def resolved_config(self) -> VibeConfigSchema:
+        """The resolved user configuration for pre-session setup checks."""
+        return (await self._orchestrator()).config
+
+    def _assessment_environment(
+        self, auth_context: SetupAuthContext | None
+    ) -> tuple[Mapping[str, str], Mapping[str, str] | None]:
+        """The pre-dotenv snapshot and private mapping for this connection."""
+        if auth_context is None or auth_context.environment is None:
+            return self._initial_environment, None
+        return auth_context.environment, auth_context.environment
+
     async def _status(
         self,
         params: SetupStatusParams,
         client_info: ClientInfo,
         *,
         desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
     ) -> SetupStatusResponse:
         config = (await self._orchestrator()).config
         # The failed session's handshake names the provider (the runtime's
@@ -215,7 +274,9 @@ class SetupRequestHandler:
         provider = with_console_sign_in_urls(configured, config.console_base_url)
         offered, offered_urls_derived = _offered_mistral_provider(config, provider)
         pinned_console_url = _pinned_console_url()
-        is_desktop = client_info.entrypoint == "desktop" or desktop_credentials
+        is_cli = is_cli_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
         is_extension = is_vscode_extension_connection(
             client_info, has_connection_credentials=desktop_credentials
         )
@@ -227,9 +288,7 @@ class SetupRequestHandler:
             oidc_target_allowed,
         ) = await asyncio.to_thread(
             _resolve_setup_status_credentials,
-            is_cli=is_cli_connection(
-                client_info, has_connection_credentials=desktop_credentials
-            ),
+            is_cli=is_cli,
             is_extension=is_extension,
             flag_enabled=oidc_flag,
             provider=provider,
@@ -241,7 +300,11 @@ class SetupRequestHandler:
         # credentials; gate on is_extension so host-authenticated Desktop
         # connections never inherit oidc_enabled from an ambient env var.
         oidc_active = oidc_flag and (
-            (not is_desktop and oidc_target_allowed)
+            (
+                client_info.entrypoint != "desktop"
+                and not desktop_credentials
+                and oidc_target_allowed
+            )
             or (is_extension and _uses_extension_oidc(MISTRAL_API_KEY_ENV))
         )
         allow_api_key_setup = (
@@ -281,36 +344,235 @@ class SetupRequestHandler:
             oidc_enabled=oidc_active,
             oidc_flow=_resolved_oidc_flow(flag_enabled=oidc_active),
             allow_mistral_api_key_setup=(allow_api_key_setup if oidc_flag else None),
-            active_credential_source=await active_credential_source(provider),
+            active_credential_source=await _setup_credential_source(
+                provider,
+                is_cli=is_cli,
+                is_extension=is_extension,
+                pinned_console_url=pinned_console_url,
+                auth_context=auth_context,
+            ),
             mistral_active_credential_source=(
-                await active_credential_source(offered) if offered is not None else None
+                await _setup_credential_source(
+                    offered,
+                    is_cli=is_cli,
+                    is_extension=is_extension,
+                    pinned_console_url=pinned_console_url,
+                    auth_context=auth_context,
+                )
+                if offered is not None
+                else None
             ),
         )
 
-    async def _auth_status(self) -> SetupAuthStatusResponse:
+    async def _auth_status(
+        self,
+        client_info: ClientInfo,
+        *,
+        desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
+    ) -> SetupAuthStatusResponse:
         provider = _seed_provider((await self._orchestrator()).config)
-        return _auth_status_response(
+        env_var = provider.api_key_env_var
+        pinned_console_url = _pinned_console_url()
+        uses_mistral_oidc = bool(env_var) and _provider_supports_connection_oidc(
+            provider, pinned_console_url=pinned_console_url
+        )
+        auth = (
+            await auth_context.on_auth_telemetry(env_var, provider.api_base)
+            if uses_mistral_oidc and auth_context is not None
+            else None
+        )
+        initial_environment, environ = self._assessment_environment(auth_context)
+        response = _auth_status_response(
             provider,
-            initial_environment=self._initial_environment,
-            pinned_console_url=_pinned_console_url(),
+            initial_environment=initial_environment,
+            pinned_console_url=pinned_console_url,
+            environ=environ,
+        )
+        is_extension = is_vscode_extension_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
+        if auth is not None and _is_cli_oidc(auth):
+            # Project the credential this connection actually selected onto the
+            # existing wire states; never authenticate through its fallback.
+            presence = auth.selected_credential_presence
+            if presence is None:
+                raise _unknown_oidc_presence()
+            if presence:
+                sign_out_available = True
+                if is_extension:
+                    sign_out_available = (
+                        response.sign_out_available
+                        or response.auth_state == "signed_out"
+                    )
+            else:
+                # A missing bound OIDC session is not authentication through
+                # the fallback, but its removable fallback may still be cleaned.
+                sign_out_available = response.sign_out_available
+            return response.model_copy(
+                update={
+                    "authenticated": presence,
+                    "auth_state": "os_keyring" if presence else "signed_out",
+                    "auth_mechanism": "oidc" if presence else None,
+                    "sign_out_available": sign_out_available,
+                }
+            )
+        if (
+            is_extension
+            and uses_mistral_oidc
+            and auth is not None
+            and auth.oidc_presence_applicable
+            and auth.oidc_credential_presence is None
+        ):
+            if auth.selected_credential_presence is None:
+                raise _unknown_oidc_presence()
+            # The API key is known, but sign-out must not leave an unread OIDC
+            # session behind or remove the key before that session is cleared.
+            return response.model_copy(update={"sign_out_available": False})
+        return response
+
+    async def _sign_out(
+        self,
+        client_info: ClientInfo,
+        *,
+        desktop_credentials: bool = False,
+        auth_context: SetupAuthContext | None = None,
+    ) -> ProtocolModel:
+        provider = _seed_provider((await self._orchestrator()).config)
+        env_var = provider.api_key_env_var
+        pinned_console_url = _pinned_console_url()
+        uses_mistral_oidc = bool(env_var) and _provider_supports_connection_oidc(
+            provider, pinned_console_url=pinned_console_url
+        )
+        auth = (
+            await auth_context.on_auth_telemetry(env_var, provider.api_base)
+            if uses_mistral_oidc and auth_context is not None
+            else None
+        )
+        initial_environment, environ = self._assessment_environment(auth_context)
+        state = _assess_provider(provider, initial_environment, environ=environ)
+        is_extension = is_vscode_extension_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
+        invalid_oidc_clearable = uses_mistral_oidc and _can_clear_invalid_oidc_config(
+            provider, pinned_console_url=pinned_console_url
+        )
+        oidc_selected = auth is not None and _is_cli_oidc(auth)
+        if _has_unknown_oidc_presence(
+            auth,
+            uses_mistral=uses_mistral_oidc,
+            invalid_oidc_clearable=invalid_oidc_clearable,
+            is_extension=is_extension,
+        ):
+            raise _unknown_oidc_presence()
+        known_oidc_present = uses_mistral_oidc and (
+            (
+                oidc_selected
+                and auth is not None
+                and auth.selected_credential_presence is True
+            )
+            or (
+                is_extension
+                and auth is not None
+                and auth.oidc_credential_presence is True
+            )
         )
 
-    async def _sign_out(self) -> ProtocolModel:
-        provider = _seed_provider((await self._orchestrator()).config)
-        state = _assess_provider(provider, self._initial_environment)
+        async def remove_fallback() -> None:
+            try:
+                await asyncio.to_thread(
+                    remove_api_key, provider, ignore_keyring_errors_on_skip_flag=True
+                )
+            except (OSError, ValueError, KeyringError) as exc:
+                raise RequestFailure(
+                    ProtocolErrorCode.INTERNAL_ERROR, f"Failed to sign out: {exc}"
+                ) from exc
+
+        if env_var and (
+            known_oidc_present
+            or _should_retry_oidc_sign_out(
+                auth,
+                uses_mistral=uses_mistral_oidc,
+                oidc_selected=oidc_selected,
+                is_cli=is_cli_connection(
+                    client_info, has_connection_credentials=desktop_credentials
+                ),
+                is_extension=is_extension,
+                invalid_oidc_clearable=invalid_oidc_clearable,
+            )
+        ):
+            if auth_context is None:
+                raise RequestFailure(
+                    ProtocolErrorCode.INTERNAL_ERROR,
+                    "OIDC sign-out is unavailable on this connection",
+                )
+            if (
+                is_extension
+                and not state.sign_out_available
+                and state.kind is not AuthStateKind.SIGNED_OUT
+            ):
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    f"Sign out is not available for auth state: {state.kind.value}",
+                )
+            mechanism = (
+                AuthMechanism.API_KEY
+                if not is_extension and state.can_use_active_provider
+                else None
+            )
+            # Always remove the inactive credential before the active one so a
+            # storage failure leaves the active credential intact and sign-out
+            # retryable:
+            # - Active OIDC + fallback API key (extension): remove fallback key
+            #   first, then clear active OIDC.
+            # - Active API key + dormant/pending OIDC (extension or CLI rebound
+            #   to API key): clear dormant/pending OIDC first, then remove
+            #   active API key.
+            if is_extension and oidc_selected and state.sign_out_available:
+                await remove_fallback()
+            try:
+                cleared_oidc = await auth_context.on_oidc_sign_out(env_var)
+            except OidcSignOutIncompleteFailure:
+                auth_context.on_oidc_sign_out_complete(mechanism)
+                raise
+            if (
+                not known_oidc_present
+                and cleared_oidc is False
+                and not state.sign_out_available
+            ):
+                raise RequestFailure(
+                    ProtocolErrorCode.INVALID_PARAMS,
+                    f"Sign out is not available for auth state: {state.kind.value}",
+                )
+            remove_api_key_after = state.sign_out_available and (
+                not oidc_selected
+                or (
+                    not is_extension
+                    and not known_oidc_present
+                    and cleared_oidc is False
+                )
+            )
+            try:
+                if remove_api_key_after:
+                    await remove_fallback()
+                    if not is_extension:
+                        mechanism = None
+            finally:
+                # Rebind and announce after any fallback/active key removal has
+                # finished so subscribers observe the settled post-sign-out state.
+                auth_context.on_oidc_sign_out_complete(mechanism)
+            return ProtocolModel()
         if not state.sign_out_available:
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,
                 f"Sign out is not available for auth state: {state.kind.value}",
             )
-        try:
-            await asyncio.to_thread(
-                remove_api_key, provider, ignore_keyring_errors_on_skip_flag=True
-            )
-        except (OSError, ValueError, KeyringError) as exc:
-            raise RequestFailure(
-                ProtocolErrorCode.INTERNAL_ERROR, f"Failed to sign out: {exc}"
-            ) from exc
+        await remove_fallback()
+        if (
+            auth_context is not None
+            and auth_context.on_api_key_sign_out_complete is not None
+        ):
+            auth_context.on_api_key_sign_out_complete()
         return ProtocolModel()
 
     async def _store_credential(
@@ -655,21 +917,165 @@ def _pinned_console_url() -> str | None:
     # `import vibe.app_server.stdio` over its startup import budget.
     from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
 
-    return pinned_console_url_from_env()
+    return pinned_console_url_from_env(environ=session_variables())
+
+
+def _provider_supports_connection_oidc(
+    provider: ProviderConfig, *, pinned_console_url: str | None
+) -> bool:
+    """Whether ``provider`` may bind to the connection's CLI OIDC session.
+
+    Excludes ``credential_command``, non-Mistral, custom console, custom API
+    base, and ``VIBE_CUSTOM_CONSOLE_URL``-pinned setups while still matching a
+    default Mistral SaaS provider under an invalid ``VIBE_CLI_OIDC_*`` override
+    so fail-closed status and dormant-OIDC sign-out still engage.
+    """
+    if pinned_console_url is not None or not _has_cli_oidc_provider_shape(provider):
+        return False
+    if supports_cli_oidc_provider(provider):
+        return True
+    return _has_invalid_oidc_config() and _targets_default_cli_oidc_destination(
+        provider
+    )
+
+
+def _can_clear_invalid_oidc_config(
+    provider: ProviderConfig, *, pinned_console_url: str | None
+) -> bool:
+    """Whether dormant OIDC bundles should be cleared despite an invalid
+    ``VIBE_CLI_OIDC_*`` override.
+    """
+    return (
+        _has_invalid_oidc_config()
+        and pinned_console_url is None
+        and env_auth_mechanism_override(environ=session_variables())
+        is not AuthMechanism.API_KEY
+        and _has_cli_oidc_provider_shape(provider)
+        and _targets_default_cli_oidc_destination(provider)
+    )
+
+
+def _has_unknown_oidc_presence(
+    auth: AuthTelemetrySnapshot | None,
+    *,
+    uses_mistral: bool,
+    invalid_oidc_clearable: bool,
+    is_extension: bool,
+) -> bool:
+    if not uses_mistral or invalid_oidc_clearable or auth is None:
+        return False
+    return (_is_cli_oidc(auth) and auth.selected_credential_presence is None) or (
+        is_extension
+        and auth.oidc_presence_applicable
+        and auth.oidc_credential_presence is None
+    )
+
+
+def _has_invalid_oidc_config() -> bool:
+    """Whether ``VIBE_CLI_OIDC_*`` env overrides are syntactically invalid."""
+    issuer = os.environ.get("VIBE_CLI_OIDC_ISSUER")
+    if issuer is not None:
+        try:
+            validate_oidc_url(issuer)
+        except OidcError:
+            return True
+    if not oidc_enabled():
+        return False
+    try:
+        OidcConfig.from_env()
+    except OidcError:
+        return True
+    return False
+
+
+def _should_retry_oidc_sign_out(
+    auth: AuthTelemetrySnapshot | None,
+    *,
+    uses_mistral: bool,
+    oidc_selected: bool,
+    is_cli: bool,
+    is_extension: bool,
+    invalid_oidc_clearable: bool,
+) -> bool:
+    """Whether ``setup/sign-out`` should attempt OIDC cleanup even when no
+    readable OIDC session is currently reported (either an invalid
+    ``VIBE_CLI_OIDC_*`` override or a prior incomplete Windows sign-out whose
+    pending marker hides the remaining legacy Credential Manager copy).
+    """
+    if not uses_mistral:
+        return False
+    if invalid_oidc_clearable and (oidc_selected or is_extension):
+        return True
+    if auth is None:
+        return False
+    if not (
+        oidc_selected or is_cli or (is_extension and auth.oidc_presence_applicable)
+    ):
+        return False
+    return _has_pending_oidc_sign_out()
+
+
+def _has_pending_oidc_sign_out() -> bool:
+    """Whether a previous Windows OIDC sign-out left legacy cleanup pending."""
+    from vibe.setup.auth._oidc_credentials import has_pending_oidc_sign_out
+
+    return has_pending_oidc_sign_out()
+
+
+async def _setup_credential_source(
+    provider: ProviderConfig,
+    *,
+    is_cli: bool,
+    is_extension: bool,
+    pinned_console_url: str | None,
+    auth_context: SetupAuthContext | None,
+) -> ProviderCredentialSourceKind | None:
+    """Resolve the active credential source for ``setup/status`` aligned with
+    the connection's bound auth telemetry.
+    """
+    if not provider.uses_mistral_connection or not provider.api_key_env_var:
+        return await active_credential_source(provider, uses_cli_oidc=False)
+    oidc_supported = pinned_console_url is None and supports_cli_oidc_provider(provider)
+    if not oidc_supported:
+        return await active_credential_source(provider, uses_cli_oidc=False)
+    if (is_cli or is_extension) and auth_context is not None:
+        auth = await auth_context.on_auth_telemetry(
+            provider.api_key_env_var, provider.api_base
+        )
+        if auth is not None:
+            if _is_cli_oidc(auth):
+                return (
+                    ProviderCredentialSourceKind.CLI_OIDC
+                    if auth.selected_credential_presence is True
+                    else None
+                )
+            return await active_credential_source(provider, uses_cli_oidc=False)
+    return await active_credential_source(provider)
 
 
 def _assess_provider(
-    provider: ProviderConfig, initial_environment: dict[str, str]
+    provider: ProviderConfig,
+    initial_environment: Mapping[str, str],
+    *,
+    environ: Mapping[str, str] | None = None,
 ) -> AuthState:
-    """Assess the provider's auth state the way the CLI controller does.
+    """Assess the provider in the process or one connection's environment.
 
-    The dotenv load mirrors the controller's: it injects the env file's values
-    into the process environment, and the pre-load capture decides whether a
-    present key is the process's own.
+    The pre-load capture decides whether a present key is the environment's
+    own. A connection gets a private dotenv load, never a process-env write.
     """
-    load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
+    if provider.uses_credential_command:
+        return assess_auth_state(provider, environ={})
+    resolved_environ: dict[str, str] | None
+    if environ is None:
+        load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
+        resolved_environ = None
+    else:
+        resolved_environ = dict(environ)
+        load_dotenv_values(env_path=GLOBAL_ENV_FILE.path, environ=resolved_environ)
     return assess_auth_state(
         provider,
+        environ=resolved_environ,
         process_env_had_value_before_dotenv_load=bool(
             provider.api_key_env_var
             and initial_environment.get(provider.api_key_env_var)
@@ -677,13 +1083,30 @@ def _assess_provider(
     )
 
 
+def _unknown_oidc_presence() -> RequestFailure:
+    return RequestFailure(
+        ProtocolErrorCode.INTERNAL_ERROR,
+        "OIDC credential presence is unknown; unlock the keyring and try again",
+    )
+
+
+def _is_cli_oidc(auth: AuthTelemetrySnapshot | None) -> bool:
+    telemetry = auth.telemetry if auth is not None else None
+    return (
+        telemetry is not None
+        and telemetry.auth_mechanism == "oidc"
+        and telemetry.credential_source == "cli_oidc"
+    )
+
+
 def _auth_status_response(
     provider: ProviderConfig,
     *,
-    initial_environment: dict[str, str],
+    initial_environment: Mapping[str, str],
     pinned_console_url: str | None,
+    environ: Mapping[str, str] | None = None,
 ) -> SetupAuthStatusResponse:
-    state = _assess_provider(provider, initial_environment)
+    state = _assess_provider(provider, initial_environment, environ=environ)
     base_url = provider.browser_auth_base_url
     custom = (
         base_url
@@ -706,6 +1129,11 @@ def _auth_status_response(
                 "unsupported_provider",
             ],
             state.kind.value,
+        ),
+        auth_mechanism=(
+            "api_key"
+            if state.can_use_active_provider and state.kind in _API_KEY_AUTH_STATES
+            else None
         ),
         sign_out_available=state.sign_out_available,
         custom_domain=custom,

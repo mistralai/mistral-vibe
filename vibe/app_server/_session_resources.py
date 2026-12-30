@@ -109,6 +109,11 @@ class ShellResource:
     async def run(
         self, command: str, *, timeout_seconds: float | None = None
     ) -> AsyncGenerator[ShellTimelineEvent]:
+        """Run a manual shell command and stream its effect entry.
+
+        A command that ends while a turn is running still succeeds, but its
+        output is not added to the model's context.
+        """
         client = await self._connection.connect()
         operation_id = str(uuid4())
         events = BoundedEventQueue[ShellTimelineEvent]()

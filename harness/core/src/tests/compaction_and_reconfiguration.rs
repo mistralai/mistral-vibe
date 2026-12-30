@@ -180,7 +180,7 @@ fn an_action_id_namespace_sets_completion_and_compaction_ids_apart() {
     .expect("session creates");
     let checkpoint = checkpoint_value(&created).to_string();
     let restore = || {
-        let decoded = decode_checkpoint(&checkpoint).expect("checkpoint decodes");
+        let decoded = Checkpoint::load(&checkpoint).expect("checkpoint decodes");
         HarnessSession::restore(first.clone(), decoded, 0).expect("checkpoint restores")
     };
     let mut restored = restore();
@@ -226,7 +226,7 @@ fn earlier_in_context_retry_checkpoint_restores_and_then_falls_back() {
     let projection = &mut checkpoint["turn"]["projection"];
     assert!(projection.get("request").is_none());
     projection["attempt"] = json!(1);
-    let decoded = decode_checkpoint(&checkpoint.to_string()).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&checkpoint.to_string()).expect("checkpoint decodes");
 
     // Do
     let mut restored = HarnessSession::restore(config(), decoded, 0).expect("checkpoint restores");
@@ -290,7 +290,7 @@ fn manual_compaction_survives_restore_and_replaces_model_context() {
         .to_string();
     let checkpoint = live.checkpoint().expect("checkpoint captures");
     let encoded = serde_json::to_string(&checkpoint).expect("checkpoint serializes");
-    let decoded = decode_checkpoint(&encoded).expect("checkpoint decodes");
+    let decoded = Checkpoint::load(&encoded).expect("checkpoint decodes");
     let mut restored = HarnessSession::restore(config, decoded, 0).expect("checkpoint restores");
     let summary = summary_completion(&compaction_action_id, "preserved manual state");
 

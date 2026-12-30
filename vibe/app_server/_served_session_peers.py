@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 import re
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from vibe.app_server._dispatch import RequestFailure, SessionOpenFailure
 from vibe.app_server._local_projects import (
@@ -37,6 +37,7 @@ from vibe.app_server.models import (
     ArchivedSessionStatus,
     BlockedSessionStatus,
     FailedSessionStatus,
+    PublicHistoryEntry,
     PublicSession,
     PublicSessionProject,
     PublicSessionState,
@@ -67,6 +68,7 @@ from vibe.app_server.protocol import (
     PublicSessionArtifact,
     SessionArchiveParams,
     SessionArchiveResponse,
+    SessionHistoryListResponse,
     SessionListParams,
     SessionListResponse,
     SessionPeerArchiveParams,
@@ -191,6 +193,36 @@ class _Scope:
 
 
 @dataclass(frozen=True, slots=True)
+class _HistoryPage:
+    """A page of a session's history, oldest first: the cursor that read it
+    (None for the latest page) and the one that reads the page before it.
+    """
+
+    cursor: str | None
+    entries: Sequence[PublicHistoryEntry]
+    older: str | None
+
+    def holds(self, entry_id: str) -> bool:
+        return any(entry.id == entry_id for entry in self.entries)
+
+    def index_of(self, entry_id: str) -> int:
+        return next(i for i, entry in enumerate(self.entries) if entry.id == entry_id)
+
+
+class _CursorRefused(Exception):
+    """The session's answerer cannot read a history cursor."""
+
+
+# `stale_cursor`: the cursor is from another session, an earlier open of this
+# one, history a rewind removed, or an open session's holder while the store
+# answers. `invalid_params`: a cursor the answerer cannot read at all.
+_CURSOR_REFUSALS: Final = frozenset({
+    ProtocolErrorCode.STALE_CURSOR,
+    ProtocolErrorCode.INVALID_PARAMS,
+})
+
+
+@dataclass(frozen=True, slots=True)
 class _Status:
     status: PeerSessionStatus
     detail: str | None = None
@@ -300,40 +332,26 @@ class ServedSessionPeers:
         if params.cursor and start is None:
             raise _stale_read_cursor()
         page_cursor, before = start if start is not None else (None, None)
-        collected: list[tuple[str | None, str, PeerSessionMessage]] = []
-        held: _Status | None = None
-        state: PublicSessionState | None = None
-        older: str | None = None
-        while True:
-            read, page_held = await self._read_state(target, page_cursor)
-            if state is None:
-                state, held = read, page_held
-            entries = [
-                entry.model_dump(mode="json", by_alias=True)
-                for entry in read.history or []
-            ]
-            if before is not None:
-                index = next(
-                    (i for i, entry in enumerate(entries) if entry["id"] == before),
-                    None,
+        state, held = await self._read_state(target)
+        latest = _HistoryPage(None, state.history or [], state.history_before_cursor)
+        if params.message_id is not None:
+            messages = [await self._rest_of(target, params, latest=latest)]
+            next_cursor = None
+        else:
+            page = (
+                latest
+                if before is None
+                else await self._page_holding(
+                    target, before, cursor=page_cursor, latest=latest
                 )
-                if index is None:
-                    raise _stale_read_cursor()
-                entries = entries[:index]
-                before = None
-            collected[:0] = [
-                (page_cursor, entry_id, message)
-                for entry_id, message in _peer_messages(
-                    entries, params.include_tool_calls, params.max_message_chars
-                )
-            ]
-            older = read.history_before_cursor
-            if older is None or len(collected) > params.limit:
-                break
-            page_cursor = older
-        assert state is not None
-        taken = collected[-params.limit :]
-        has_older = len(collected) > params.limit or older is not None
+            )
+            taken, has_older = await self._messages(target, page, before, params)
+            messages = [message for _, _, message in taken]
+            next_cursor = (
+                _encode_cursor(taken[0][0], taken[0][1])
+                if taken and has_older
+                else None
+            )
         status = held or _stored_status(state.session.archived_at)
         return SessionPeerReadResponse(
             session_id=target,
@@ -342,13 +360,113 @@ class ServedSessionPeers:
             status_detail=status.detail,
             queued_messages=status.queued,
             is_unseen=state.session.is_unseen,
-            messages=[message for _, _, message in taken],
-            next_cursor=(
-                _encode_cursor(taken[0][0], taken[0][1])
-                if taken and has_older
-                else None
-            ),
+            messages=messages,
+            next_cursor=next_cursor,
         )
+
+    async def _rest_of(
+        self, target: str, params: SessionPeerReadParams, *, latest: _HistoryPage
+    ) -> PeerSessionMessage:
+        """The message ``params.message_id`` names, from ``params.offset``.
+
+        Its ID is a cursor to the page that held it, so its page is found as a
+        read's is: again from the latest page back when that page moved.
+        """
+        assert params.message_id is not None
+        found = _decode_cursor(params.message_id)
+        if found is None:
+            raise _unknown_message()
+        page_cursor, entry_id = found
+        page = await self._page_holding(
+            target,
+            entry_id,
+            cursor=page_cursor,
+            latest=latest,
+            missing=_unknown_message,
+        )
+        entry = page.entries[page.index_of(entry_id)].model_dump(
+            mode="json", by_alias=True
+        )
+        text = _message_text(entry)
+        if text is None:
+            raise _unknown_message()
+        if params.offset >= len(text):
+            raise SessionPeerError(
+                f"That message has {len(text)} characters: give an offset below it."
+            )
+        return _chunk(
+            entry["role"],
+            text,
+            offset=params.offset,
+            max_chars=params.max_message_chars,
+            message_id=params.message_id,
+        )
+
+    async def _messages(
+        self,
+        target: str,
+        page: _HistoryPage,
+        before: str | None,
+        params: SessionPeerReadParams,
+    ) -> tuple[list[tuple[str | None, str, PeerSessionMessage]], bool]:
+        """The latest ``params.limit`` messages from ``page`` back, before the
+        entry ``before`` when set; and whether older ones remain.
+        """
+        collected: list[tuple[str | None, str, PeerSessionMessage]] = []
+        seen_ids: set[str] = set()
+        visited: set[str | None] = {page.cursor}
+        from_store = False
+        while True:
+            history = page.entries
+            # Pages can overlap at their edge: a page ends before the entry the
+            # newer one starts with.
+            if before is not None and page.holds(before):
+                history = history[: page.index_of(before)]
+            entries = [
+                entry.model_dump(mode="json", by_alias=True)
+                for entry in history
+                # One entry per ID: pages can repeat entries past the cut, as
+                # a goal notice that spans their edge.
+                if entry.id not in seen_ids
+            ]
+            seen_ids.update(entry["id"] for entry in entries)
+            collected[:0] = [
+                (page.cursor, entry_id, message)
+                for entry_id, message in _peer_messages(
+                    entries,
+                    params.include_tool_calls,
+                    params.max_message_chars,
+                    page_cursor=page.cursor,
+                )
+            ]
+            # A cursor already read ends the history, as one naming its own
+            # page does: a backend whose cursors cycle cannot spin the read.
+            if (
+                page.older is None
+                or page.older in visited
+                or len(collected) > params.limit
+            ):
+                break
+            visited.add(page.older)
+            before = page.entries[0].id if page.entries else before
+            try:
+                page = await self._history_page(
+                    target, page.older, from_store=from_store
+                )
+            except _CursorRefused:
+                if from_store or before is None:
+                    raise _stale_read_cursor() from None
+                # The answerer's cursor does not read where the older page is:
+                # page on from the store's own cursors.
+                from_store = True
+                page = await self._page_holding(target, before, from_store=True)
+                # The store's cursors are its own: one may equal the refused one.
+                visited = {page.cursor}
+        taken = collected[-params.limit :]
+        has_older = len(collected) > params.limit or (
+            page.older is not None and page.older not in visited
+        )
+        return taken, has_older
 
     async def send(
         self, params: SessionPeerSendParams, *, opening: asyncio.Event | None = None
@@ -778,42 +896,140 @@ class ServedSessionPeers:
             raise _refused(exc) from exc
 
     async def _read_state(
-        self, session_id: str, history_cursor: str | None
+        self, session_id: str, *, from_store: bool = False
     ) -> tuple[PublicSessionState, _Status | None]:
-        """The session as its holder has it, or as stored; and its status when
-        a process holds it.
+        """The session as its holder has it, or as stored, with its latest
+        history page; and its status when a process holds it.
         """
         params = {
             "sessionId": session_id,
-            "history": {"limit": _HISTORY_PAGE}
-            | ({"cursor": history_cursor} if history_cursor else {}),
+            "history": {"limit": _HISTORY_PAGE},
             "turns": None,
         }
         try:
-            held = await self._routing.held(session_id, "session/read", params)
-            answer = (
-                held
-                if held is not None
-                else await self._routing.stored("session/read", params)
+            answer, holder = await self._held_or_stored(
+                session_id, "session/read", params, from_store=from_store
             )
+        except (RequestFailure, SessionBackendError) as exc:
+            raise _refused(exc) from exc
+        state = PublicSessionState.model_validate(answer["state"])
+        match holder:
+            case "elsewhere":
+                return state, _Status("working", _HELD_ELSEWHERE)
+            case "here":
+                return state, _live_status(state)
+            case "none":
+                return state, None
+
+    async def _history_page(
+        self, session_id: str, cursor: str, *, from_store: bool = False
+    ) -> _HistoryPage:
+        """The page of history ``cursor`` reads, older than what it was handed
+        out with. ``session/read`` answers only the latest page: older pages come
+        from ``session/history/list``. Raises ``_CursorRefused`` when the
+        answerer cannot read ``cursor``.
+        """
+        params = {
+            "sessionId": session_id,
+            "page": {"cursor": cursor, "limit": _HISTORY_PAGE, "direction": "backward"},
+        }
+        try:
+            answer, _ = await self._held_or_stored(
+                session_id, "session/history/list", params, from_store=from_store
+            )
+        except (RequestFailure, SessionBackendError) as exc:
+            if exc.code is ProtocolErrorCode.INVALID_PARAMS:
+                # Not a stale cursor: a request shape the answerer refuses
+                # would otherwise only show as slower reads from the store.
+                logger.warning(
+                    "session/history/list refused a read_session page: %s", exc
+                )
+            if exc.code in _CURSOR_REFUSALS:
+                raise _CursorRefused from exc
+            raise _refused(exc) from exc
+        page = SessionHistoryListResponse.model_validate(answer)
+        if not page.items:
+            # A page a cursor reads holds at least one entry: the store answers
+            # an empty one for a cursor it does not find.
+            raise _CursorRefused
+        return _HistoryPage(cursor, page.items, page.next_cursor)
+
+    async def _page_holding(
+        self,
+        session_id: str,
+        entry_id: str,
+        *,
+        cursor: str | None = None,
+        latest: _HistoryPage | None = None,
+        from_store: bool = False,
+        missing: Callable[[], SessionPeerError] = lambda: _stale_read_cursor(),
+    ) -> _HistoryPage:
+        """The page of history that holds the entry ``entry_id``: the one
+        ``cursor`` reads while it still does, else found again from the latest
+        page back. ``missing`` is the error when no page holds it.
+
+        A cursor goes stale when the session it came from is released, rewound
+        or opened again; the cursors of an open session's holder also do not
+        read in the store, where the session's older pages come from when its
+        holder is an app that does not answer them. Once a holder's cursor is
+        refused, the search starts again from the store's own latest page.
+        """
+        if cursor is not None:
+            with suppress(_CursorRefused):
+                page = await self._history_page(
+                    session_id, cursor, from_store=from_store
+                )
+                if page.holds(entry_id):
+                    return page
+        if latest is None:
+            state, _ = await self._read_state(session_id, from_store=from_store)
+            latest = _HistoryPage(
+                None, state.history or [], state.history_before_cursor
+            )
+        page = latest
+        visited: set[str | None] = {page.cursor}
+        while not page.holds(entry_id):
+            if page.older is None or page.older in visited:
+                raise missing()
+            visited.add(page.older)
+            try:
+                page = await self._history_page(
+                    session_id, page.older, from_store=from_store
+                )
+            except _CursorRefused:
+                if from_store:
+                    raise missing() from None
+                return await self._page_holding(
+                    session_id, entry_id, from_store=True, missing=missing
+                )
+        return page
+
+    async def _held_or_stored(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        from_store: bool = False,
+    ) -> tuple[dict[str, Any], Literal["here", "elsewhere", "none"]]:
+        """``method`` answered by the session's holder, or by the store when no
+        process holds it, its holder cannot be asked, or ``from_store``; and
+        which of the two answered.
+        """
+        if from_store:
+            return await self._routing.stored(method, params), "none"
+        try:
+            held = await self._routing.held(session_id, method, params)
         except PeerHeldElsewhere:
             # Its holder cannot be asked: the store has what it last saved.
-            try:
-                answer = await self._routing.stored("session/read", params)
-            except (RequestFailure, SessionBackendError) as exc:
-                raise _refused(exc) from exc
-            return (
-                PublicSessionState.model_validate(answer["state"]),
-                _Status("working", _HELD_ELSEWHERE),
-            )
+            return await self._routing.stored(method, params), "elsewhere"
         except PeerAnswerLost as exc:
             raise SessionPeerError(
                 "The app holding that session did not answer. Try again shortly."
             ) from exc
-        except (RequestFailure, SessionBackendError) as exc:
-            raise _refused(exc) from exc
-        state = PublicSessionState.model_validate(answer["state"])
-        return state, None if held is None else _live_status(state)
+        if held is not None:
+            return held, "here"
+        return await self._routing.stored(method, params), "none"
 
     async def _statuses(self, sessions: Sequence[PublicSession]) -> dict[str, _Status]:
         async def status(session: PublicSession) -> _Status:
@@ -903,6 +1119,17 @@ def _not_found(session_id: str) -> SessionPeerError:
 def _stale_read_cursor() -> SessionPeerError:
     return SessionPeerError(
         "That cursor is not in this session's history. Read it again without one."
+    )
+
+
+def _unknown_message() -> SessionPeerError:
+    # A session an older Vibe saved gives its messages new IDs on each read: an
+    # ID from one read never names a message in the next.
+    return SessionPeerError(
+        "That message_id is not in this session's history now: the session was "
+        "rewound, or an older Vibe saved it and its messages get new ids on each "
+        "read. Read the session again without one: if this message's new id fails "
+        "too, the rest of it cannot be read."
     )
 
 
@@ -1019,10 +1246,16 @@ def _paginate(
 
 
 def _peer_messages(
-    entries: Sequence[Mapping[str, Any]], include_tool_calls: bool, max_chars: int
+    entries: Sequence[Mapping[str, Any]],
+    include_tool_calls: bool,
+    max_chars: int,
+    *,
+    page_cursor: str | None,
 ) -> list[tuple[str, PeerSessionMessage]]:
     """Its user and assistant messages, oldest first, each with the history
-    entry it comes from, and a line per tool call when asked.
+    entry it comes from, and a line per tool call when asked. A message cut at
+    ``max_chars`` carries the ID that reads its rest: a cursor to its entry
+    on the page ``page_cursor`` reads.
     """
     messages: list[tuple[str, PeerSessionMessage]] = []
     for entry in entries:
@@ -1033,25 +1266,59 @@ def _peer_messages(
                     PeerSessionMessage(role="tool", text=_tool_call_line(entry)),
                 ))
             continue
-        if entry.get("type") != "message" or entry.get("role") not in {
-            "user",
-            "assistant",
-        }:
-            continue
-        outcome = entry.get("outcome")
-        if isinstance(outcome, dict) and outcome.get("type") == "discarded":
-            continue
-        text = "\n\n".join(
-            block["text"]
-            for block in entry.get("content") or []
-            if isinstance(block, dict) and block.get("type") == "text"
-        ).strip()
-        if text:
+        text = _message_text(entry)
+        if text is not None:
             messages.append((
                 entry["id"],
-                PeerSessionMessage(role=entry["role"], text=_capped(text, max_chars)),
+                _chunk(
+                    entry["role"],
+                    text,
+                    offset=0,
+                    max_chars=max_chars,
+                    message_id=_encode_cursor(page_cursor, entry["id"]),
+                ),
             ))
     return messages
+
+
+def _message_text(entry: Mapping[str, Any]) -> str | None:
+    """The text of a user or assistant message the session kept; None for any
+    other entry, or one with no text.
+    """
+    if entry.get("type") != "message" or entry.get("role") not in {"user", "assistant"}:
+        return None
+    outcome = entry.get("outcome")
+    if isinstance(outcome, dict) and outcome.get("type") == "discarded":
+        return None
+    text = "\n\n".join(
+        block["text"]
+        for block in entry.get("content") or []
+        if isinstance(block, dict) and block.get("type") == "text"
+    ).strip()
+    return text or None
+
+
+def _chunk(
+    role: Literal["user", "assistant"],
+    text: str,
+    *,
+    offset: int,
+    max_chars: int,
+    message_id: str,
+) -> PeerSessionMessage:
+    """``text`` from ``offset``, cut at ``max_chars``; a cut one carries
+    ``message_id`` and the offset its rest starts at. The cut keeps its trailing
+    whitespace, so the parts join back into ``text``.
+    """
+    rest = text[offset:]
+    if len(rest) <= max_chars:
+        return PeerSessionMessage(role=role, text=rest)
+    return PeerSessionMessage(
+        role=role,
+        text=f"{rest[:max_chars]}… [{len(rest) - max_chars} more characters]",
+        id=message_id,
+        next_offset=offset + max_chars,
+    )
 
 
 def _tool_call_line(entry: Mapping[str, Any]) -> str:

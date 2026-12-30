@@ -144,10 +144,11 @@ fn skips_post_tool_hook_for_denied_direct_tool_call() {
     );
 }
 
-#[test]
-fn keeps_pending_approval_for_direct_tool_call_usable_after_checkpoint_restore() {
-    let turn_id = "turn-approval-required-direct-tool";
-    let mut runtime = runtime_with_read_file_permission_policy("ask", "allow");
+/// A direct `read_file` call that waits on its approval, with the policy that asks for it.
+fn direct_call_awaiting_approval(turn_id: &str) -> (SynchronousRuntime, HarnessConfig, Value) {
+    let mut harness_config = config();
+    harness_config.settings = settings_with_read_file_permission_policy("ask", "allow");
+    let mut runtime = SynchronousRuntime::new(harness_config.clone());
     let first_completion = runtime.start_turn(turn_id, "Read this text file if permitted.");
     let calls = vec![tool_call(
         "approval-required-read",
@@ -177,6 +178,13 @@ fn keeps_pending_approval_for_direct_tool_call_usable_after_checkpoint_restore()
                 .observe(tool_execution_started(turn_id, "approval-required-read")),
         )
         .only_action();
+    (runtime, harness_config, approval_action)
+}
+
+#[test]
+fn keeps_pending_approval_for_direct_tool_call_usable_after_checkpoint_restore() {
+    let turn_id = "turn-approval-required-direct-tool";
+    let (mut runtime, _, approval_action) = direct_call_awaiting_approval(turn_id);
 
     runtime.restart_from_checkpoint();
 
@@ -189,6 +197,66 @@ fn keeps_pending_approval_for_direct_tool_call_usable_after_checkpoint_restore()
             )),
         )
         .only_action();
+}
+
+///
+/// *Prepare*: A direct call waiting on its approval.
+/// *Do*: Restore a checkpoint with a field a newer build wrote on every object of the batch,
+/// the approval stage and its call included.
+/// *Assert*: The next checkpoint writes each field back on its own object (ADR 0044 rule 7).
+///
+#[test]
+fn a_direct_call_awaiting_its_approval_writes_back_the_fields_a_newer_build_wrote() {
+    // Prepare
+    let (mut runtime, harness_config, _) =
+        direct_call_awaiting_approval("turn-direct-approval-fields");
+    let saved = runtime.checkpoint_with_a_newer_field_on_every_batch_object();
+
+    // Do
+    runtime.restore_checkpoint_value(saved.clone(), harness_config);
+
+    // Assert
+    assert_eq!(runtime.checkpoint_value(), saved);
+}
+
+///
+/// *Prepare*: A direct call waiting on its approval, restored from a checkpoint whose approval
+/// stage and call object each hold a field a newer build wrote.
+/// *Do*: The approval lets the call run, so it moves to its pending stage.
+/// *Assert*: The next checkpoint loads; the pending stage, a new object, does not carry the
+/// field of the stage that ended, and the call, the same object, keeps its own (ADR 0044 rule 7).
+///
+#[test]
+fn a_direct_call_past_its_approval_keeps_its_call_fields_and_leaves_those_of_the_stage_that_ended()
+{
+    // Prepare
+    let turn_id = "turn-direct-approval-stage";
+    let (mut runtime, harness_config, approval_action) = direct_call_awaiting_approval(turn_id);
+    let mut saved = runtime.checkpoint_value();
+    let execution = &mut saved["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["type"], "direct_awaiting_approval");
+    execution["saved_by_newer_build"] = json!(1);
+    execution["call"]["call_saved_by_newer_build"] = json!(2);
+    runtime.restore_checkpoint_value(saved, harness_config);
+
+    // Do
+    runtime
+        .apply(
+            approve(&approval_action),
+            running(turn_id).dispatch(runtime_tool(
+                "file_system.read_file",
+                json!({"path": "secrets.txt"}),
+            )),
+        )
+        .only_action();
+
+    // Assert
+    let next = runtime.checkpoint_value();
+    crate::core::Checkpoint::load(&next.to_string()).expect("the next checkpoint loads");
+    let execution = &next["turn"]["phase"]["batch"]["executions"][0];
+    assert_eq!(execution["type"], "direct_pending");
+    assert_eq!(execution["saved_by_newer_build"], Value::Null);
+    assert_eq!(execution["call"]["call_saved_by_newer_build"], json!(2));
 }
 
 #[test]

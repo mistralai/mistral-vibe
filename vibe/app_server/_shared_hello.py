@@ -46,6 +46,10 @@ _HANG_UP_S: Final = 1.0
 # hello timeout: the access check before the hello, a check thread's wait
 # included; the hello read; the check of its intent.
 _TIMED_HELLO_STEPS: Final = 3
+# How long a timed step (a check, the hello read) may still take to hand over
+# its answer once the server notices its timeout: the event loop, held up by a
+# blocking call such as a fork, may run the timeout before the step's wakeup.
+_LATE_ANSWER_S: Final = 0.1
 
 type HelloIntent = Literal["connect", "status", "stop"]
 # ``bad_hello``: a first line that is not a hello v1 of a known intent.
@@ -53,8 +57,16 @@ type HelloIntent = Literal["connect", "status", "stop"]
 # checks in time; says nothing about who the peer is.
 # ``check_failed``: an access check raised, a bug in the server; says
 # nothing about who the peer is either.
+# ``check_timed_out``: an access check itself did not end within the hello
+# timeout, as when an OS read hangs; says nothing about who the peer is either.
 type HelloError = Literal[
-    "build_mismatch", "not_allowed", "busy", "bad_hello", "overloaded", "check_failed"
+    "build_mismatch",
+    "not_allowed",
+    "busy",
+    "bad_hello",
+    "overloaded",
+    "check_failed",
+    "check_timed_out",
 ]
 # A peer of another user gets no answer at all: the listener closes the
 # connection before any hello.
@@ -115,11 +127,16 @@ class PeerChecks(Protocol):
     Each check may read the OS (process tree, executable): it is awaited, so
     a slow one runs off the event loop and never holds up the sessions the
     server runs. A check that does not end within the hello timeout refuses
-    the peer with its own reason. One that raises :class:`ChecksOverloaded`,
-    because too many peers wait to be checked, refuses it as ``overloaded``;
-    one that raises anything else refuses it as ``check_failed``. A check
-    that cannot tell, such as when it cannot read the process tree, returns
-    its own reason rather than raise.
+    the peer as ``check_timed_out``; an answer the server gets within
+    ``_LATE_ANSWER_S`` of noticing that timeout is kept. One that raises
+    :class:`ChecksOverloaded`, because too many peers wait to be checked,
+    refuses it as ``overloaded``; one that raises anything else refuses it as
+    ``check_failed``. A check that cannot tell, such as when it cannot read
+    the process tree, returns its own reason rather than raise.
+
+    A check logs each reason it returns, with its cause, as what it found:
+    one that ends after the server gave up on it decides nothing. The server
+    itself logs only ``overloaded``, ``check_failed`` and ``check_timed_out``.
     """
 
     async def before_hello(self, peer: HelloPeer) -> NotAllowedReason | None:
@@ -198,12 +215,14 @@ def _refusal(error: HelloError, **fields: Any) -> dict[str, Any]:
 
 # Why a check refused its peer: a reason about who it is, or a hello error
 # that says nothing about it.
-type _Refused = NotAllowedReason | Literal["overloaded", "check_failed"]
+type _Refused = (
+    NotAllowedReason | Literal["overloaded", "check_failed", "check_timed_out"]
+)
 
 
 def _refused_peer(refused: _Refused) -> dict[str, Any]:
     match refused:
-        case "overloaded" | "check_failed":
+        case "overloaded" | "check_failed" | "check_timed_out":
             return _refusal(refused)
         case _:
             return _refusal("not_allowed", reason=refused)
@@ -222,19 +241,22 @@ class HelloGreeter:
         clients: Callable[[], int],
         stop: Callable[[], None],
         accepting: Callable[[], bool] = lambda: True,
+        draining: Callable[[], str | None] = lambda: None,
         checks: PeerChecks = NO_PEER_CHECKS,
         timeout_s: float = HELLO_TIMEOUT_S,
     ) -> None:
         """``sessions``: those open in the server; ``clients``: its open
         ``connect`` connections; ``stop``: stop taking connections at once
         and drain the server, as SIGTERM does; ``accepting``: whether the
-        server still takes connections.
+        server still takes connections; ``draining``: why it drains until
+        idle while it still answers ``status``, as after an update, else None.
         """
         self._build = build
         self._sessions = sessions
         self._clients = clients
         self._stop = stop
         self._accepting = accepting
+        self._draining = draining
         self._checks = checks
         self._timeout_s = timeout_s
         self._pid = os.getpid()
@@ -242,8 +264,10 @@ class HelloGreeter:
 
     @property
     def longest_s(self) -> float:
-        """The longest a hello may take until its ``connect`` is answered."""
-        return _TIMED_HELLO_STEPS * self._timeout_s
+        """The longest a hello may take until its ``connect`` is answered:
+        each timed step, with its late answer.
+        """
+        return _TIMED_HELLO_STEPS * (self._timeout_s + _LATE_ANSWER_S)
 
     async def greet(
         self,
@@ -254,17 +278,10 @@ class HelloGreeter:
         """The accepted ``connect``, whose JSON-RPC follows on the same
         streams; None once the connection is answered and closed.
         """
-        refused = await self._check(
-            peer, lambda: self._checks.before_hello(peer), "started_by_a_session"
-        )
+        # A refusal is logged where its cause is known: by the check that
+        # refused, or by ``_check`` when the check could not answer.
+        refused = await self._check(peer, lambda: self._checks.before_hello(peer))
         if refused is not None:
-            # ``_check`` logged a crash already, as a bug rather than a refusal.
-            if refused != "check_failed":
-                logger.warning(
-                    "Shared app server refused pid %s before its hello: %s",
-                    peer.pid,
-                    refused,
-                )
             await _answer_last(reader, writer, _refused_peer(refused))
             return None
         request = await self._read_hello(reader, writer, peer)
@@ -278,17 +295,15 @@ class HelloGreeter:
             request.client_pid,
             request.build,
         )
-        refused = await self._check(
-            peer, lambda: self._checks.for_intent(peer, intent), "not_vibe_cli"
-        )
+        if intent == "connect" and not self._accepting():
+            # Closed unanswered, before the build and intent checks, so that
+            # it takes no second check thread: a CLI of a draining server's
+            # build retries until its deadline. ``_connect`` checks again
+            # for a stop that lands during the intent check.
+            await _close(writer)
+            return None
+        refused = await self._check(peer, lambda: self._checks.for_intent(peer, intent))
         if refused is not None:
-            if refused != "check_failed":
-                logger.warning(
-                    "Shared app server refused %s from pid %s: %s",
-                    intent,
-                    peer.pid,
-                    refused,
-                )
             await _answer_last(reader, writer, _refused_peer(refused))
             return None
         match intent:
@@ -301,33 +316,36 @@ class HelloGreeter:
         return None
 
     async def _check(
-        self,
-        peer: HelloPeer,
-        check: Callable[[], Awaitable[NotAllowedReason | None]],
-        failed: NotAllowedReason,
+        self, peer: HelloPeer, check: Callable[[], Awaitable[NotAllowedReason | None]]
     ) -> _Refused | None:
         """``check``'s answer; ``overloaded`` when it could not start in time;
-        ``failed`` when it does not end within the hello timeout;
-        ``check_failed`` when it raises otherwise.
+        ``check_failed`` when it raises otherwise; ``check_timed_out`` when it
+        does not end within the hello timeout (``_until_timeout``).
         """
-        timeout = asyncio.timeout(self._timeout_s)
+        ended = await _until_timeout(check(), self._timeout_s)
+        if ended is None:
+            logger.warning(
+                "Shared app server did not check pid %s within %gs: refused as "
+                "check_timed_out, whatever the check finds later",
+                peer.pid,
+                self._timeout_s,
+            )
+            return "check_timed_out"
+        if ended.late:
+            logger.warning(
+                "Shared app server got the check of pid %s after its %gs timeout "
+                "ran, and keeps its outcome",
+                peer.pid,
+                self._timeout_s,
+            )
         try:
-            async with timeout:
-                return await check()
+            return ended.task.result()
         except ChecksOverloaded as e:
             logger.warning(
                 "Shared app server could not check pid %s in time: %s", peer.pid, e
             )
             return "overloaded"
         except Exception:
-            if timeout.expired():
-                logger.warning(
-                    "Shared app server did not check pid %s within %gs: refused as %s",
-                    peer.pid,
-                    self._timeout_s,
-                    failed,
-                )
-                return failed
             logger.exception(
                 "Shared app server failed to check pid %s, a bug: refused as "
                 "check_failed",
@@ -341,12 +359,13 @@ class HelloGreeter:
         writer: asyncio.StreamWriter,
         peer: HelloPeer,
     ) -> HelloRequest | None:
-        try:
-            line = await asyncio.wait_for(reader.readline(), self._timeout_s)
-        except TimeoutError:
+        ended = await _until_timeout(reader.readline(), self._timeout_s)
+        if ended is None:
             logger.warning("Shared app server got no hello from pid %s", peer.pid)
             await _close(writer)
             return None
+        try:
+            line = ended.task.result()
         except OSError:
             await _close(writer)
             return None
@@ -400,6 +419,7 @@ class HelloGreeter:
 
     async def _status(self) -> dict[str, Any]:
         sessions = await self._sessions()
+        draining = self._draining()
         return _answer(
             ok=True,
             build=self._build,
@@ -407,6 +427,7 @@ class HelloGreeter:
             startedAt=self._started_at_ms,
             clients=self._clients(),
             sessions=[session.model_dump(mode="json") for session in sessions],
+            **({} if draining is None else {"draining": draining}),
         )
 
     async def _stop_server(
@@ -435,6 +456,42 @@ class HelloGreeter:
         await _send_last(writer, _answer(ok=True, stopping=True, sessions=busy))
         self._stop()
         await hang_up(reader, writer)
+
+
+@dataclass(frozen=True, slots=True)
+class _Ended[T]:
+    """A timed step that ended: its task, done, holds its result or error."""
+
+    task: asyncio.Future[T]
+    # It ended only once the server had noticed its timeout.
+    late: bool
+
+
+async def _until_timeout[T](work: Awaitable[T], timeout_s: float) -> _Ended[T] | None:
+    """``work`` once it ends, within ``timeout_s`` or within ``_LATE_ANSWER_S``
+    of the server noticing that timeout; None, with ``work`` cancelled, when
+    it has not ended by then.
+
+    The grace keeps an answer a blocking call (a fork, say) held up: once the
+    event loop is free, it may run the timeout before the step's own wakeup,
+    though the answer was in.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        try:
+            async with asyncio.timeout(timeout_s):
+                # Waits without taking ``work``'s result or error.
+                await asyncio.wait({task})
+            return _Ended(task, late=False)
+        except TimeoutError:
+            pass
+        done, _ = await asyncio.wait({task}, timeout=_LATE_ANSWER_S)
+        return _Ended(task, late=True) if done else None
+    finally:
+        # A step given up on stops; a check's read keeps its thread until it
+        # ends (``CheckThreads``).
+        if not task.done():
+            task.cancel()
 
 
 async def _send(writer: asyncio.StreamWriter, answer: dict[str, Any]) -> None:

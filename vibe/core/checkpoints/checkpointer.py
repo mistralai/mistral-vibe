@@ -55,9 +55,23 @@ class Checkpointer:
 
     def __init__(self) -> None:
         self._events: list[_Event] = []
+        self._states: dict[FileState, FileState] = {}
         self._seq = 0
         self._manual_index = 0
         self._open: _OpenTurn | None = None
+
+    def _intern(self, state: FileState) -> FileState:
+        return self._states.setdefault(state, state)
+
+    def _rebuild_states(self) -> None:
+        self._states = {}
+        for event in self._events:
+            if isinstance(event, _TurnMark):
+                for state in event.pre.values():
+                    self._intern(state)
+            elif isinstance(event, _Edit):
+                self._intern(event.before)
+                self._intern(event.after)
 
     def _bump(self) -> int:
         self._seq += 1
@@ -118,14 +132,14 @@ class Checkpointer:
     def _insert_local_before_mark(
         self, mark: _TurnMark, path: str, before: FileState, after: FileState
     ) -> None:
-        deps = History(self._events).compute_deps(path, before, after)
+        before = self._intern(before)
+        after = self._intern(after)
         edit = _Edit(
             seq=self._bump(),
             owner=ManualEdit(self._next_manual_index()),
             path=path,
             before=before,
             after=after,
-            deps=deps,
         )
         self._events.insert(self._events.index(mark), edit)
 
@@ -139,6 +153,8 @@ class Checkpointer:
             return
         turn = self._open
         for path, before in turn.mark.pre.items():
+            before = self._intern(before)
+            turn.mark.pre[path] = before
             after = turn.post.get(path, before)
             self._append_edit(AgentTurn(turn.mark.turn_id), path, before, after)
         self._open = None
@@ -148,20 +164,15 @@ class Checkpointer:
     ) -> None:
         if before == after:
             return
-        deps = History(self._events).compute_deps(path, before, after)
+        before = self._intern(before)
+        after = self._intern(after)
         self._events.append(
-            _Edit(
-                seq=self._bump(),
-                owner=owner,
-                path=path,
-                before=before,
-                after=after,
-                deps=deps,
-            )
+            _Edit(seq=self._bump(), owner=owner, path=path, before=before, after=after)
         )
 
     def clear(self) -> None:
         self._events.clear()
+        self._states.clear()
         self._seq = 0
         self._manual_index = 0
         self._open = None
@@ -172,11 +183,13 @@ class Checkpointer:
         decision is only durably committed once its disk persistence succeeds.
         """
         events = list(self._events)
+        states = dict(self._states)
         seq, manual_index, open_turn = self._seq, self._manual_index, self._open
         try:
             yield
         except Exception:
             self._events = events
+            self._states = states
             self._seq = seq
             self._manual_index = manual_index
             self._open = open_turn
@@ -189,6 +202,7 @@ class Checkpointer:
         if index is not None:
             self._events = self._events[:index]
             self._open = None
+            self._rebuild_states()
 
     def sealed_copy(self) -> Checkpointer:
         """A copy of the whole sealed log, for a fork that keeps every turn."""
@@ -196,6 +210,7 @@ class Checkpointer:
         copy._events = list(self._events)
         copy._seq = self._seq
         copy._manual_index = self._manual_index
+        copy._rebuild_states()
         return copy
 
     def prefix_before(self, turn_id: int) -> Checkpointer:
@@ -212,6 +227,7 @@ class Checkpointer:
         copy._events = list(self._events[:index])
         copy._seq = max((event.seq for event in copy._events), default=0)
         copy._manual_index = self._manual_index
+        copy._rebuild_states()
         return copy
 
     # -- Manual-edit capture ---------------------------------------------------
@@ -263,7 +279,6 @@ class Checkpointer:
                     path=path,
                     before=pre,
                     after=cur,
-                    deps=History(self._events).compute_deps(path, pre, cur),
                 )
             )
         return History([*self._events, *provisional])

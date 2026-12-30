@@ -7,8 +7,8 @@ use super::endpoint::ask_registered;
 use super::hello::{HelloRequest, Intent};
 use super::registry::{shared_servers, Host};
 use super::report::{
-    check_failed, now_ms, refusal, server_line, server_name, session_line, status_failure_line,
-    too_busy, unreadable_line,
+    check_failed, check_timed_out, now_ms, refusal, server_line, server_name, session_line,
+    status_failure_line, too_busy, unreadable_line,
 };
 
 /// Which servers the commands reach, and the build they say they are.
@@ -54,13 +54,18 @@ pub async fn status(scope: &Scope, out: &mut dyn Write) -> io::Result<bool> {
                 "{} failed while checking this CLI, a bug in the server (see vibe.log).",
                 server_name(entry)
             )?,
+            Ok(answer) if check_timed_out(&answer) => writeln!(
+                out,
+                "{} took too long to check this CLI (see vibe.log). Try again in a moment.",
+                server_name(entry)
+            )?,
             Ok(answer) => writeln!(
                 out,
                 "{} refused to answer ({}).",
                 server_name(entry),
                 refusal(&answer)
             )?,
-            Err(failure) => writeln!(out, "{}", status_failure_line(entry, &failure))?,
+            Err(failure) => writeln!(out, "{}", status_failure_line(entry, &failure, now_ms()))?,
         }
     }
     if !registry.servers.is_empty() && !registry.unreadable.is_empty() {

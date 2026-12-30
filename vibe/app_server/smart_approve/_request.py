@@ -50,6 +50,8 @@ class ClassificationRequest:
     """The writable roots that are source checkouts, shown by name."""
     delegated: bool = False
     """``user_message`` is a brief a parent or starter session wrote for its user."""
+    resolved_path: str | None = None
+    """Canonical path opened by a file tool, when the runtime resolved one."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,11 +177,16 @@ def classifier_user_message(request: ClassificationRequest) -> str:
     named_roots = (
         ()
         if _NAME_PREFIX in json.dumps(dict(request.args), ensure_ascii=False).lower()
+        or _NAME_PREFIX in (request.resolved_path or "").lower()
         else _named_roots(request.project_roots)
     )
     args = _relative_to_roots(dict(request.args), named_roots)
     args_text = json.dumps(args, ensure_ascii=False)[:_MAX_ARGS_CHARS]
     parts = [f"Tool: {request.tool_name}", f"Arguments: {args_text}"]
+    if request.resolved_path:
+        resolved = _relative_to_roots(request.resolved_path, named_roots)
+        resolved_text = json.dumps(resolved, ensure_ascii=False)[:_MAX_ARGS_CHARS]
+        parts.append(f"Resolved target path: {resolved_text}")
     if request.user_message:
         label = (
             "User request (delegated_by_parent_session)"

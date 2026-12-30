@@ -34,6 +34,7 @@ from tests.constants import (
     CONNECTORS_BOOTSTRAP_PATH,
     MISTRAL_BASE_URL,
 )
+from vibe.app_server._parked_sessions import ParkedChannel
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._serving import serve_with
 from vibe.app_server._shared_exit_report import runs_turn_work
@@ -42,9 +43,8 @@ from vibe.app_server._turns_in_flight_peers import APP_SERVERS, TurnsInFlightPee
 from vibe.app_server._unified_harness_backend_adapter import (
     UnifiedHarnessBackendHostAdapter,
 )
+from vibe.app_server.server import AppServer
 from vibe.app_server.transport import memory_transport_pair
-
-_WAIT_S = 10
 
 
 def _meta(tmp_path: Path, session_id: str) -> dict[str, Any]:
@@ -90,12 +90,8 @@ async def _start_multiplex_instance(
             agent_socket=None,
         )
     )
-    client = _Multiplex(peer)
-    deadline = time.monotonic() + _WAIT_S
-    while peers._server is None:
-        if time.monotonic() > deadline:
-            raise AssertionError("Multiplex instance did not start peer listener")
-        await asyncio.sleep(0.01)
+    client = _Multiplex(peer, serving)
+    await client.poll(lambda: peers._server is not None, "peer listener")
     return client, services, serving
 
 
@@ -200,6 +196,66 @@ async def _start_saved_session(
     return session_id
 
 
+async def _idle_holder(
+    client: _Multiplex, services: ProcessServices, session_id: str
+) -> AppServer:
+    holder = next(
+        channel
+        for channel in services.open_sessions.channels()
+        if isinstance(channel, AppServer)
+        and (root := channel.held_root()) is not None
+        and root.session_id == session_id
+    )
+    # A close before the turn settles can park the root instead of shutting down.
+    await client.poll(lambda: not runs_turn_work(holder.held_root()), "settled turn")
+    return holder
+
+
+def _watch_drain(holder: AppServer, monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """The close or takeover has reached the in-flight request, not just started."""
+    entered = asyncio.Event()
+    drain = holder._held_requests_drained
+    wait = drain.wait
+
+    async def observed() -> bool:
+        assert not drain.is_set(), "rename already drained"
+        entered.set()
+        return await wait()
+
+    monkeypatch.setattr(drain, "wait", observed)
+    return entered
+
+
+async def _rename_during_close(
+    client: _Multiplex,
+    services: ProcessServices,
+    session_id: str,
+    title: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> asyncio.Task[dict[str, Any]]:
+    """Send a rename and observe the server route it while close is held."""
+    routing = asyncio.Event()
+    closing = services.open_sessions._closing[session_id]
+    answer = services.open_sessions.answer_held
+
+    async def observed(target: str, method: str, *args: Any, **kwargs: Any) -> Any:
+        if target != session_id or method != "session/rename":
+            return await answer(target, method, *args, **kwargs)
+        routing.set()
+        result = await answer(target, method, *args, **kwargs)
+        # The client can still be waiting on a lease lookup after an early fallback.
+        assert closing.done(), "rename returned before the holder closed"
+        return result
+
+    monkeypatch.setattr(services.open_sessions, "answer_held", observed)
+    renaming = asyncio.create_task(
+        client.call("2", "session/rename", {"sessionId": session_id, "title": title})
+    )
+    await client.until(routing, "rename routed to the holder", renaming)
+    assert not renaming.done(), "rename did not wait for close"
+    return renaming
+
+
 async def _list_item(
     client: _Multiplex, channel: str, session_id: str
 ) -> dict[str, Any]:
@@ -279,11 +335,10 @@ async def test_renaming_a_parked_scheduled_loop_session_succeeds(
             "message": {"jsonrpc": "2.0", "method": "initialized", "params": {}},
         })
         await second.request("2", "session/stored/subscribe", {})
-        deadline = time.monotonic() + _WAIT_S
-        while services_2.open_sessions.parked(session_id) is None:
-            if time.monotonic() > deadline:
-                raise AssertionError("Scheduled-loop session was not parked")
-            await asyncio.sleep(0.05)
+        await second.poll(
+            lambda: services_2.open_sessions.parked(session_id) is not None,
+            "parked scheduled loop",
+        )
 
         before = await _list_item(second, "2", session_id)
         assert before["title"] != "Renamed loop"
@@ -389,6 +444,7 @@ async def test_holder_closing_race_waits_for_shutdown_before_falling_back(
         session_id = await _start_saved_session(client, "1", account="alice")
         await client.initialize("2", account="alice", lends="alice-token")
 
+        await _idle_holder(client, services, session_id)
         original_shutdown = UnifiedHarnessBackendHostAdapter.shutdown
 
         async def paused_shutdown(self: Any) -> None:
@@ -402,20 +458,15 @@ async def test_holder_closing_race_waits_for_shutdown_before_falling_back(
         )
 
         closing = asyncio.create_task(_close(client, "1"))
-        await asyncio.wait_for(in_shutdown.wait(), _WAIT_S)
+        await client.until(in_shutdown, "shutdown of the held session", closing)
 
-        renaming = asyncio.create_task(
-            client.call(
-                "2", "session/rename", {"sessionId": session_id, "title": "After close"}
-            )
+        renaming = await _rename_during_close(
+            client, services, session_id, "After close", monkeypatch
         )
-        await asyncio.sleep(0.05)
-        waited = not renaming.done()
 
         release_shutdown.set()
         await closing
         result = await renaming
-        assert waited, f"Rename did not wait for shutdown: {result}"
         assert "error" not in result, result
         assert result["result"]["title"] == "After close"
     finally:
@@ -450,6 +501,8 @@ async def test_holder_closing_race_waits_for_in_flight_rename_before_shutdown(
         session_id = await _start_saved_session(client, "1", account="alice")
         await client.initialize("2", account="alice", lends="alice-token")
 
+        holder = await _idle_holder(client, services, session_id)
+        draining = _watch_drain(holder, monkeypatch)
         shutdown_started = asyncio.Event()
         original_rename = UnifiedHarnessBackendHostAdapter.rename
         original_shutdown = UnifiedHarnessBackendHostAdapter.shutdown
@@ -475,10 +528,10 @@ async def test_holder_closing_race_waits_for_in_flight_rename_before_shutdown(
                 "2", "session/rename", {"sessionId": session_id, "title": "In flight"}
             )
         )
-        await asyncio.wait_for(in_rename.wait(), 2.0)
+        await client.until(in_rename, "held rename", renaming)
 
         closing = asyncio.create_task(_close(client, "1"))
-        await asyncio.sleep(0.05)
+        await client.until(draining, "close waiting on the rename", closing)
         assert not shutdown_started.is_set()
 
         release_rename.set()
@@ -498,7 +551,7 @@ async def test_holder_closing_race_waits_for_in_flight_rename_before_shutdown(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("simple_model")
 async def test_holder_closing_race_while_waiting_for_lifecycle_lock(
-    config_dir: Path, tmp_path: Path
+    config_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """*Prepare*: Channel 1 holds a session and starts ``close()`` while its
         ``_lifecycle_lock`` is held.
@@ -517,42 +570,26 @@ async def test_holder_closing_race_while_waiting_for_lifecycle_lock(
         session_id = await _start_saved_session(client, "1", account="alice")
         await client.initialize("2", account="alice", lends="alice-token")
 
-        holder_server = next(
-            ch
-            for ch in services.open_sessions.channels()
-            if ch.held_root() is not None and ch.held_root().session_id == session_id  # type: ignore[union-attr]
-        )
-        # Settled first: a close while the turn still settles parks the
-        # session, and never takes the lifecycle lock.
-        deadline = time.monotonic() + _WAIT_S
-        while runs_turn_work(holder_server.held_root()):
-            if time.monotonic() > deadline:
-                raise AssertionError("The turn did not settle")
-            await asyncio.sleep(0.01)
+        holder_server = await _idle_holder(client, services, session_id)
         await holder_server._lifecycle_lock.acquire()
         closing = asyncio.create_task(_close(client, "1"))
-        deadline = time.monotonic() + _WAIT_S
         # In close(), waiting on the lock.
-        while not (
-            holder_server._closing_root and holder_server._lifecycle_lock._waiters
-        ):
-            if time.monotonic() > deadline:
-                raise AssertionError("Holder did not wait on its lock in close()")
-            await asyncio.sleep(0.01)
-
-        renaming = asyncio.create_task(
-            client.call(
-                "2", "session/rename", {"sessionId": session_id, "title": "After lock"}
-            )
+        await client.poll(
+            lambda: bool(
+                holder_server._closing_root and holder_server._lifecycle_lock._waiters
+            ),
+            "close waiting for its lifecycle lock",
+            closing,
         )
-        await asyncio.sleep(0.05)
-        waited = not renaming.done()
+
+        renaming = await _rename_during_close(
+            client, services, session_id, "After lock", monkeypatch
+        )
 
         holder_server._lifecycle_lock.release()
         holder_server = None
         await closing
         result = await renaming
-        assert waited, f"Rename did not wait for close: {result}"
         assert "error" not in result, result
         assert result["result"]["title"] == "After lock"
     finally:
@@ -578,9 +615,12 @@ async def test_resume_parked_session_waits_for_in_flight_rename_before_swapping(
     *Assert*: ``session/resume`` waits for the rename to finish before swapping
         runtimes; both succeed and the resumed snapshot has the new title.
     """
-    client, _services = single_server
+    client, services = single_server
     session_id = await _start_waiting_on_a_question(client, "1")
     await _close(client, "1")
+    parked = services.open_sessions.parked(session_id)
+    assert isinstance(parked, ParkedChannel)
+    draining = _watch_drain(parked.server, monkeypatch)
 
     in_rename = asyncio.Event()
     release_rename = asyncio.Event()
@@ -604,17 +644,16 @@ async def test_resume_parked_session_waits_for_in_flight_rename_before_swapping(
                 {"sessionId": session_id, "title": "Before attach"},
             )
         )
-        await asyncio.wait_for(in_rename.wait(), _WAIT_S)
+        await client.until(in_rename, "held rename", renaming)
 
         resuming = asyncio.create_task(
             client.call("3", "session/resume", {"sessionId": session_id})
         )
-        await asyncio.sleep(0.05)
-        waited = not resuming.done()
+        await client.until(draining, "resume waiting on the rename", resuming)
+        assert not resuming.done(), "session/resume did not wait for in-flight rename"
 
         release_rename.set()
         renamed, resumed = await asyncio.gather(renaming, resuming)
-        assert waited, "session/resume did not wait for in-flight rename"
         assert "error" not in renamed, renamed
         assert "error" not in resumed, resumed
         assert resumed["result"]["state"]["session"]["title"] == "Before attach"
@@ -810,7 +849,7 @@ async def test_same_process_archive_with_started_sessions_emits_single_stored_up
     *Assert*: Each archived session (Parent and Child) is announced once on
         ``session/stored/updated``, without duplicates.
     """
-    client, _services = single_server
+    client, services = single_server
     parent_id = await _start_saved_session(client, "1", account="alice")
     child_id = await _start_saved_session(
         client, "2", account="alice", started_by=parent_id
@@ -818,22 +857,38 @@ async def test_same_process_archive_with_started_sessions_emits_single_stored_up
 
     await client.initialize("3", account="alice", lends="alice-token")
     await client.request("3", "session/stored/subscribe", {})
-    archived = await client.call(
-        "3",
-        "session/archive",
-        {"sessionId": parent_id, "archived": True, "includeStartedSessions": True},
+    # Publication is synchronous. A second notification may still be in flight
+    # when both first notifications reach the client.
+    published: list[str] = []
+    unsubscribe = services.open_sessions.stored_changes.subscribe(
+        lambda session_id, _: published.append(session_id)
     )
+    try:
+        archived = await client.call(
+            "3",
+            "session/archive",
+            {"sessionId": parent_id, "archived": True, "includeStartedSessions": True},
+        )
+    finally:
+        unsubscribe()
     assert "error" not in archived, archived
     assert archived["result"]["startedSessions"]["archived"] == [child_id]
-    await asyncio.sleep(0.05)
 
-    notified = [
-        message["params"]["sessionId"]
-        for message in client.received.get("3", [])
-        if message is not None and message.get("method") == "session/stored/updated"
-    ]
-    assert notified.count(parent_id) == 1, notified
-    assert notified.count(child_id) == 1, notified
+    def notified() -> list[str]:
+        return [
+            message["params"]["sessionId"]
+            for message in client.received.get("3", [])
+            if message is not None and message.get("method") == "session/stored/updated"
+        ]
+
+    await client.wait_for_frames(
+        "3", "both stored updates", lambda: {parent_id, child_id} <= set(notified())
+    )
+    assert published.count(parent_id) == 1, published
+    assert published.count(child_id) == 1, published
+
+    assert notified().count(parent_id) == 1, notified()
+    assert notified().count(child_id) == 1, notified()
 
 
 @pytest.mark.asyncio
@@ -860,7 +915,7 @@ async def test_archive_with_started_sessions_routes_open_children_across_process
         server_b, "3", account="alice", started_by=child_id
     )
     await _close(server_b, "3")
-    await _released(_lease(tmp_path, grandchild_id))
+    await _released(_lease(tmp_path, grandchild_id), server_b)
 
     original_sweep = _session_peer_routing.sweep_session_leases
     monkeypatch.setattr(
@@ -934,7 +989,7 @@ async def test_external_non_multiplexed_holder_returns_session_busy(
     try:
         session_id = await _start_saved_session(client, "1", account="alice")
         await _close(client, "1")
-        await _released(_lease(tmp_path, session_id))
+        await _released(_lease(tmp_path, session_id), client)
         before = _meta(tmp_path, session_id)
 
         original_sweep = _session_peer_routing.sweep_session_leases
@@ -1106,7 +1161,7 @@ async def test_closed_target_pin_raises_session_busy_when_lease_held(
     client, services = single_server
     session_id = await _start_saved_session(client, "1", account="alice")
     await _close(client, "1")
-    await _released(_lease(tmp_path, session_id))
+    await _released(_lease(tmp_path, session_id), client)
 
     await client.initialize("2", account="alice", lends="alice-token")
     channel = services.open_sessions.channels()[-1]

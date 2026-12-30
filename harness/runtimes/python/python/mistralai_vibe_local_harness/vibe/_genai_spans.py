@@ -6,6 +6,7 @@ from time import time_ns
 from typing import NamedTuple, Protocol
 
 from mistralai_vibe_local_harness import protocol as proto
+from mistralai_vibe_local_harness.vibe._storage import ApprovalDecisionV1
 
 logger = logging.getLogger(__name__)
 _sink_error_warned = False
@@ -61,6 +62,8 @@ class ToolSpan(NamedTuple):
     is_provided: bool
     arguments: object
     result: proto.RustToolResult | None = None
+    approval: ApprovalDecisionV1 | None = None
+    """What the local gate decided for the call; none for a call Core ran."""
 
 
 type LocalGenAISpanEvent = TurnSpan | ModelSpan | ToolSpan
@@ -120,6 +123,7 @@ class LocalSpanTracker:
         action: proto.RustAction,
         start_ns: int | None,
         event: proto.RustEvent | None,
+        approval: ApprovalDecisionV1 | None = None,
     ) -> None:
         sink = active_genai_sink(self._sink())
         if start_ns is None or sink is None or not isinstance(action, _TOOL_ACTION):
@@ -133,7 +137,7 @@ class LocalSpanTracker:
         head = self._head(action.turn_id, start_ns, time_ns(), err_src)
         args = action.call.arguments
         emit_genai_span(
-            sink, ToolSpan(head, action.call_id, name, provided, args, result)
+            sink, ToolSpan(head, action.call_id, name, provided, args, result, approval)
         )
 
     def observe(self, observations: Sequence[proto.RustObservation]) -> None:

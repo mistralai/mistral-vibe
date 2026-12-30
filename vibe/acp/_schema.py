@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from acp.schema import (
     AgentMessageChunk,
+    AgentPlanContentUpdate,
+    AgentPlanRemovedUpdate,
     AgentPlanUpdate,
     AgentThoughtChunk,
     AudioContentBlock,
@@ -15,6 +17,7 @@ from acp.schema import (
     SessionInfoUpdate,
     TerminalToolCallContent,
     TextContentBlock,
+    ToolCallContentSession,
     ToolCallProgress,
     ToolCallStart,
     UserMessageChunk,
@@ -32,6 +35,8 @@ type ContentBlock = (
 type SessionUpdate = (
     AgentMessageChunk
     | AgentPlanUpdate
+    | AgentPlanContentUpdate
+    | AgentPlanRemovedUpdate
     | AgentThoughtChunk
     | AvailableCommandsUpdate
     | CurrentModeUpdate
@@ -42,5 +47,8 @@ type SessionUpdate = (
 )
 
 type ToolCallContentVariant = (
-    ContentToolCallContent | FileEditToolCallContent | TerminalToolCallContent
+    ContentToolCallContent
+    | FileEditToolCallContent
+    | TerminalToolCallContent
+    | ToolCallContentSession
 )

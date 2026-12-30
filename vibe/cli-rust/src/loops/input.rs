@@ -25,6 +25,7 @@ pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
         KeyCode::Char('j') if plain => navigate(app, true),
         KeyCode::Char('d') if plain => delete(app, client),
         KeyCode::Char('r') if plain => super::run(app, client),
+        KeyCode::Char('p') if plain => super::toggle_pause(app, client),
         KeyCode::PageUp | KeyCode::PageDown => {
             let details = &mut app.loops.details;
             details.scroll_by(key.code == KeyCode::PageDown, details.visible.max(1));

@@ -310,6 +310,16 @@ def flow(monkeypatch: pytest.MonkeyPatch, rsa_key: RSAKey) -> Flow:
     )
 
 
+@pytest.mark.asyncio
+async def test_service_propagates_return_destination_to_callback(flow: Flow) -> None:
+    flow.service.return_destination = "VS Code"
+    try:
+        _, callback = await flow.start()
+        assert callback.return_destination == "VS Code"
+    finally:
+        await flow.service.cancel()
+
+
 @pytest.mark.parametrize("issuer", [ISSUER, f"{ISSUER}/", f"{ISSUER}/realm/"])
 def test_config_from_env_preserves_exact_issuer_identity(monkeypatch, issuer) -> None:
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", issuer)

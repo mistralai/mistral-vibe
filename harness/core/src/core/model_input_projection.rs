@@ -112,8 +112,8 @@ impl ImageOmission {
             "[Image omitted: the model reads only the newest images, at most {} per request.]",
             self.max_images
         );
-        let uri = match block {
-            ContentBlock::Resource(resource) => {
+        let uri = match block.block() {
+            rmcp::model::ContentBlock::Resource(resource) => {
                 embedded_image(&resource.resource).map(|(uri, _, _)| uri)
             }
             _ => ImageSource::of(block).map(|ImageSource::Uri(uri)| uri),
@@ -144,8 +144,8 @@ pub(crate) fn project_model_input_content(
     block: &ContentBlock,
     image_delivery: ImageDeliveryMode,
 ) -> Cow<'_, ContentBlock> {
-    match (image_delivery, block) {
-        (ImageDeliveryMode::Native, ContentBlock::Resource(resource)) => {
+    match (image_delivery, block.block()) {
+        (ImageDeliveryMode::Native, rmcp::model::ContentBlock::Resource(resource)) => {
             match embedded_image(&resource.resource) {
                 Some((_, blob, mime_type)) => {
                     let mut image = ImageContent::new(blob, mime_type.to_ascii_lowercase());
@@ -165,18 +165,18 @@ pub(crate) fn project_model_input_content(
                         meta.0.remove(IMAGE_SOURCE_META_KEY);
                     }
                     image.meta.take_if(|meta| meta.0.is_empty());
-                    Cow::Owned(ContentBlock::Image(image))
+                    Cow::Owned(rmcp::model::ContentBlock::Image(image).into())
                 }
                 None => Cow::Borrowed(block),
             }
         }
-        (ImageDeliveryMode::WithoutImageInput, ContentBlock::Image(_)) => {
+        (ImageDeliveryMode::WithoutImageInput, rmcp::model::ContentBlock::Image(_)) => {
             Cow::Owned(ContentBlock::text(image_placeholder(
                 ImageSource::of(block).map(|ImageSource::Uri(uri)| uri),
                 ImagePlaceholderStyle::ModelInput,
             )))
         }
-        (ImageDeliveryMode::WithoutImageInput, ContentBlock::Resource(resource)) => {
+        (ImageDeliveryMode::WithoutImageInput, rmcp::model::ContentBlock::Resource(resource)) => {
             match embedded_image(&resource.resource) {
                 Some((uri, _, _)) => Cow::Owned(ContentBlock::text(image_placeholder(
                     Some(uri),
@@ -192,9 +192,11 @@ pub(crate) fn project_model_input_content(
 /// Whether `block` is an image the model would read as one: an image block, or
 /// an embedded resource whose content is an image.
 pub(crate) fn is_image_content(block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Image(_) => true,
-        ContentBlock::Resource(resource) => embedded_image(&resource.resource).is_some(),
+    match block.block() {
+        rmcp::model::ContentBlock::Image(_) => true,
+        rmcp::model::ContentBlock::Resource(resource) => {
+            embedded_image(&resource.resource).is_some()
+        }
         _ => false,
     }
 }
@@ -230,13 +232,13 @@ pub(crate) fn image_total(messages: &[StoredMessage]) -> usize {
 /// The images `message` holds, as `is_image_content` counts them.
 fn image_count(message: &Message) -> usize {
     match message {
-        Message::System { content }
+        Message::System { content, .. }
         | Message::User { content, .. }
         | Message::Tool { content, .. } => content
             .iter()
             .filter(|block| is_image_content(block))
             .count(),
-        Message::Assistant { content } => content
+        Message::Assistant { content, .. } => content
             .iter()
             .filter(|part| matches!(part, AssistantPart::Content(block) if is_image_content(block)))
             .count(),
@@ -257,10 +259,10 @@ pub(crate) fn project_model_input_message(
         }
     };
     match &mut message {
-        Message::System { content }
+        Message::System { content, .. }
         | Message::User { content, .. }
         | Message::Tool { content, .. } => content.iter_mut().for_each(&mut project),
-        Message::Assistant { content } => {
+        Message::Assistant { content, .. } => {
             for part in content {
                 if let AssistantPart::Content(block) = part {
                     project(block);

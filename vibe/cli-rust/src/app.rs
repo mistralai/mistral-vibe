@@ -1,7 +1,7 @@
 //! UI state; the `ui` module renders a pure view over it.
 
 use crate::clock::UiInstant;
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -212,19 +212,8 @@ pub struct Session {
     pub taking_back: bool,
     /// That take-back's rewind is sent and not answered yet, so the input holds its submissions.
     pub take_back_sent: bool,
-    /// The in-progress manual shell operation, needed to reject queued input.
-    pub shell_operation_id: Option<String>,
-    /// When the manual shell operation started, for the loader elapsed time.
-    pub shell_started_at: Option<UiInstant>,
-    /// Whether the shell run frame has been handed to the app-server writer.
-    pub shell_request_started: bool,
-    /// RPC settled before the final shell effect reached the transcript.
-    pub shell_rpc_completed: bool,
-    /// A session read replaced the rows without the running command's entry (the server reads
-    /// only recorded entries), so no event brings it back: its answer ends the loader.
-    pub shell_entry_left_out: bool,
-    /// An interrupt pressed before the run frame was sent, replayed once it is safe.
-    pub shell_interrupt_requested: bool,
+    /// The running manual `!` commands; several run in parallel, with each other and with a turn.
+    pub shell_operations: Vec<crate::commands::shell::ShellOperation>,
     pub status: Status,
     /// Working directory resolved once at startup; sent on `session/start` and shown in the footer.
     pub cwd: Option<String>,
@@ -256,6 +245,8 @@ pub struct Session {
     /// Artifacts whose status changed since the modal was last open; the bar marks them.
     pub artifacts_unseen: std::collections::HashSet<String>,
     pub stats: crate::server::SessionStats,
+    /// The running turn's output tokens, for the loading line.
+    pub turn_tokens: crate::turn_tokens::TurnTokens,
     pub startup_config: StartupConfig,
     pub startup_error: Option<String>,
     /// The `--continue`/`--resume` intent, consumed once after `ready`.
@@ -280,6 +271,8 @@ pub struct Session {
     pub held_for_picker: bool,
     /// The shared app server attempt, reported once the session exists.
     pub shared_launch: Option<crate::shared_server::SharedLaunch>,
+    /// Which app server this launch runs on, for crash reports and `vibe.startup`.
+    pub server_mode: crate::shared_server::ServerMode,
     /// Catching up after a `connection/resync`.
     pub resync: crate::resync::Gate,
     /// `vibe.startup` properties held until the first frame is painted.
@@ -638,6 +631,8 @@ pub struct Voice {
 /// `/config` settings screen state (a full-screen page).
 #[derive(Default)]
 pub struct ConfigScreen {
+    pub sandbox_available: bool,
+    pub initial_path: Option<&'static str>,
     /// While set, the settings page covers the chat and Esc closes it.
     pub open: bool,
     /// The initial `config/fields/read` request is in flight.
@@ -656,6 +651,8 @@ pub struct ConfigScreen {
     pub single_pane: bool,
     /// Highlighted field and the option-list viewport.
     pub list: crate::option_list::OptionList<crate::option_list::MultiAction>,
+    /// Settings rows available above or beside the details on the last draw.
+    pub list_rows: usize,
     /// Search field filtering the settings rows.
     pub search: crate::search_field::Search,
     /// Nested editor opened by Enter on a writable settings field.
@@ -865,6 +862,46 @@ pub struct QuestionApp {
     pub tab_areas: Vec<(usize, Rect)>,
     /// When the app opened, so buffered keys cannot answer it instantly.
     pub mount_time: Option<UiInstant>,
+    /// The newest `eventId` received from each session, applied or held behind a resync read; each
+    /// session numbers its own events. One number per session seen, never pruned: a session's
+    /// question may come after its events were received (a subagent shown later, a `callback/call`
+    /// waiting for room).
+    pub received_events: HashMap<String, u64>,
+    /// When each open or queued question was first asked, by `(session id, callback id)`: kept
+    /// when a rejected answer reopens it, dropped once it closes.
+    pub asked: HashMap<(String, String), Asked>,
+    /// The answers sent and not replied to yet, by `(session id, callback id)`; a settlement
+    /// meanwhile removes its answer, so a failed reply reopens nothing.
+    pub answering: HashMap<(String, String), AnswerInFlight>,
+    /// Answers sent so far, numbering each `AnswerInFlight`.
+    pub answers_sent: u64,
+}
+
+/// A question answer sent and not replied to yet.
+#[derive(Debug, Clone)]
+pub struct AnswerInFlight {
+    /// Its number, telling its reply from that of an earlier answer under the same callback id.
+    pub answer: u64,
+    /// The callback it answers.
+    pub address: crate::server::CallbackAddress,
+    /// When its question was first asked.
+    pub first_asked: Asked,
+}
+
+/// When a question was first asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The newest `eventId` of the question's session received before its `callback/call`: a
+    /// snapshot or settlement of that session at or before it predates the question.
+    pub after: u64,
+    /// The newest `eventId` of the shown session received before its `callback/call`: a subagent's
+    /// status update, numbered in the shown session's events, at or before it predates the
+    /// question.
+    pub root_after: u64,
+    /// The number of the resync read in flight when its `callback/call` came: the state of that
+    /// read or an earlier one may predate it, and its session's events cannot tell when the
+    /// question is a subagent's. A later read was sent after it came.
+    pub during_read: Option<u64>,
 }
 
 /// `/mcp` browser state (a bottom-app).
@@ -1131,6 +1168,8 @@ pub struct App {
     pub external_editor_file: Option<std::path::PathBuf>,
     /// App-server child exited unexpectedly (stdout EOF during steady state).
     pub server_closed: bool,
+    /// Reconnecting to the shared app server after it died: where it was, the attempts left.
+    pub reconnect: crate::shared_server::reconnect::Reconnect,
     /// Sub-agents view state: child sessions, the status list, the viewed child.
     pub subagents: crate::subagents::Subagents,
     /// Older history paged in once the transcript is scrolled to its top.
@@ -1218,6 +1257,9 @@ impl App {
         if matches!(status, Status::Failed) {
             self.waiting.clear();
         }
+        if matches!(self.session.status, Status::Generating { .. }) && status == Status::Ready {
+            crate::commands::shell::take_loading_line(self);
+        }
         match (self.session.status, status) {
             (Status::Generating { .. }, Status::Generating { .. }) => {}
             (_, Status::Generating { .. }) => {
@@ -1248,7 +1290,7 @@ impl App {
     /// Restart the spinner and its timer for a new job; a turn takes the line from a slash command's.
     pub fn restart_loading(&mut self) {
         self.view.loading = LoadingAnim::default();
-        if self.session.shell_operation_id.is_none() {
+        if self.session.shell_operations.is_empty() {
             self.view.command_loading = false;
         }
     }
@@ -1299,7 +1341,7 @@ impl App {
     /// Show the hint-free `label` spinner while a slash command fetches, unless another job owns the line.
     pub fn begin_command_loading(&mut self, label: &str) {
         // A running shell command or turn keeps its own loading line.
-        if self.session.shell_operation_id.is_some()
+        if !self.session.shell_operations.is_empty()
             || matches!(self.session.status, Status::Generating { .. })
         {
             return;

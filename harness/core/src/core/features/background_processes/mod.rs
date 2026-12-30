@@ -1,6 +1,7 @@
 mod settings;
 mod tools;
 
+use crate::core::features::file_system::BashDescriptions;
 use crate::core::tools::command_environment::CommandEnvironmentProfile;
 
 pub(crate) use settings::Mode;
@@ -18,12 +19,24 @@ pub(crate) fn prompt_section(
     profile: CommandEnvironmentProfile,
     wait_offered: bool,
     ends_wake: bool,
+    descriptions: BashDescriptions,
 ) -> String {
+    let start_line = if descriptions.is_enabled() {
+        format!(
+            "- `tools.process.start` takes one object, `{{ command, description?, cwd?, env? }}`: `command` accepts the same command syntax as `tools.file_system.{tool_name}`, `description` is a short 2-4 word label such as `Run dev server` that a user may see in place of the command, omit `cwd` to run in the current working directory (a relative `cwd` resolves from it), and `env` adds environment variables.",
+            tool_name = profile.tool_name,
+        )
+    } else {
+        format!(
+            "- `tools.process.start` takes one object, `{{ command, cwd?, env? }}`: `command` accepts the same command syntax as `tools.file_system.{tool_name}`, omit `cwd` to run in the current working directory (a relative `cwd` resolves from it), and `env` adds environment variables.",
+            tool_name = profile.tool_name,
+        )
+    };
     let mut section = format!(
         r#"## Background processes
 
 Use background processes through the programmatic `tools.process` namespace when a command must keep running while you continue other work:
-- `tools.process.start` takes one object, `{{ command, cwd?, env? }}`: `command` accepts the same command syntax as `tools.file_system.{tool_name}`, omit `cwd` to run in the current working directory (a relative `cwd` resolves from it), and `env` adds environment variables.
+{start_line}
 - `tools.process.start` starts a command and returns a stable process ID immediately.
 - `tools.process.output` reads incremental output from a raw byte cursor: pass `cursor` set to the previous result's `nextCursor`, and set `waitMs` (at most {max_wait_ms}) to wait for new output or termination. `from: "end"` reads the current newest page without waiting. `hasMore` reports unread retained output and `truncatedBefore` reports discarded history.
 - `tools.process.write` sends text, control keys, or raw bytes to an interactive process.

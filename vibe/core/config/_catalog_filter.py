@@ -12,6 +12,7 @@ from typing import Any, Final
 
 from pydantic import TypeAdapter, ValidationError
 
+from vibe.config_values import DEFAULT_THINKING_LEVELS
 from vibe.core.config._model_aliases import (
     CATALOG_LAYER,
     build_alias_index,
@@ -56,6 +57,7 @@ _PROBE_IDENTITY: Final = {"name": "probe", "provider": "probe", "alias": "probe"
 
 # Ids are checked against the catalog on every config rebuild: warn once.
 _warned_ids: set[tuple[str, str]] = set()
+_warned_thinking: set[tuple[str, str, tuple[str, ...]]] = set()
 
 
 def _warn(message: str) -> None:
@@ -285,21 +287,56 @@ def _builtin_models_enabled(layers: list[tuple[str, dict[str, Any]]]) -> bool:
     return True
 
 
+def _is_curated_levels(levels: object) -> bool:
+    return (
+        isinstance(levels, list)
+        and bool(levels)
+        and set(levels) != set(DEFAULT_THINKING_LEVELS)
+    )
+
+
+def _default_thinking_for(levels: list[Any]) -> str:
+    return ModelConfig.model_validate({
+        **_PROBE_IDENTITY,
+        "thinking_levels": levels,
+    }).default_thinking
+
+
 def _with_settings(
-    payload: Mapping[str, Any], fields: Mapping[str, Any]
+    model_id: str, payload: Mapping[str, Any], fields: Mapping[str, Any]
 ) -> dict[str, Any]:
     updated = {**payload, **fields}
-    levels = fields.get("thinking_levels")
-    # Like a catalog that sent these levels: its model starts on their default.
+    levels = updated.get("thinking_levels")
     if (
-        levels is not None
-        and "thinking" not in fields
-        and payload.get("thinking") not in levels
+        isinstance(levels, list)
+        and _is_curated_levels(levels)
+        and "thinking" in fields
+        and updated.get("thinking") not in levels
     ):
-        updated["thinking"] = ModelConfig.model_validate({
-            **_PROBE_IDENTITY,
-            "thinking_levels": levels,
-        }).default_thinking
+        rejected = str(fields["thinking"])
+        key = (model_id, rejected, tuple(str(level) for level in levels))
+        if key not in _warned_thinking:
+            _warned_thinking.add(key)
+            _warn(
+                f"setting 'thinking' of '{model_id}' ignored, "
+                f"{fields['thinking']!r} not in {levels!r}"
+            )
+        if "thinking" in payload and payload["thinking"] in levels:
+            updated["thinking"] = payload["thinking"]
+        else:
+            updated["thinking"] = _default_thinking_for(levels)
+        return updated
+    new_levels = fields.get("thinking_levels")
+    # Like a catalog that sent these levels: a curated set starts on its own
+    # default, while default-equivalent levels leave an uncurated entry unset.
+    # A previous level the new set drops moves to the set's default either way.
+    if (
+        isinstance(new_levels, list)
+        and "thinking" not in fields
+        and payload.get("thinking") not in new_levels
+        and ("thinking" in payload or _is_curated_levels(new_levels))
+    ):
+        updated["thinking"] = _default_thinking_for(new_levels)
     return updated
 
 
@@ -348,7 +385,7 @@ def _apply_catalog_filter(
     for name, fields in spec.get("settings", {}).items():
         model_id = resolve("settings", name)
         if model_id is not None and model_id in kept:
-            kept[model_id] = _with_settings(kept[model_id], fields)
+            kept[model_id] = _with_settings(model_id, kept[model_id], fields)
 
     result: dict[str, Any] = {**catalog, "models": kept}
     if isinstance(aliases, Mapping):
